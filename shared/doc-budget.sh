@@ -44,9 +44,11 @@ for arg in "$@"; do
     echo "ok       $file is $size KB, budget $budget KB"
   fi
   [[ -n "$done_row" ]] || continue
-  found="$(awk -v re="$done_row" '$0 ~ re { n++; if (!first) first = NR } END { if (n) print n, first }' "$file")"
-  if [[ -n "$found" ]]; then
-    echo "done     $file has finished rows: ${found% *}, the first on line ${found#* }"
+  # grep, not awk: gawk rewrites the backslashes of a regex passed with -v, mawk does not.
+  found="$(grep -cE -- "$done_row" "$file" || true)"
+  if ((found > 0)); then
+    first="$(grep -nE -m1 -- "$done_row" "$file")"
+    echo "done     $file has finished rows: $found, the first on line ${first%%:*}"
     failed=1
   fi
 done
