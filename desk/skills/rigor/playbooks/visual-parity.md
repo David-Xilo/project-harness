@@ -10,7 +10,7 @@ Equivalence is checked by image diff, not by eye.
    restructuring a component to make a diff pass. If the baseline looks wrong, stop and
    ask; don't edit it.
 3. Migrate one component at a time. Parallel owners each get their own component and
-   their own worktree (`isolation: "worktree"`, `separate-before-serializing-shared-state`).
+   their own git worktree (`separate-before-serializing-shared-state`).
    Shared primitives migrate first, as a blocking phase.
 4. Check each component against its baseline by image diff on the real surface (the
    project's verification skill, or the browser tools). A non-zero diff is a fail:

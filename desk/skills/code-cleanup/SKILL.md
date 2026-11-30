@@ -1,13 +1,13 @@
 ---
 name: code-cleanup
-description: "Run a maintenance pass on a repository or path: fewer, truer comments, no dead code or stale docs, merged duplicates, simpler code, only the tests that earn their place, and a verdict on the design. Behaviour stays the same, each area is its own reviewed commit, and design changes come back as plan steps. Use for /desk:code-cleanup, 'clean up this repo', or a maintenance pass after a run of feature work."
+description: "Run a maintenance pass on a repository or path: fewer, truer comments, no dead code or stale docs, merged duplicates, simpler code, only the tests that earn their place, and a verdict on the design. Behaviour stays the same, each area is its own reviewed commit, and design changes come back as plan steps. Use for /desk:code-cleanup, 'clean up this repo', or a maintenance pass after a run of feature work. Manual-only: run it only when asked for by name."
 argument-hint: "[<repo or path>]"
 disable-model-invocation: true
 ---
 
 # Code cleanup
 
-Arguments: $ARGUMENTS (a repository or a path in it; empty means the current repository)
+Scope: the repository or path the operator named after the skill's name; with none, the current repository.
 
 Feature work adds code step by step, and nothing takes a step back: comments go stale, tests
 pile up on obvious code, helpers duplicate each other, and the abstractions drift from
@@ -29,7 +29,7 @@ what the code does now. This pass is the step back.
 1. Record the baseline: run the repository's checks (its AGENTS.md or CLAUDE.md checks,
    or what CI runs) and its verification skill when there is one. Keep
    the commands and their results; every area is compared against them.
-2. Map the scope in subagents when it is large (`sonnet`, read-only, one slice each):
+2. Map the scope in subagents when it is large (the fast model, read-only, one slice each):
    each returns file pointers for the areas below, not dumps (`guard-the-context-window`).
    The edits stay in this session.
 
@@ -44,7 +44,9 @@ what the code does now. This pass is the step back.
    docs, and run the real code.
 3. **Duplication.** Merge copies only when they must change together. Two identical
    pieces that will evolve apart stay apart.
-4. **Simplify.** Run the built-in `/simplify` skill on the scope. Then apply the
+4. **Simplify.** Run a simplify pass on the scope: the harness's own command where it
+   has one (`/simplify` in Claude Code), else your own pass for reuse, needless layers
+   and code nothing calls. Then apply the
    code-quality lens (`interrogate/references/code-quality-review.md`) to what it leaves,
    the scope and not only a diff: shorter paths, fewer layers, plain names, the "code
    judo" move that deletes a branch. Compare with the baseline after each change.

@@ -1,6 +1,6 @@
 ---
 name: refactor
-description: Refactors without changing behaviour. From a project root, surveys the hotspots and writes a "Refactor pass" plan row per module worth it; given a module, pins its behaviour with tests, subtracts, reshapes, adds a guard and opens a pull request with before and after numbers. Use for /refactor, "refactor", "simplify", "clean up", "tech debt".
+description: Refactors without changing behaviour. From a project root, surveys the hotspots and writes a "Refactor pass" plan row per module worth it; given a module, pins its behaviour with tests, subtracts, reshapes, adds a guard and opens a pull request with before and after numbers. Run only when the operator asks for it by name: /refactor, "refactor this module", "run the refactor pass".
 argument-hint: [module] | survey
 disable-model-invocation: true
 ---
@@ -8,8 +8,9 @@ disable-model-invocation: true
 # Refactor
 
 Make one module smaller, simpler and easier to change while it does exactly what it did
-before, and leave a guard so it stays that way. `$ARGUMENTS`: a module path runs the pass
-on it; nothing, or `survey`, surveys the project, writes plan rows and stops.
+before, and leave a guard so it stays that way. What the operator wrote after the skill's
+name picks the mode: a module path runs the pass on it; nothing, or `survey`, surveys the
+project, writes plan rows and stops.
 
 ## Where you are
 
@@ -34,8 +35,8 @@ whatever it says to skip in git scans; in a root whose modules are their own
 repositories, run it inside each module. Code files that keep changing in the same
 commits across folders are a leaking boundary. Add the stack's own counts where a tool
 exists (dead code, unused dependencies, functions over the tool's complexity threshold,
-else 10, import cycles). Write one row "Refactor pass: run `/refactor <module>`; <the
-evidence in one line>" per module worth it, at most three and often none, in the shape
+else 10, import cycles). Write one row "Refactor pass: run the refactor skill on
+`<module>`; <the evidence in one line>" per module worth it, at most three and often none, in the shape
 and place the project lists ready work; commit that file alone by the project's git rule;
 stop. Reply with the ranking.
 
@@ -76,7 +77,9 @@ stop. Reply with the ranking.
    violation, then revert. Commit: `chore(<module>): guard <rule>`.
 6. Verify: the full check against the baseline; the before and after numbers (lines,
    dead code, unused dependencies, cycles, functions over the complexity threshold, the
-   top hotspots). Review the branch diff (`/code-review`); fix what holds. Revert any
+   top hotspots). Review the branch diff for bugs the moves introduced: with the
+   harness's own review command where it has one, else by reading `git diff <base>...`
+   yourself; fix what holds. Revert any
    step that did not make the code easier to read somewhere: fewer branches, layers,
    names or paths.
 7. Hand back: push the branch and open the PR against the base with the report as its

@@ -1,6 +1,6 @@
 ---
 name: architect
-description: "Sketch types, signatures, and module structure before code, then stay in the loop while implementation fills in. Use for /desk:architect, 'architect this', 'design this', or non-trivial work where jumping to code would lock in the wrong shape."
+description: "Sketch types, signatures, and module structure before code, then stay in the loop while implementation fills in. Use for /desk:architect, 'architect this', 'design this', or non-trivial work where jumping to code would lock in the wrong shape. Manual-only: run it only when asked for by name."
 disable-model-invocation: true
 effort: high
 ---
@@ -11,7 +11,7 @@ Sketch types, function signatures, class shapes, and module boundaries with `not
 
 ## Start
 
-Open a todo list with one entry per phase before starting. Use `TodoWrite` if the session offers it. Otherwise keep the list in your reply and update it at each phase.
+Open a todo list with one entry per phase before starting. Use the session's todo tool if it has one. Otherwise keep the list in your reply and update it at each phase.
 
 1. Ground
 2. Sketch
@@ -21,15 +21,15 @@ Open a todo list with one entry per phase before starting. Use `TodoWrite` if th
 
 ## Phase A: Ground the problem
 
-Build a real mental model of every system the new code touches. Run the `desk:how` skill over the relevant subsystems. Naming a file isn't grounding. Produce the architectural explanation `desk:how` prescribes. If the design redefines ownership or layering, also follow the `desk:why` skill (`${CLAUDE_SKILL_DIR}/../why/SKILL.md`) on the existing shape so the rationale becomes a constraint, not a guess.
+Build a real mental model of every system the new code touches. Run the `desk:how` skill over the relevant subsystems. Naming a file isn't grounding. Produce the architectural explanation `desk:how` prescribes. If the design redefines ownership or layering, also follow the `desk:why` skill (`../why/SKILL.md`, beside this skill's folder) on the existing shape so the rationale becomes a constraint, not a guess.
 
 Skip Phase A only when the work is genuinely greenfield with no surrounding system to integrate.
 
 ## Phase B: Sketch
 
-Run the [`desk:arena`](../arena/SKILL.md) skill with the design-sketch task and the Phase A grounding artifacts. The Skill tool refuses it, so read `${CLAUDE_SKILL_DIR}/../arena/SKILL.md` and follow it. Pass `references/runner-prompt.md` as each runner's prompt, with the path to this file (`${CLAUDE_SKILL_DIR}/SKILL.md`) so the runner can read it.
+Run the [`desk:arena`](../arena/SKILL.md) skill with the design-sketch task and the Phase A grounding artifacts. It is manual-only, so read `../arena/SKILL.md` and follow it. Pass `references/runner-prompt.md` as each runner's prompt, with the full path to this SKILL.md so the runner can read it.
 
-Run one runner on `model: "opus"` with `effort: "xhigh"` and one on `model: "fable"` with `effort: "high"`. The models differ so the candidates don't share blind spots.
+Run one runner on the strong model at the highest effort and one on a second strong model at high effort (in Claude Code `model: "opus"` with `effort: "xhigh"`, and `model: "fable"` with `effort: "high"`). The models differ so the candidates don't share blind spots.
 
 Design it twice. Require at least two structurally distinct candidates before synthesis, even when the first looks sufficient. This is the [exhaust-the-design-space](../principles/references/exhaust-the-design-space.md) principle made concrete. Whole-shape alternatives, not point fixes inside one shape.
 
@@ -45,7 +45,7 @@ Default: proceed directly to implementation with the synthesized design. No paus
 
 Pause only when the invoker explicitly asks: "/desk:architect, show me first," "stop and show me before implementing," or similar. Then surface the synthesized design and wait for sign-off.
 
-The synthesis can ship as its own commit either way, as the "scaffold first" mode of the [foundational-thinking](../principles/references/foundational-thinking.md) principle. Planned and scoped breakage during fill-in is fine, per the [outcome-oriented-execution](../principles/references/outcome-oriented-execution.md) principle. For adversarial pressure on the design before implementing, follow the `desk:interrogate` skill (`${CLAUDE_SKILL_DIR}/../interrogate/SKILL.md`) on the synthesized sketch.
+The synthesis can ship as its own commit either way, as the "scaffold first" mode of the [foundational-thinking](../principles/references/foundational-thinking.md) principle. Planned and scoped breakage during fill-in is fine, per the [outcome-oriented-execution](../principles/references/outcome-oriented-execution.md) principle. For adversarial pressure on the design before implementing, follow the `desk:interrogate` skill (`../interrogate/SKILL.md`) on the synthesized sketch.
 
 If the human pushes back on the shape (at sign-off or after the fact), treat that as Phase A evidence. Re-ground and re-run Phase B before writing more code.
 

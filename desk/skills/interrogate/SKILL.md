@@ -1,6 +1,6 @@
 ---
 name: interrogate
-description: "Adversarial multi-model review of a diff: reviewers on different Claude models challenge it through a rubric and a strict code-quality lens, and you sort their findings into act on, consider, noted and dismissed. Use for /desk:interrogate, adversarial review, stress-test this, find blind spots. It adds to code-review and never replaces it."
+description: "Adversarial multi-model review of a diff: reviewers on different models challenge it through a rubric and a strict code-quality lens, and you sort their findings into act on, consider, noted and dismissed. Use for /desk:interrogate, adversarial review, stress-test this, find blind spots. It adds to code-review and never replaces it. Manual-only: run it only when asked for by name."
 disable-model-invocation: true
 effort: high
 ---
@@ -26,17 +26,20 @@ Before spawning reviewers, state the intent in one clear paragraph from the user
 
 ## Step 3, Spawn Reviewers
 
-Launch both reviewers in a single message with the Agent tool, labeled Reviewer A and
+Launch both reviewers in a single message as subagents, labeled Reviewer A and
 Reviewer B. The signal comes from model diversity, so give each a different model:
 
-| Reviewer | Model |
-|----------|-------|
-| Reviewer A | `opus` |
-| Reviewer B | `sonnet` |
+| Reviewer | Model | In Claude Code |
+|----------|-------|----------------|
+| Reviewer A | strong | `opus` |
+| Reviewer B | fast | `sonnet` |
 
-The operator may name other models, or a third reviewer (`fable`, `haiku`). Use
-`subagent_type: "general-purpose"` and tell each reviewer it is read-only: it may read,
-grep and run read-only commands, and it edits no file and runs no git write.
+The operator may name other models, or a third reviewer (a second strong model or the
+cheap one; `fable` or `haiku` in Claude Code). In Claude Code use the Agent tool with
+`subagent_type: "general-purpose"`; on another harness, `../rigor/references/harness.md`
+maps these tools and model tiers, and says what to report when both reviewers had to run
+on one model. Tell each reviewer it is read-only: it may read, grep and run read-only
+commands, and it edits no file and runs no git write.
 
 Read `references/reviewer-prompt.md` and fill in the same template for every reviewer
 with the stated intent, the diff or file contents, the rubric from `references/rubric.md`,

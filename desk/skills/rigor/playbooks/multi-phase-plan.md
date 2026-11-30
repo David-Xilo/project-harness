@@ -9,7 +9,7 @@ implement.
 2. Settle the open questions by prototype before writing (the Prototype playbook). Keep
    each one's scratch path and evidence for the plan's notes. Ask the user only a
    product or preference call no run can settle, with options.
-3. Explore in subagents (`sonnet`, read-only) that each return file pointers,
+3. Explore in subagents (the fast model, read-only) that each return file pointers,
    conventions, check commands and entry points, not dumps
    (`guard-the-context-window`).
 4. Write it in the plan format the repository already uses (a plan file, an issue list),

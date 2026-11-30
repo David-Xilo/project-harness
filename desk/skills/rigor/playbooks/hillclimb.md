@@ -29,9 +29,9 @@ changes, and never claim a win from reading the code (`prove-it-works`).
    a performance metric, order the hypotheses by the mantras in Perf issue, step 2 (their
    order only, not that step's stop rule).
 5. Loop, one hypothesis per iteration:
-   - Hand the change to a subagent (`sonnet`) with a tight scope, and review the diff
+   - Hand the change to a subagent (the fast model) with a tight scope, and review the diff
      rather than typing it (`guard-the-context-window`). Several independent hypotheses
-     can go to parallel subagents, each with `isolation: "worktree"`.
+     can go to parallel subagents, each in its own git worktree.
    - Measure before and after with the frozen harness, and run the regression gate.
    - Keep the change only when the metric moves past the noise and the gate stays green.
      Otherwise revert it in full.

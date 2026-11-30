@@ -25,7 +25,7 @@ and route it to Feature. Large or cross-cutting structural work belongs to
    caller and delete the old API in the same wave
    (`migrate-callers-then-delete-legacy-apis`): no shims, no parallel old and new paths.
    Check every rename against the files: renames miss uses in strings, prose and
-   back-references. Hand the mechanical edits to a subagent (`sonnet`, `haiku` for pure
+   back-references. Hand the mechanical edits to a subagent (the fast model, the cheap one for pure
    renames) with the paths, the names being moved and the behaviour to hold.
 6. Prove the behaviour unchanged on the real artifact (`prove-it-works`): run the
    equivalence check, or replay a recorded baseline against the new code.

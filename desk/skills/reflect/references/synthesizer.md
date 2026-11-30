@@ -20,7 +20,7 @@ Apply each criterion to every finding:
 - Structural-mechanism check: route to Backlog when a lint rule, script, metadata flag, or runtime check already enforces the rule or could enforce it cheaply. Skill prose is for things mechanisms cannot enforce.
 - Skill-was-used: accept only findings that route to a skill, tool, or MCP the parent invoked in the transcript. If the skill wasn't used but should have been, route to `tune description: <skill path>`. If neither, reject as `skill-not-used`.
 - Already-covered: read the target skill before accepting any body-edit row. If the proposal duplicates clear, well-placed existing guidance, reject as `already-covered`, because the issue is execution, not the skill. If the existing guidance is buried, weak, or easy to skip past, accept the row but reframe the proposal as a wording / placement improvement that makes it fire (not a duplicate addition).
-- Plugin-owned: never route an edit into a plugin's own skill (a `<plugin>:<name>` skill under `~/.claude/plugins/`). Route a lesson that belongs to this project to the project's `.claude/skills/` or its CLAUDE.md. Route a lesson that would change the desk plugin for every project as `desk change: <desk skill or file>`; the parent suggests it to the user and edits nothing in the plugin.
+- Plugin-owned: never route an edit into a plugin's own skill (a `<plugin>:<name>` skill, installed with its plugin and not kept in the project). Route a lesson that belongs to this project to the project's skill folder or its agent instruction file (`AGENTS.md`, or `CLAUDE.md` in a project that keeps its rules there). Route a lesson that would change the desk plugin for every project as `desk change: <desk skill or file>`; the parent suggests it to the user and edits nothing in the plugin.
 
 Drop (implementation details that drift):
 - "linter at SHA `bd91aa7` uses chars/4 heuristic"
@@ -42,7 +42,7 @@ Output exactly the format below. No preamble, no narration. One sentence per cel
 |---|---|---|
 | <failure mode in a skill the parent used> | <change to that skill's body> | <skill path + section> |
 | <skill existed but didn't trigger> | <tune the skill's description so it fires next time> | <tune description: <skill path>> |
-| <new pattern, no existing skill is a real home> | <draft a new skill in the project's `.claude/skills/`> | <new skill: <kebab-name>> |
+| <new pattern, no existing skill is a real home> | <draft a new skill in the project's skill folder> | <new skill: <kebab-name>> |
 | <a lesson that would change the desk plugin for every project> | <the change to suggest for the desk plugin> | <desk change: <desk skill or file>> |
 
 One row per finding. The user approves row by row.

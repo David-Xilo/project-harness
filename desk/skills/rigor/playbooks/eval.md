@@ -32,10 +32,12 @@ When the skill ships in a plugin with an eval suite, `claude plugin eval` runs i
    its own folder, with the same prompt.
 5. **Spawn one blinded judge** on another model, as in `desk:arena`'s Phase C. It sees the
    outputs by label and the rubric, never a model name.
-6. **Check the chain from the transcripts, not from self-report.** Each subagent's
-   transcript is under this session's `~/.claude/projects/<slug>/<uuid>/subagents/`.
-   See which files each candidate actually opened, and grade from that and the code's
-   shape.
+6. **Check the chain from the transcripts, not from self-report.** In Claude Code each
+   subagent's transcript is under this session's
+   `~/.claude/projects/<slug>/<uuid>/subagents/`; on another harness, use its subagent
+   logs where it keeps them. See which files each candidate actually opened, and grade
+   from that and the code's shape. With no transcript to read, grade from the code's
+   shape alone and say so.
 7. **Read every output yourself**, end to end, and compare with the judge. Disagreement
    means a model is biased or the rubric is ambiguous. Synthesize.
 

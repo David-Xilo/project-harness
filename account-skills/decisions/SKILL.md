@@ -10,6 +10,9 @@ One table of everything only the operator (the person the session works for) can
 they scan it in a minute and answer "O20 done: key rotated" or "D3: B" instead of hunting
 through plans. Read only the places the plan names; never code, research or history.
 
+The word `apply` after the skill's name, or an answer the operator reports in chat ("O46
+done", "D3: B"), turns on the apply mode below.
+
 ## Where you are
 
 You run from a project's root folder. Read its `AGENTS.md` first; it says where the plan,

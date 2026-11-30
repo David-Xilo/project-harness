@@ -1,6 +1,6 @@
 ---
 name: figure-it-out
-description: "Design an auditable playbook when no narrower one fits: a large migration, an ambitious multi-part change, or work a human reviews after stepping away. Scales rigor to the task, runs a hypothesis loop, and logs decisions. Use for /desk:figure-it-out or 'figure it out'."
+description: "Design an auditable playbook when no narrower one fits: a large migration, an ambitious multi-part change, or work a human reviews after stepping away. Scales rigor to the task, runs a hypothesis loop, and logs decisions. Use for /desk:figure-it-out or 'figure it out'. Manual-only: run it only when asked for by name."
 disable-model-invocation: true
 ---
 
@@ -10,7 +10,7 @@ When the task matches no playbook, design one. The deliverable before any code i
 
 ## Start
 
-Open a todo list (TodoWrite if the session offers it, otherwise keep the list in your reply and update it at each phase) whose first item is to load the `desk:principles` skill. Then add the phases below as todos.
+Open a todo list (the session's todo tool if it has one, otherwise keep the list in your reply and update it at each phase) whose first item is to load the `desk:principles` skill. Then add the phases below as todos.
 
 ## Phase A: Frame
 
@@ -27,8 +27,8 @@ Present the framing and tradeoffs before committing to a long run. Reversible wo
 Decompose into atomic, independently-landable units. Sequence riskiest-unknown-first. Scaffold and verification come before features (the [foundational-thinking](../principles/references/foundational-thinking.md) reference).
 
 - Build the verification harness before the work, with the baseline captured from the pre-change state, so the check reads as "old value vs new value".
-- For one-way-door design decisions, run the [`desk:architect`](../architect/SKILL.md) skill (it runs [`desk:arena`](../arena/SKILL.md)). The Skill tool refuses both, so read `../architect/SKILL.md` and follow it. Skip it for mechanical work whose shape is already concrete. A second arena over a settled design is over-engineering (the [laziness-protocol](../principles/references/laziness-protocol.md) reference).
-- Decide what fans out. Parallelize only across seams, and give each worker its own worktree or branch (the [separate-before-serializing-shared-state](../principles/references/separate-before-serializing-shared-state.md) reference). Don't over-fan. Pick each subagent's `effort` for the job, per the Subagents section of the `desk:rigor` skill.
+- For one-way-door design decisions, run the [`desk:architect`](../architect/SKILL.md) skill (it runs [`desk:arena`](../arena/SKILL.md)). Both are manual-only, so read `../architect/SKILL.md` and follow it. Skip it for mechanical work whose shape is already concrete. A second arena over a settled design is over-engineering (the [laziness-protocol](../principles/references/laziness-protocol.md) reference).
+- Decide what fans out. Parallelize only across seams, and give each worker its own worktree or branch (the [separate-before-serializing-shared-state](../principles/references/separate-before-serializing-shared-state.md) reference). Don't over-fan. Pick each subagent's effort for the job, per the Subagents section of the `desk:rigor` skill.
 - Write the designed phase list down. That list is what the human reviews.
 
 Then execute the design. Add its steps to the todo list as concrete items between the Phase C and Phase D entries. Run each under the Phase C loop discipline, and weave the Phase D log through them, a row as each step lands, rather than saving the whole trail for the end.

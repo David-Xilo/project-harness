@@ -7,7 +7,7 @@ description: "Use for \"how does X work\", \"teach me this\", \"help me really u
 
 Explore the codebase to answer "how does X work?" questions. Produce architectural explanations at the level of a senior engineer onboarding onto a subsystem, enough to build a working mental model, not so much that it reads like annotated source code.
 
-Every spawn is an Agent tool subagent, `subagent_type: "general-purpose"`, told it is read-only (it reads, greps and runs read-only commands, and edits nothing). Explorers run on `sonnet`, which is fast; every explainer runs on `opus`.
+Every spawn is a subagent told it is read-only (it reads, greps and runs read-only commands, and edits nothing); in Claude Code that is the Agent tool with `subagent_type: "general-purpose"`. Explorers run on the fast model (`sonnet` in Claude Code); every explainer runs on the strong model (`opus` in Claude Code). On another harness, `../rigor/references/harness.md` maps these tools and model tiers.
 
 ## 1. Assess complexity
 

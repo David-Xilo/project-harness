@@ -13,7 +13,7 @@ lead.
    - **Shared mutable state.** Split the target by default
      (`separate-before-serializing-shared-state`); serialize only for a real invariant.
    - **Smallest safe split.** If one worker is best, say why.
-4. Hand the code to a subagent (`sonnet`, `opus` for the hardest parts) with a precise
+4. Hand the code to a subagent (the fast model, the strong one for the hardest parts) with a precise
    scope: the file paths, the named data shape and its structure (`model-the-domain`: a
    state machine over scattered booleans, a table over branching, a typed model over
    repeated shape assumptions), and what success looks like. When the implementation

@@ -5,14 +5,16 @@
 1. Put it where it belongs:
    - an engineering skill for every project: `desk/skills/<name>/` in the desk plugin's
      repository;
-   - a project's own skill (a verification skill, say): `<project>/.claude/skills/<name>/`.
+   - a project's own skill (a verification skill, say): `<name>/` in the project's skill
+     folder (`.claude/skills/` in Claude Code, `.agents/skills/` on another harness).
    Edit the source, never an installed copy.
 2. Write it like its siblings in that folder: a frontmatter `name` and a `description`
    that leads with when to use it, then the steps. Big detail goes in `references/`, a
    script in `scripts/`.
 3. Check it: the frontmatter parses, every referenced file exists, every link to another
-   skill resolves. For a plugin skill, run `/reload-plugins` and confirm it shows in
-   the skill list.
+   skill resolves. For a plugin skill, reload it (`/reload-plugins` in Claude Code; on
+   another harness, reinstall it and start a new session) and confirm it shows in the
+   skill list.
 4. Run it once on real material in a fresh session, as its use would. Write test cases
    only when the skill is structural (it parses or produces a format); skip them for a
    judgment skill.

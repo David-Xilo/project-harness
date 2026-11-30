@@ -1,6 +1,6 @@
 ---
 name: reflect
-description: "Spawn three parallel review subagents over the active transcript, surface learnings, and route each to a concrete edit on an existing skill. With 'correct', instead find the mistakes agents keep repeating in this repo and make each one impossible (architecture, types, a lint, a test, docs last). Use when the user says reflect, runs /desk:reflect, or /desk:reflect correct."
+description: "Spawn three parallel review subagents over the active transcript, surface learnings, and route each to a concrete edit on an existing skill. With 'correct', instead find the mistakes agents keep repeating in this repo and make each one impossible (architecture, types, a lint, a test, docs last). Use when the user says reflect, runs /desk:reflect, or /desk:reflect correct. Manual-only: run it only when asked for by name."
 disable-model-invocation: true
 ---
 
@@ -12,7 +12,7 @@ Invoke when the user says "reflect" or "/desk:reflect". When they ask to stop a 
 
 ## 1. Locate the active transcript
 
-Before fanning out, find this conversation's transcript in `~/.claude/projects/<slug>/`. The slug is the project path with every character other than a letter or digit changed to `-`, so `/home/you/my_proj` is `-home-you-my-proj`. Do not glob across `~/.claude/projects/*/`. That crosses project boundaries and reads private chats from unrelated projects.
+Before fanning out, find this conversation's transcript. In Claude Code it is in `~/.claude/projects/<slug>/`. The slug is the project path with every character other than a letter or digit changed to `-`, so `/home/you/my_proj` is `-home-you-my-proj`. Do not glob across `~/.claude/projects/*/`. That crosses project boundaries and reads private chats from unrelated projects. On another harness, find its session log for this conversation (`../rigor/references/harness.md`); when it keeps none you can read, write this conversation's turns from your own context to a file and give the reviewers that.
 
 ```bash
 ls -t ~/.claude/projects/<slug>/*.jsonl ~/.claude/projects/<slug>/*/subagents/*.jsonl 2>/dev/null | head -10
@@ -22,23 +22,23 @@ That covers the session (`<session>.jsonl`) and subagent (`<session>/subagents/<
 
 ## 2. Spawn three reviewers in parallel
 
-One message, three Agent tool calls, `subagent_type: "general-purpose"`. Reviewers need MCP access to look up the tickets, chat threads, and observability traces the transcript references, and `general-purpose` keeps the session's MCP servers. Each prompt template tells the reviewer not to modify files.
+One message, three subagents (in Claude Code three Agent tool calls with `subagent_type: "general-purpose"`). Reviewers need MCP access to look up the tickets, chat threads, and observability traces the transcript references, so spawn a kind of subagent that keeps the session's MCP servers, as `general-purpose` does. Each prompt template tells the reviewer not to modify files.
 
 Pick each subagent's reasoning level for the job, per the Subagents section of the `desk:rigor` skill. The defaults:
 
-| Lens | `model` | `effort` | Prompt template |
+| Lens | Model | Effort | Prompt template |
 |---|---|---|---|
-| Judgment | `opus` | `xhigh` | `references/judgment-reviewer.md` |
-| Tooling | `sonnet` | `high` | `references/tooling-reviewer.md` |
-| Divergent | `opus` | `xhigh` | `references/divergent-reviewer.md` |
+| Judgment | strong | highest | `references/judgment-reviewer.md` |
+| Tooling | fast | high | `references/tooling-reviewer.md` |
+| Divergent | strong | highest | `references/divergent-reviewer.md` |
 
-The tooling lens runs on a different model so its blind spots differ from the other two.
+In Claude Code, strong is `model: "opus"` with `effort: "xhigh"` and fast is `model: "sonnet"` with `effort: "high"`. The tooling lens runs on a different model so its blind spots differ from the other two. On another harness, `../rigor/references/harness.md` maps these tools and model tiers.
 
 Pass each template verbatim, substituting the transcript path or digest where marked. Reviewers return findings in the Agent response body.
 
 ## 3. Synthesize
 
-One Agent call, `subagent_type: "general-purpose"`, `model: "opus"`, `effort: "xhigh"`. It spot-verifies citations through MCP, so it keeps the session's MCP servers. Pass `references/synthesizer.md` verbatim, with each reviewer's full output inlined where marked. It returns an Accepted / Rejected / Backlog list.
+One subagent on the strong model at the highest effort (in Claude Code one Agent call, `subagent_type: "general-purpose"`, `model: "opus"`, `effort: "xhigh"`). It spot-verifies citations through MCP, so it keeps the session's MCP servers. Pass `references/synthesizer.md` verbatim, with each reviewer's full output inlined where marked. It returns an Accepted / Rejected / Backlog list.
 
 ## 4. Structural enforcement check
 
@@ -52,7 +52,7 @@ File each Backlog item to your team's devex or backlog tracker without waiting. 
 
 Edit only what the project owns. A skill that ships in a plugin (a `<plugin>:<name>` skill, such as `desk:how`) is not edited in place:
 
-- A lesson that belongs to this project goes in the project's `.claude/skills/` (a new or existing project skill) or in its CLAUDE.md (AGENTS.md when no CLAUDE.md exists).
+- A lesson that belongs to this project goes in the project's skill folder (a new or existing project skill; `.claude/skills/` in Claude Code, `.agents/skills/` on another harness) or in its agent instruction file (`AGENTS.md`, or `CLAUDE.md` in a project that keeps its rules there).
 - A lesson that would change the desk plugin for every project (a desk skill's text, its agents, its manifest) is a `desk change:` row. Report it to the user as a suggested change. Do not edit the plugin.
 
 Follow each approved row's Routing exactly:
@@ -60,7 +60,7 @@ Follow each approved row's Routing exactly:
 - Trivial existing-skill edit (a one-line bullet, a tightened sentence, a stale fact corrected): the parent does it directly.
 - Substantive existing-skill edit (a new section, a new pattern table, more than ~10 lines): draft it in the shape of the skill's siblings, load the skill in a fresh session, and run it once on real material. Iterate until it does what the row asked.
 - `tune description: <skill path>` (the skill exists but didn't trigger when it should have): rewrite the description so its trigger words come first, then check in a fresh session that it fires on the prompt that missed it.
-- `new skill: <kebab-name>`: draft it in the project's `.claude/skills/<kebab-name>/SKILL.md`, in the shape of the skills around it, and run it once on real material. Do not invent the shape ad hoc.
+- `new skill: <kebab-name>`: draft it as `<kebab-name>/SKILL.md` in the project's skill folder, in the shape of the skills around it, and run it once on real material. Do not invent the shape ad hoc.
 
 If your environment ships a SKILL.md validator, run it on every touched skill before declaring done.
 

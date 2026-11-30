@@ -6,10 +6,13 @@ argument-hint: [days, default 7]
 
 # Analyze workflow
 
-Find where the operator's time went in Claude Code over the last `$ARGUMENTS` days
-(default 7) and cut the biggest sinks. The operator is the person the session works for.
-Read-only on the transcripts; the only edits you make are allow rules in their settings,
-after showing them.
+Find where the operator's time went in Claude Code and cut the biggest sinks. The window
+is the number of days the operator wrote after the skill's name, 7 when they wrote none.
+The operator is the person the session works for. Read-only on the transcripts; the only
+edits you make are allow rules in their settings, after showing them.
+
+The transcripts and settings this skill reads are Claude Code's, whichever harness runs
+it. It has no parser for another harness's history: asked for one, say so and stop.
 
 ## The transcripts
 
@@ -52,8 +55,8 @@ project.
 
 ## Measure
 
-Write one throwaway Python script in the session scratchpad, run it with `python3 -I`,
-and discard it: read line by line, never print record bodies, and sum the signals per
+Write one throwaway Python script where the project's rules put scratch files (else the
+harness's scratch or temp folder), run it with `python3 -I`, and discard it: read line by line, never print record bodies, and sum the signals per
 project and overall. For each prompt the operator answered or rule denial on `Bash`, take
 the command after any leading assignments and `cd` segments and count its first two words,
 so the commands prompted most often become allow-rule candidates; leave out anything

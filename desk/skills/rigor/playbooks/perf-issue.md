@@ -15,7 +15,7 @@ measurement; don't read the source instead of measuring.
    6. Do it concurrently.
    7. Do it cheaper.
 3. Plan the fix from the trace. If it crosses a function boundary, `desk:architect` first.
-   Hand the change to a subagent (`sonnet`, or `opus` for a subtle one). Review the diff
+   Hand the change to a subagent (the fast model, or the strong one for a subtle change). Review the diff
    and capture a trace after the fix. Check each attempt before the next
    (`sequence-verifiable-units`).
 4. Parse and compare the two artifacts (load them into sqlite, diff them).

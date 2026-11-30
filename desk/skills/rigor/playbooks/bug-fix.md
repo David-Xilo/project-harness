@@ -20,7 +20,7 @@ justifies ships, nothing more.
    the code runs; don't guess. Drive a long hunt with `/loop`. Confirm the surviving
    mechanism with runtime evidence before step 3.
 3. Plan the fix. If it crosses a function boundary, `desk:architect` first. Hand the change to
-   a subagent (`sonnet`, or `opus` for a subtle one) with a precise scope.
+   a subagent (the fast model, or the strong one for a subtle fix) with a precise scope.
 4. Verify on the same surface: the original repro now passes. "Inconclusive" or the wrong
    surface is not a pass: say so. Unit tests show branch behaviour, not that the bug is
    gone.

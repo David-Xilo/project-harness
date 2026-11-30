@@ -3,8 +3,9 @@
 **You own the resume point. Read the prior trail; don't redo it.** This playbook is for
 taking over a specific chat, branch or PR.
 
-1. Find the prior trail: its transcript (`~/.claude/projects/<slug>/<uuid>.jsonl`, this
-   project's folder only), a `desk:show-me-your-work` trail in `.audit/`, a pushed branch
+1. Find the prior trail: its transcript (in Claude Code
+   `~/.claude/projects/<slug>/<uuid>.jsonl`, this project's folder only; on another
+   harness, its own session log), a `desk:show-me-your-work` trail in `.audit/`, a pushed branch
    or open PR, or the repository's plan. Read the last messages first, then
    scan back for the decision points. Parse a long transcript in a subagent and keep the
    reduced timeline here (`guard-the-context-window`).

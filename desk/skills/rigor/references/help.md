@@ -119,8 +119,8 @@ principle ("apply prove-it-works: show me the real output").
 |---|---|
 | The mode stopped applying after a few turns | Start each new task with `/desk:rigor` |
 | A question was taken as the next step of the last task | Say "new task" |
-| Runs cost more than expected | Save `/desk:rigor` for work that needs it; ask for fewer reviewers or `sonnet` workers |
-| Parallel agents overwrote each other | Give each its own worktree (`isolation: "worktree"`) or folder |
+| Runs cost more than expected | Save `/desk:rigor` for work that needs it; ask for fewer reviewers or fast-model workers |
+| Parallel agents overwrote each other | Give each its own git worktree or folder |
 | An unattended run moved but finished nothing | `/loop` needs a check that can pass or fail, not a duration |
 | The reply claims success from a green build | Ask for the real command, flow, value or profile (`prove-it-works`) |
 | A skill misbehaved | Fix it in its own commit, not inside the work where it went wrong |
