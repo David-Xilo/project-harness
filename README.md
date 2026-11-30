@@ -1,9 +1,9 @@
 # project-harness
 
-Engineering skills for Claude Code, packaged as one plugin: `desk`. Use them to
-understand code before you change it, design and verify changes, review diffs, and write
-docs. They work in any project, in the CLI and in the Claude desktop app, and they
-assume no particular workflow.
+Engineering skills for coding agents. `desk` is a Claude Code plugin; the same skills, and
+the account skills beside them, also install into Codex, Antigravity and Gemini CLI. Use
+them to understand code before you change it, design and verify changes, review diffs,
+and write docs. They work in any project and assume no particular workflow.
 
 Until v0.2.0, this repository also held a harness for running several sessions in
 parallel: mods, hooks, git rules and workspace templates. That is gone. The
@@ -11,7 +11,7 @@ parallel: mods, hooks, git rules and workspace templates. That is gone. The
 
 ## Install
 
-Add this repository as a plugin marketplace, then install the plugin for your user, so
+In Claude Code, add this repository as a plugin marketplace, then install the plugin for your user, so
 every project gets it:
 
 ```sh
@@ -22,6 +22,8 @@ claude plugin install desk@project-harness --scope user
 To run the skills from a local checkout instead, pass its path to `marketplace add`.
 
 Restart any open session, then type `/desk:` to list the skills.
+
+For any other harness, see [Harnesses](#harnesses).
 
 ## The skills
 
@@ -40,7 +42,7 @@ Restart any open session, then type `/desk:` to list the skills.
 | `/desk:interrogate` | Review a diff from subagents on other models |
 | `/desk:code-cleanup` | Run a maintenance pass: comments, dead code, duplication, tests and a verdict on the design |
 | `/desk:show-me-your-work` | Keep a log of each decision and its evidence during a long run, and check it at the end |
-| `/desk:reflect` | Turn what went wrong in a chat into fixes for the project's skills and CLAUDE.md; `/desk:reflect correct` makes a mistake agents keep repeating impossible (architecture, types, a lint, then a test) |
+| `/desk:reflect` | Turn what went wrong in a chat into fixes for the project's skills and its `AGENTS.md` or `CLAUDE.md`; `/desk:reflect correct` makes a mistake agents keep repeating impossible (architecture, types, a lint, then a test) |
 | `/desk:create-verification-skill`, `/desk:maintain-verification-skill` | Give the project a skill that drives the real app to verify a change, and keep it true |
 | `/desk:benchmark-checklist` | Vet a performance measurement before you report or act on it |
 | `/desk:typescript-best-practices` | Write TypeScript with types that make bad states impossible |
@@ -50,14 +52,15 @@ Restart any open session, then type `/desk:` to list the skills.
 Not sure which skill fits? Ask `/desk:rigor help`.
 
 Most skills are manual-only (`disable-model-invocation: true`): they cost nothing until you
-type them. `how`, `sharpen`, `blast-radius`, `tdd`, `principles`, `show-me-your-work`,
+type them. A harness that ignores that key lists them like any other skill, so each one's
+description ends by saying it runs only when asked for by name. `how`, `sharpen`, `blast-radius`, `tdd`, `principles`, `show-me-your-work`,
 `no-comments`, `unslop` and `typescript-best-practices` also load on their own when a task
 matches.
 
 `kickoff`, `decisions`, `refactor` and `analyze-workflow` are account skills, not plugin
 skills, and each runs as `/<name>`. Their source is in [account-skills/](account-skills/):
-one `SKILL.md` per skill, no scripts and no reference files, installed into
-`~/.claude/skills/` by `account-skills/build.sh --install`. Each runs from a project's
+one `SKILL.md` per skill, no scripts and no reference files, installed into every harness
+on the machine by `./install.sh`. Each runs from a project's
 root folder and reads that project's `AGENTS.md` to learn where its plan, its items
 waiting on the operator (the person the session works for), its decision log, its check
 and its git rules live; it names no project and keeps no files between runs.
@@ -67,11 +70,52 @@ Skills from other authors are installed unchanged and pinned to a reviewed commi
 `third-party-skills/sync.sh` checks the installed copies, shows what changed upstream and
 installs an update once you accept it.
 
+## Harnesses
+
+Every skill names a job, gives its Claude Code tool in parentheses, and says what to do on
+a harness without one. [harness.md](desk/skills/rigor/references/harness.md) maps the
+tools, model tiers and folders for the desk skills.
+
+| Harness | Account and third-party skills | desk skills | How `/kickoff` starts work |
+|---|---|---|---|
+| Claude Code, CLI and desktop app | `./install.sh`, `third-party-skills/sync.sh --install` | the plugin, as above | desktop sessions; in the CLI, subagents in worktrees |
+| Codex | the same two commands | `./install.sh --to codex desk` | subagents in worktrees |
+| Antigravity | the same two commands | `./install.sh --to antigravity desk` | subagents in worktrees |
+| Gemini CLI | the same two commands | `./install.sh --to gemini desk` | subagents in worktrees, else printed briefs |
+| Another harness | add `--to <its skill folder>`, or `--to agents` for `~/.agents/skills` | `./install.sh --to <folder> desk` | printed briefs to start by hand |
+
+```sh
+./install.sh                 # the account skills, into every harness found on this machine
+./install.sh --check         # is each installed copy equal to this checkout?
+./install.sh --link          # symlink to this checkout instead of copying
+./install.sh --to codex desk # the desk skills, into one harness
+```
+
+- With no `--to`, both scripts install into every harness whose home folder exists;
+  [harnesses.sh](shared/harnesses.sh) holds the folders.
+- `install.sh` replaces only a skill it installed. A folder of the same name that it did
+  not install stays, and the run exits 1; `--force` replaces it. Skills installed by the
+  old `account-skills/build.sh` need `--force` once.
+- Codex does not list a skill folder that is a symlink, so `--link` gives it copies.
+  Codex and Gemini CLI also read `~/.agents/skills`: install there or into their own
+  folder, never both.
+- Outside Claude Code the desk skills load under their bare names (`how`, not
+  `desk:how`), and a step that asks for a model on another tier runs on the models that
+  harness has.
+- What was checked: `claude plugin validate` passes, and Codex lists every skill
+  `install.sh` copies (`codex debug prompt-input`). Antigravity's and Gemini CLI's
+  folders and frontmatter rules come from the files they ship; no session was run in
+  either.
+
 ## More
 
 - [shared/working-rules.md](shared/working-rules.md): the author's rules for every
   project on one machine, and [shared/doc-budget.sh](shared/doc-budget.sh), a check that
   fails when a plan file is over its size budget or still holds finished rows.
+- [shared/harness-lint.sh](shared/harness-lint.sh): this repository's check. It fails when
+  a skill or script names a Claude Code tool, command, model or folder without saying so
+  in the same paragraph, uses `$ARGUMENTS`, or has frontmatter another harness would
+  trip on.
 
 - [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md),
   [SECURITY.md](SECURITY.md), [LICENSE](LICENSE) (MIT).

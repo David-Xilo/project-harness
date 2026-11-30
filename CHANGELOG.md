@@ -8,6 +8,24 @@ brings.
 The desk plugin drops from 31 skills to 23, and only 9 of them load on their own. The
 version moves to 1.1.0 so `claude plugin update desk@project-harness` picks the change up.
 
+- Every skill runs on any agent harness. A skill names a job, gives its Claude Code tool,
+  command or model in parentheses, and says what a harness without it does;
+  `desk/skills/rigor/references/harness.md` maps tools, model tiers and folders for the
+  desk skills. Skills no longer use `$ARGUMENTS` or `${CLAUDE_SKILL_DIR}` paths, and a
+  manual-only skill says so in its description, for a harness that ignores
+  `disable-model-invocation`.
+- `install.sh` replaces `account-skills/build.sh`: it installs the account skills, and
+  the desk skills on request, into the skill folders of Claude Code, Antigravity, Codex
+  and Gemini CLI, by copy or symlink, and replaces only what it installed.
+  `third-party-skills/sync.sh` works on the same folders.
+- `/kickoff` finds each repository's base branch (the branch the git rule names, or a
+  long-lived branch ahead of `origin/HEAD`), starts streams as desktop sessions, else as
+  subagents in worktrees it makes, else as printed briefs, and its hub-merge reviewer
+  falls back to a fresh-context subagent, then to the operator.
+- `/refactor` reviews its diff with the harness's own review command or by reading it,
+  and no longer loads on "simplify" or "clean up".
+- `shared/harness-lint.sh` fails on a Claude Code-only name with no "Claude Code" beside
+  it, on `$ARGUMENTS`, and on frontmatter another harness would trip on.
 - `/kickoff` gains a hub merge, off by default. Where a project's `AGENTS.md` has a `Hub
   merge` line, the hub merges a stream's PR when it is eligible by that line, its head
   contains the base tip, the project's check passes at that commit and a reviewer

@@ -1,6 +1,7 @@
 # Third-party skills
 
-Skills written by other people, installed unchanged into `~/.claude/skills/`. This folder
+Skills written by other people, installed unchanged into the skill folder of every agent
+harness on this machine (Claude Code, Antigravity, Codex, Gemini CLI). This folder
 holds no skill text: [sources.tsv](sources.tsv) names each skill, its repository, its path
 there and the commit it is pinned to, and [sync.sh](sync.sh) keeps the installed copies
 equal to those commits.
@@ -14,7 +15,7 @@ equal to those commits.
 | `prototype` | mattpocock/skills | Builds a throwaway prototype to answer one design question. |
 | `wizard` | mattpocock/skills | Writes an interactive script that walks a person through steps only they can do. |
 | `handoff` | mattpocock/skills | Writes a handoff document for a fresh session. |
-| `writing-for-agents` | mattpocock/skills | Rules for writing skills, `AGENTS.md` and `CLAUDE.md`. |
+| `writing-for-agents` | mattpocock/skills | Rules for writing skills and agent instruction files (`AGENTS.md`, `CLAUDE.md`). |
 
 ## Use
 
@@ -25,7 +26,11 @@ cd third-party-skills
 ./sync.sh --diff             # fetch, then list what changed upstream since each pin
 ./sync.sh --diff wizard      # the full upstream diff for one skill
 ./sync.sh --accept wizard    # move that pin to the fetched commit and install it
+./sync.sh --to codex --check # one harness, or a folder; repeat --to for more
 ```
+
+Without `--to`, the script works on `$SKILLS_DEST` when it is set, else on every harness
+whose home folder exists; [harnesses.sh](../shared/harnesses.sh) holds the folders.
 
 `--check` exits 1 when a copy is missing or differs. `--accept` with no name accepts every
 changed skill. It never fetches, so it accepts only what the last `--diff` showed. Commit

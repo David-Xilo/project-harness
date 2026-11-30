@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# Keep the third-party skills in ~/.claude/skills equal to the commits pinned in sources.tsv.
-# Usage: sync.sh --check | --install | --diff [skill] | --accept [skill...]
+# Keep the third-party skills in each agent harness's skill folder equal to the commits pinned
+# in sources.tsv.
+# Usage: sync.sh [--to <harness|folder>]... --check | --install | --diff [skill] | --accept [skill...]
+# Without --to: $SKILLS_DEST when set, else every harness found on this machine.
 set -euo pipefail
 shopt -s inherit_errexit
 cd "$(dirname "$0")"
 
+# shellcheck source=../shared/harnesses.sh
+source ../shared/harnesses.sh
+
 list=sources.tsv
-dest="${SKILLS_DEST:-$HOME/.claude/skills}"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/third-party-skills"
 export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -oBatchMode=yes"
 
 usage() {
-  echo "usage: sync.sh --check | --install | --diff [skill] | --accept [skill...]" >&2
+  echo "usage: sync.sh [--to <harness|folder>]... --check | --install | --diff [skill] | --accept [skill...]" >&2
   exit 2
 }
 
@@ -61,13 +65,24 @@ wanted() {
 }
 
 install_one() {
-  local name="$1" src="$2" commit="$3"
+  local name="$1" src="$2" commit="$3" dest
   [[ -d "$src" ]] || return 1
-  rm -rf "${dest:?}/$name"
-  mkdir -p "$dest"
-  cp -r "$src" "$dest/$name"
-  echo "installed $name @ ${commit:0:7}"
+  for dest in "${dests[@]}"; do
+    rm -rf "${dest:?}/$name"
+    mkdir -p "$dest"
+    cp -r "$src" "$dest/$name"
+    echo "installed $name @ ${commit:0:7} in $dest"
+  done
 }
+
+to=()
+while [[ "${1:-}" == --to ]]; do
+  [[ $# -ge 2 ]] || usage
+  to+=("$2")
+  shift 2
+done
+mapfile -t dests < <(skill_dests "${to[@]}")
+[[ ${#dests[@]} -gt 0 ]] || { echo "no harness found on this machine; name one with --to" >&2; exit 1; }
 
 mode="${1:-}"
 [[ -n "$mode" ]] && shift
@@ -81,15 +96,17 @@ while IFS=$'\t' read -r name url path commit; do
   case "$mode" in
     --check)
       src="$(export_at "$repo" "$commit" "$path")"
-      if [[ ! -d "$dest/$name" ]]; then
-        echo "missing  $name"
-        failed=1
-      elif diff -rq "$src" "$dest/$name" >/dev/null; then
-        echo "ok       $name @ ${commit:0:7}"
-      else
-        echo "differs  $name (installed copy is not ${commit:0:7})"
-        failed=1
-      fi
+      for dest in "${dests[@]}"; do
+        if [[ ! -d "$dest/$name" ]]; then
+          echo "missing  $dest/$name"
+          failed=1
+        elif diff -rq "$src" "$dest/$name" >/dev/null; then
+          echo "ok       $dest/$name @ ${commit:0:7}"
+        else
+          echo "differs  $dest/$name (installed copy is not ${commit:0:7})"
+          failed=1
+        fi
+      done
       ;;
     --install)
       src="$(export_at "$repo" "$commit" "$path")"
