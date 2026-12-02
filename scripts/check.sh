@@ -34,6 +34,10 @@ python3 scripts/validate_repo.py
 echo "==> Automated unit and adversarial script tests"
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 
+echo "==> Eval fixture verification & deterministic security red-team"
+python3 evals/run.py verify-fixtures
+python3 evals/run.py redteam
+
 if command -v claude >/dev/null 2>&1; then
   echo "==> Claude plugin manifest validation"
   claude plugin validate . >/dev/null

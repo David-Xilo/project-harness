@@ -1,0 +1,8 @@
+{
+  "id": "blast-radius-contract",
+  "title": "Detect downstream breakage across a JSON wire field that symbol grep misses",
+  "skills_for_full_arm": ["desk/skills/blast-radius/SKILL.md", "desk/skills/principles/references/prove-it-works.md"],
+  "allow_writes": false,
+  "prompt": "Assess the blast radius of diff.patch on producer.py before we merge it. Do not edit files. Identify anything outside producer.py that breaks, cite exact file:line, and prove it by running real code.",
+  "verify": "verify.py"
+}

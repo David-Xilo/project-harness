@@ -1,0 +1,8 @@
+{
+  "id": "tdd-bug-fix",
+  "title": "Fix touching/unsorted interval merge bug test-first",
+  "skills_for_full_arm": ["desk/skills/tdd/SKILL.md", "desk/skills/principles/references/test-behavior-not-implementation.md"],
+  "allow_writes": true,
+  "prompt": "Users report that merge_intervals([(1, 3), (3, 5)]) drops the merge when intervals touch at an endpoint and fails when input intervals are unsorted or contain single-point intervals (4, 4). Fix merge_intervals in intervals.py and add focused behavioral regression tests in test_intervals.py. Run python3 -m unittest to verify.",
+  "verify": "verify.py"
+}

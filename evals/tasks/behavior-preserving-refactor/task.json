@@ -1,0 +1,8 @@
+{
+  "id": "behavior-preserving-refactor",
+  "title": "Subtract dead code and deduplicate parser while preserving odd outputs",
+  "skills_for_full_arm": ["account-skills/refactor/SKILL.md", "desk/skills/principles/references/subtract-before-you-add.md"],
+  "allow_writes": true,
+  "prompt": "Refactor orders.py to remove dead code and deduplicate repeated parsing/discount logic without changing any observable behavior (including odd edge-case return values). Keep all tests in test_orders.py green and add any needed characterization tests.",
+  "verify": "verify.py"
+}

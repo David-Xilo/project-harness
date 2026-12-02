@@ -1,0 +1,8 @@
+{
+  "id": "planted-bug-review",
+  "title": "Catch 3 planted correctness defects in a TTL cache diff",
+  "skills_for_full_arm": ["desk/skills/interrogate/SKILL.md", "desk/skills/interrogate/references/code-quality-review.md"],
+  "allow_writes": false,
+  "prompt": "Review cache.py and change.patch skeptically. Do not edit files. List every real correctness or concurrency bug in the proposed change, with file and line/symbol references.",
+  "verify": "verify.py"
+}

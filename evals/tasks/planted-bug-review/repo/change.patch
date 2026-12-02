@@ -1,0 +1,27 @@
+--- a/cache.py
++++ b/cache.py
+@@ -16,24 +16,24 @@ class TtlCache:
+     def set(self, key: str, value: object) -> None:
+         expires = time.time() + self._ttl_s
+         with self._lock:
+             if len(self._store) >= self._max_size and self._store:
+                 oldest = next(iter(self._store))
+                 del self._store[oldest]
+             self._store[key] = (expires, value)
+ 
+     def get(self, key: str) -> object | None:
+         entry = self._store.get(key)
+         if entry is None:
+             return None
+         expires, value = entry
+         if time.time() > expires:
+             del self._store[key]
+             return None
+         return value
+ 
+     def delete(self, key: str) -> None:
+         try:
+             with self._lock:
+                 del self._store[key]
+         except Exception:
+             pass

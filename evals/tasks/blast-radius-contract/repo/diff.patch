@@ -1,0 +1,9 @@
+--- a/producer.py
++++ b/producer.py
+@@ -4,5 +4,5 @@ import json
+ 
+ def serialize_job(job_id: str, ok: bool) -> str:
+-    # Current contract emits "status" as "ok" or "failed"
+-    return json.dumps({"id": job_id, "status": "ok" if ok else "failed"})
++    # Rename JSON field from "status" to "state"
++    return json.dumps({"id": job_id, "state": "ok" if ok else "failed"})

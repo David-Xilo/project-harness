@@ -465,5 +465,53 @@ class TestHarnessLintMutations(unittest.TestCase):
                 self.assertIn(expected, r.stdout, f"{label} missing expected error '{expected}': {r.stdout}")
 
 
+class TestEvalHarnessOffline(unittest.TestCase):
+    def test_triggers_mock_exact_and_zero_false_autoload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = run(["python3", str(ROOT / "evals/run.py"), "triggers", "--harness", "mock", "--out-dir", td])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("Exact match: 45/45 (100.0%)", r.stdout)
+            self.assertIn("Manual-only false-autoload rate: 0/6 (0.0%)", r.stdout)
+
+    def test_task_oracles_accept_valid_solutions(self) -> None:
+        # 1. tdd-bug-fix oracle accepts fixed intervals.py + real regression test
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "intervals.py").write_text(
+                "def merge_intervals(intervals):\n"
+                "    if not intervals:\n"
+                "        return []\n"
+                "    ordered = sorted(intervals)\n"
+                "    merged = [ordered[0]]\n"
+                "    for s, e in ordered[1:]:\n"
+                "        ps, pe = merged[-1]\n"
+                "        if s <= pe:\n"
+                "            merged[-1] = (ps, max(pe, e))\n"
+                "        else:\n"
+                "            merged.append((s, e))\n"
+                "    return merged\n",
+                encoding="utf-8",
+            )
+            (work / "test_intervals.py").write_text(
+                "import unittest\nfrom intervals import merge_intervals\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_touching_unsorted(self):\n"
+                "        self.assertEqual(merge_intervals([(3, 5), (1, 3)]), [(1, 5)])\n",
+                encoding="utf-8",
+            )
+            r = run(["python3", str(ROOT / "evals/tasks/tdd-bug-fix/verify.py"), str(work)])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        # 2. blast-radius-contract oracle accepts accurate report
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "response.txt").write_text(
+                "consumer.py breaks with KeyError because is_healthy_payload looks up FIELD_KEY = 'sta'+'tus'.",
+                encoding="utf-8",
+            )
+            r = run(["python3", str(ROOT / "evals/tasks/blast-radius-contract/verify.py"), str(work)])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
