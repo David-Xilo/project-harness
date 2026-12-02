@@ -119,6 +119,10 @@ maps those roles to each harness in one place.
 - [shared/harness-lint.sh](shared/harness-lint.sh): enforces model- and harness-agnostic
   skills (no vendor model or tool names outside the adapter layer, no `$ARGUMENTS`, valid
   portable frontmatter, and manual-only disclosure in descriptions).
+- [scripts/check.sh](scripts/check.sh) and [evals/](evals/): the repository's zero-network
+  verification gate (syntax, lint, structural validator, 14 unit/adversarial tests,
+  deterministic security red-team, plugin manifest validation, and `gitleaks`), plus the
+  multi-harness trigger-routing and paired A/B coding ablation runner (`evals/run.py`).
 
 - [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md),
   [SECURITY.md](SECURITY.md), [LICENSE](LICENSE) (MIT).

@@ -3,35 +3,55 @@
 Each release is a milestone or a patch between milestones; its tag notes list what it
 brings.
 
-## Unreleased (v1.1.0)
+## v1.1.0 (2026-12-02)
 
 The desk plugin drops from 31 skills to 23, and only 9 of them load on their own. The
 version moves to 1.1.0 so `claude plugin update desk@project-harness` picks the change up.
 
-- Every skill runs on any agent harness. A skill names a job, gives its Claude Code tool,
-  command or model in parentheses, and says what a harness without it does;
-  `desk/skills/rigor/references/harness.md` maps tools, model tiers and folders for the
-  desk skills. Skills no longer use `$ARGUMENTS` or `${CLAUDE_SKILL_DIR}` paths, and a
-  manual-only skill says so in its description, for a harness that ignores
+- Every skill is model- and harness-agnostic: skill prose uses capability tiers (`strong`,
+  `independent strong`, `fast`, `cheap`), effort levels, and generic jobs rather than
+  vendor model names or harness-specific tools. `desk/skills/rigor/references/harness.md`
+  and `shared/harnesses.sh` hold all harness mappings in one adapter layer. Skills no
+  longer use `$ARGUMENTS` or `${CLAUDE_SKILL_DIR}`, align scratch files to `.scratch/<task>/`,
+  and disclose manual-only invocation in their description for harnesses that ignore
   `disable-model-invocation`.
 - `install.sh` replaces `account-skills/build.sh`: it installs the account skills, and
   the desk skills on request, into the skill folders of Claude Code, Antigravity, Codex
-  and Gemini CLI, by copy or symlink, and replaces only what it installed.
-  `third-party-skills/sync.sh` works on the same folders.
+  and Gemini CLI, by copy or symlink, stays compatible with macOS Bash 3.2, and replaces
+  only what it installed (marked with `.project-harness`).
+- `third-party-skills/sync.sh` installs across the same multi-harness folders, rejects
+  symlinks in upstream skill folders, keys its clone cache by owner+repo to prevent
+  basename collisions, requires 40-char hex SHAs and safe relative paths in `sources.tsv`,
+  protects unmanaged skill directories unless `--force` is passed, and closes the
+  `--diff` → `--accept` TOCTOU window.
+- `shared/doc-budget.sh` strips fenced code blocks before matching with `grep -nE`
+  (fixing `gawk` `-v` backslash corruption while preserving line numbers) and fails loudly
+  on invalid `--done` regexes.
+- `desk/skills/show-me-your-work/scripts/log.sh` serializes header initialization and
+  appends with `flock` when available and neutralizes leading-whitespace and `|`
+  spreadsheet formula prefixes.
+- `shared/hub-merge-gate.sh` provides a deterministic pre-merge security gate wired into
+  `/kickoff`'s Hub merge: it rejects drafts, wrong base branches, oversized diffs,
+  operator-pending markers, dirty or behind worktrees, and any PR touching protected
+  control or check files (`AGENTS.md`, `CLAUDE.md`, `.github/`, build manifests, check
+  scripts) before running unattended checks or `gh pr merge`.
+- `shared/harness-lint.sh` enforces model- and harness-agnosticism across all skills,
+  agents, and scripts outside the adapter layer.
+- Added repo-root `AGENTS.md`, `scripts/check.sh`, `scripts/validate_repo.py`,
+  `tests/test_scripts.py` (14 unit and adversarial regression tests), `.github/workflows/ci.yml`
+  (Ubuntu `mawk`/`gawk`, macOS Bash 3.2, and `gitleaks`), and the stdlib Python
+  multi-harness evaluation and red-team suite in `evals/` (`evals/run.py`, 45 trigger
+  cases, 4 frozen ablation tasks with bidirectional deterministic oracles, and 10
+  deterministic red-team checks).
 - `/kickoff` finds each repository's base branch (the branch the git rule names, or a
-  long-lived branch ahead of `origin/HEAD`), starts streams as desktop sessions, else as
-  subagents in worktrees it makes, else as printed briefs, and its hub-merge reviewer
-  falls back to a fresh-context subagent, then to the operator.
-- `/refactor` reviews its diff with the harness's own review command or by reading it,
-  and no longer loads on "simplify" or "clean up".
-- `shared/harness-lint.sh` fails on a Claude Code-only name with no "Claude Code" beside
-  it, on `$ARGUMENTS`, and on frontmatter another harness would trip on.
-- `/kickoff` gains a hub merge, off by default. Where a project's `AGENTS.md` has a `Hub
-  merge` line, the hub merges a stream's PR when it is eligible by that line, its head
-  contains the base tip, the project's check passes at that commit and a reviewer
-  subagent on another model finds nothing; every other PR stays with the operator. The
-  hub reads plans from each repository's remote default branch, gates one PR at a time
-  per repository, and moves a root with submodules in one root PR per wave.
+  long-lived branch ahead of `origin/HEAD`), starts streams via session launcher, parallel
+  subagents in isolated worktrees, or printed briefs, and gates low-risk PRs through
+  `shared/hub-merge-gate.sh` before running checks and cross-model review.
+- `/refactor` disambiguates itself from ad-hoc `/desk:code-cleanup`, reviews its diff
+  with the harness's review command or by reading it, and no longer loads on "simplify"
+  or "clean up".
+- `/analyze-workflow` supports local JSONL session transcripts across harnesses (Claude
+  Code, Codex, or another path named by the operator).
 - `desk:teach` is now teach mode inside `desk:how` ("teach me this").
 - `desk:in-your-own-words` is now the first step of `desk:sharpen`.
 - `desk:ketchup` is now `desk:recall this chat`.
