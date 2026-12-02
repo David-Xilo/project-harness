@@ -14,7 +14,7 @@ away and try another.
 2. When the design space is open, gather references first (prior art, themes, layouts)
    and let the user pick directions before building. Skip it when the direction is
    set.
-3. Build it throwaway in the scratchpad, apart from the repository. For a visual decision,
+3. Build it throwaway in `.scratch/prototype-<topic>/`, apart from committed code. For a visual decision,
    plain HTML, CSS and JS or the lightest stack that renders the idea; an artifact page
    works too. For a behavioural or timing decision, the smallest script that exercises
    the question. No framework, no tests, no abstractions.

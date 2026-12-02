@@ -19,12 +19,12 @@ Open a todo list with one entry per phase before launching anything. Use the ses
 
 1. State the done predicate and the artifact or report the swarm must return.
 2. Choose the shape. Partition into slices, race N workers on identical briefs, or mix both. For a race or mixed shape, declare `first pass`, `rank all`, or `best-of` before spawning.
-3. Pick the worker model. Default to the fast model at high effort (`model: "sonnet"` with `effort: "high"` in Claude Code). For a model race, name each arm's model up front. Pick each subagent's reasoning level for the job, per the Subagents section of the `desk:rigor` skill.
+3. Pick the worker model. Default to the `fast` model tier at `high` effort (see `../rigor/references/harness.md`). For a model race, name each arm's model up front. Pick each subagent's reasoning level for the job, per the Subagents section of the `desk:rigor` skill.
 4. Give each worker its own writable output when it writes. When workers verify or measure commits, each brief names the exact SHAs. A measurement brief also names the method (sample count, what one sample is, order). The worker records both in its result.
 
 ## Phase B: Fan out
 
-Spawn all N workers in one message, each a subagent in its own git worktree on the step 3 model. In Claude Code that is the Agent tool with `subagent_type: "general-purpose"` and `isolation: "worktree"`; on another harness, make each worktree with `git worktree add` first and pass its path (`../rigor/references/harness.md` maps these tools and model tiers). Let a worker share the main checkout only when it needs something a fresh worktree lacks, such as uncommitted files there.
+Spawn all N workers in one turn, each as a subagent in its own isolated git worktree on the step 3 model tier (via native worktree isolation or `git worktree add` first; see `../rigor/references/harness.md`). Let a worker share the main checkout only when it needs something a fresh worktree lacks, such as uncommitted files there.
 
 When a worker must start from a branch other than the current one, tell it to check out that branch first.
 

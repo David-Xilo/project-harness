@@ -29,7 +29,7 @@ Skip Phase A only when the work is genuinely greenfield with no surrounding syst
 
 Run the [`desk:arena`](../arena/SKILL.md) skill with the design-sketch task and the Phase A grounding artifacts. It is manual-only, so read `../arena/SKILL.md` and follow it. Pass `references/runner-prompt.md` as each runner's prompt, with the full path to this SKILL.md so the runner can read it.
 
-Run one runner on the strong model at the highest effort and one on a second strong model at high effort (in Claude Code `model: "opus"` with `effort: "xhigh"`, and `model: "fable"` with `effort: "high"`). The models differ so the candidates don't share blind spots.
+Run one runner on the `strong` model tier at `highest` effort and one on an `independent strong` model tier at `high` effort (see `../rigor/references/harness.md`). The models differ so the candidates don't share blind spots.
 
 Design it twice. Require at least two structurally distinct candidates before synthesis, even when the first looks sufficient. This is the [exhaust-the-design-space](../principles/references/exhaust-the-design-space.md) principle made concrete. Whole-shape alternatives, not point fixes inside one shape.
 

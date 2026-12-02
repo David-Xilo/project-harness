@@ -26,20 +26,19 @@ Before spawning reviewers, state the intent in one clear paragraph from the user
 
 ## Step 3, Spawn Reviewers
 
-Launch both reviewers in a single message as subagents, labeled Reviewer A and
-Reviewer B. The signal comes from model diversity, so give each a different model:
+Launch both reviewers in a single turn as read-only subagents, labeled Reviewer A and
+Reviewer B. The signal comes from model diversity, so give each a different model tier:
 
-| Reviewer | Model | In Claude Code |
-|----------|-------|----------------|
-| Reviewer A | strong | `opus` |
-| Reviewer B | fast | `sonnet` |
+| Reviewer | Model tier |
+|----------|------------|
+| Reviewer A | `strong` |
+| Reviewer B | `fast` (or `independent strong`) |
 
-The operator may name other models, or a third reviewer (a second strong model or the
-cheap one; `fable` or `haiku` in Claude Code). In Claude Code use the Agent tool with
-`subagent_type: "general-purpose"`; on another harness, `../rigor/references/harness.md`
-maps these tools and model tiers, and says what to report when both reviewers had to run
-on one model. Tell each reviewer it is read-only: it may read, grep and run read-only
-commands, and it edits no file and runs no git write.
+The operator may name specific models, or add a third reviewer (`independent strong` or
+`cheap`). See `../rigor/references/harness.md` for how each harness maps subagents and
+model tiers, and what to report when both reviewers must run on one model. Tell each
+reviewer it is read-only: it may read, grep, and run read-only commands, and it edits no
+file and runs no git write.
 
 Read `references/reviewer-prompt.md` and fill in the same template for every reviewer
 with the stated intent, the diff or file contents, the rubric from `references/rubric.md`,

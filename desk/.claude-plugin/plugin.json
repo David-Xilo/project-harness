@@ -1,5 +1,8 @@
 {
   "name": "desk",
   "version": "1.1.0",
-  "description": "Engineering skills: understand, design, verify, review and write"
+  "description": "Engineering skills: understand, design, verify, review and write",
+  "author": {
+    "name": "David-Xilo"
+  }
 }

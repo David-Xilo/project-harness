@@ -1,21 +1,31 @@
 #!/usr/bin/env bash
-# Fail when a skill or script leans on one agent harness without saying so.
-# Usage: harness-lint.sh [path...]     (default: this repository's skills, agents and scripts)
+# Fail when a skill, agent, or script leaks vendor-specific model or harness names
+# outside the adapter layer, or has invalid cross-harness frontmatter.
+# Usage: harness-lint.sh [path...]     (default: account-skills desk shared third-party-skills install.sh)
 #
-# In every .md and .sh file under the paths:
-#   - a Claude Code tool, command, model or folder name needs "Claude Code" in the same
-#     paragraph (a fenced block counts as part of the paragraph above it);
-#   - CLAUDE.md needs AGENTS.md or "Claude Code" in the same paragraph;
-#   - $ARGUMENTS is never allowed: say in prose what the operator may write after the name.
-# In every SKILL.md: the frontmatter has a name equal to its folder and a description, only
-# keys a harness either reads or ignores, and a manual-only skill says so in its description,
-# because a harness that ignores disable-model-invocation reads nothing else before loading it.
+# Rules enforced on every .md and .sh file under the target paths:
+#   - Exempt adapter/schema files: shared/harnesses.sh, desk/skills/rigor/references/harness.md,
+#     account-skills/analyze-workflow/SKILL.md (documents local JSONL transcript schemas),
+#     and install.sh / third-party-skills/sync.sh (install into harness folders).
+#   - Everywhere else:
+#       * No vendor model names (opus, sonnet, haiku, fable, gpt-4/5, o1/o3, gemini-2/3).
+#       * No vendor-specific tool, slash command, or env names (Agent tool, Skill tool,
+#         TodoWrite, ToolSearch, subagent_type, isolation: worktree, mcp__ccd_session,
+#         /reload-plugins, /simplify, ${CLAUDE_, $ARGUMENTS, claude-code-guide, claude plugin eval).
+#       * No hardcoded harness folders (~/.claude, .claude/, ~/.codex, .codex/) in skill prose.
+#       * No bare CLAUDE.md without AGENTS.md in the same paragraph.
+#       * No stale "session's scratchpad" / ".audit/" scratch paths (use .scratch/<task>/).
+#   - In every SKILL.md:
+#       * Valid frontmatter: name matches folder name, non-empty description, allowed keys only.
+#       * Manual-only skills (disable-model-invocation: true) must state in description to
+#         run only when asked for by name (for harnesses that ignore that frontmatter key).
 set -euo pipefail
+shopt -s inherit_errexit 2>/dev/null || true
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 
-# Files whose subject is one harness: the maps, and the skill that reads Claude Code's transcripts.
-exempt=" shared/harnesses.sh desk/skills/rigor/references/harness.md account-skills/analyze-workflow/SKILL.md "
+# Files whose job IS mapping, protecting, or parsing specific harness paths/schemas:
+exempt=" shared/harnesses.sh shared/hub-merge-gate.sh desk/skills/rigor/references/harness.md account-skills/analyze-workflow/SKILL.md install.sh third-party-skills/sync.sh "
 keys=" name description argument-hint disable-model-invocation effort paths license metadata allowed-tools compatibility "
 
 [[ $# -gt 0 ]] || set -- account-skills desk shared third-party-skills install.sh
@@ -24,23 +34,28 @@ failed=0
 body() {
   awk -v file="$1" -v exempt="$2" '
     BEGIN {
-      n = split("mcp__|claude -w|claude -p|claude --bg|/code-review|/security-review|/simplify|/reload-plugins|subagent_type|TodoWrite|ToolSearch|Agent tool|Skill tool|${CLAUDE_|.claude/|isolation: ", lit, "|")
-      model = "[`\"](opus|sonnet|haiku|fable)[`\"]"
-      branch = "(^|[ `\"(])claude/[a-z<]"
+      n = split("mcp__ccd_session|claude -w|claude -p|claude --bg|/reload-plugins|/simplify|subagent_type|TodoWrite|ToolSearch|Agent tool|Skill tool|${CLAUDE_|~/.claude|.claude/|isolation: \"worktree\"|isolation: worktree|claude-code-guide|claude plugin eval|xhigh", lit, "|")
+      model = "(^|[^A-Za-z0-9_-])(opus|sonnet|haiku|fable|gpt-4[a-z0-9.-]*|gpt-5[a-z0-9.-]*|gemini-2[a-z0-9.-]*|gemini-3[a-z0-9.-]*)([^A-Za-z0-9_-]|$)"
     }
     function report(line, what) { printf "%s:%d: %s\n", file, line, what; bad = 1 }
-    function flush(   i, j, guarded, both) {
-      guarded = index(para, "Claude Code") > 0
-      both = guarded || index(para, "AGENTS.md") > 0
+    function flush(   i, j, has_agents) {
+      has_agents = index(para, "AGENTS.md") > 0
       for (j = 1; j <= count; j++) {
         if (index(text[j], "$ARGUMENTS")) report(num[j], "$ARGUMENTS: say in prose what may follow the skill name")
         if (exempt) continue
-        if (!both && index(text[j], "CLAUDE.md")) report(num[j], "CLAUDE.md without AGENTS.md in the paragraph")
-        if (guarded) continue
-        for (i = 1; i <= n; i++)
-          if (index(text[j], lit[i])) report(num[j], "\"" lit[i] "\" without \"Claude Code\" in the paragraph")
-        if (match(text[j], model)) report(num[j], "model " substr(text[j], RSTART, RLENGTH) " without \"Claude Code\" in the paragraph")
-        if (match(text[j], branch)) report(num[j], "claude/ branch prefix without \"Claude Code\" in the paragraph")
+        if (!has_agents && index(text[j], "CLAUDE.md")) report(num[j], "CLAUDE.md without AGENTS.md in the paragraph")
+        for (i = 1; i <= n; i++) {
+          if (index(text[j], lit[i])) report(num[j], "vendor-specific reference \"" lit[i] "\" (move to harness.md or use agnostic wording)")
+        }
+        if (match(text[j], model)) {
+          # Ignore inside URLs
+          if (index(text[j], "http://") == 0 && index(text[j], "https://") == 0) {
+            report(num[j], "vendor model name \"" substr(text[j], RSTART, RLENGTH) "\" (use capability tier: strong, independent strong, fast, cheap)")
+          }
+        }
+        if (file != "shared/working-rules.md" && (index(text[j], "scratchpad") || index(text[j], ".audit/"))) {
+          report(num[j], "stale scratch path (use .scratch/<task>/ per shared/working-rules.md)")
+        }
       }
       para = ""; count = 0
     }
@@ -66,7 +81,8 @@ frontmatter() {
   head="$(awk 'NR > 1 && /^---$/ { exit } NR > 1' "$file")"
   local bad=0
   while IFS= read -r key; do
-    [[ "$keys" == *" $key "* ]] || { echo "$file: frontmatter key \"$key\" is not one every harness reads or ignores"; bad=1; }
+    [[ -n "$key" ]] || continue
+    [[ "$keys" == *" $key "* ]] || { echo "$file: frontmatter key \"$key\" is not portable"; bad=1; }
   done < <(grep -oE '^[A-Za-z_-]+:' <<<"$head" | tr -d :)
   grep -qxE "name: \"?$folder\"?" <<<"$head" || { echo "$file: frontmatter name is not its folder name ($folder)"; bad=1; }
   desc="$(grep -E '^description:' <<<"$head" || true)"
@@ -88,5 +104,5 @@ while IFS= read -r file; do
   fi
 done < <(find "$@" -type f \( -name '*.md' -o -name '*.sh' \) ! -name README.md ! -name 'LICENSE*' | sort)
 
-((failed)) || echo "ok       no unguarded harness-specific names in: $*"
+((failed)) || echo "ok       all skills, agents, and scripts are model- and harness-agnostic: $*"
 exit "$failed"

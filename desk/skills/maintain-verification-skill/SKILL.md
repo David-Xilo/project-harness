@@ -22,11 +22,11 @@ Only edit the verification skill's own directory (its SKILL.md, features/, and a
 
 ## Pass
 
-0. **Locate the target.** Find the verification skill to maintain: the project-local skill whose body has launch/drive sections and a feature map (usually `verify-*/` in the project's skill folder: `.claude/skills/` in Claude Code, `.agents/skills/` on another harness). Several candidates → ask which one; none → stop and point at `/desk:create-verification-skill` instead of inventing a target.
+0. **Locate the target.** Find the verification skill to maintain: the project-local skill whose body has launch/drive sections and a feature map (usually `verify-*/` in the project's existing skill folder, else `.agents/skills/`; see `../rigor/references/harness.md`). Several candidates → ask which one; none → stop and point at `/desk:create-verification-skill` instead of inventing a target.
 
 1. **Index hygiene.** Read the feature map README and glob its sibling files. Fix missing, extra, duplicate, or dead entries. Lightweight; no generated inventory.
 
-2. **Source wave.** One read-only subagent per feature file, launched concurrently (in Claude Code the Agent tool with `subagent_type: "general-purpose"`), each with a brief that says "do not edit files", and a `git status` check afterward. Each explains "how does this user-facing feature work?" from source, flags likely doc drift with citations, and returns one concise live-verification recipe. Children never drive the app and never edit files. Return shape: feature summary / source entry points / likely drift or none / one recipe.
+2. **Source wave.** One read-only subagent per feature file, launched concurrently (see `../rigor/references/harness.md`), each with a brief that says "do not edit files", and a `git status` check afterward. Each explains "how does this user-facing feature work?" from source, flags likely doc drift with citations, and returns one concise live-verification recipe. Children never drive the app and never edit files. Return shape: feature summary / source entry points / likely drift or none / one recipe.
 
 3. **Reconcile.** Every feature file has a returned summary. Merge overlapping recipes into as few app states as practical. Spot-check cited drift; don't re-prove clean claims. Sweep recent churn for user-facing surfaces missing from the map — require a concrete source path before calling one missing.
 
@@ -36,6 +36,6 @@ Only edit the verification skill's own directory (its SKILL.md, features/, and a
 
 6. **Ship or stop.** For changed: one PR of proven corrections, re-read every changed file first. For clean or blocked: no PR, report the outcome and the coverage honestly.
 
-Keep concise run notes (features covered, unreachable prerequisites, confirmed drift, outcome) in a scratch location; don't commit them.
+Keep concise run notes (features covered, unreachable prerequisites, confirmed drift, outcome) in `.scratch/maintain-verification/`; don't commit them.
 
 Adapted from pstack ([license](../LICENSE-pstack)).

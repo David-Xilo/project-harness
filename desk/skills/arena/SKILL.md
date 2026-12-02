@@ -14,18 +14,18 @@ Every candidate gets the same prompt, so the prompt is the contract.
 
 1. State the artifact each candidate is producing.
 2. Derive the rubric, 3-6 concrete gradeable criteria for what success looks like on *this* task. It is the picker's tool in Phase D. Candidates only see the task.
-3. Pick the runners. Default to one on the strong model at the highest effort and one on a second strong model at high effort (in Claude Code `model: "opus"` with `effort: "xhigh"`, and `model: "fable"` with `effort: "high"`), so the candidates come from different models. Spawn more runners when the arena covers multiple design directions. Use the same model N times when the work is generation-bound rather than judgment-sensitive. Pick each subagent's reasoning level for the job, per the Subagents section of the `desk:rigor` skill.
-4. Give each candidate its own output location (a git worktree where possible, through `isolation: "worktree"` on the Agent tool in Claude Code or a `git worktree add` of your own elsewhere, otherwise its own folder in the session's scratch or temp directory, `arena-<slug>/candidate-<n>/`), per the [separate-before-serializing-shared-state](../principles/references/separate-before-serializing-shared-state.md) principle.
+3. Pick the runners. Default to one on the `strong` model tier at `highest` effort and one on an `independent strong` model tier at `high` effort (see `../rigor/references/harness.md`), so the candidates come from different models. Spawn more runners when the arena covers multiple design directions. Use the same model N times when the work is generation-bound rather than judgment-sensitive. Pick each subagent's reasoning level for the job, per the Subagents section of the `desk:rigor` skill.
+4. Give each candidate its own output location: an isolated git worktree where possible (via native worktree isolation or `git worktree add`), otherwise its own folder under `.scratch/arena-<slug>/candidate-<n>/`, per the [separate-before-serializing-shared-state](../principles/references/separate-before-serializing-shared-state.md) principle.
 
 ## Phase B: Fan out
 
-Spawn all N subagents in one message (in Claude Code the Agent tool with `subagent_type: "general-purpose"`; on another harness, `../rigor/references/harness.md` maps these tools and model tiers), each with the task, the path to the shared grounding, its own output path, and instructions to produce the artifact and a short rationale naming the alternatives it considered and what it rejected.
+Spawn all N subagents in one turn (see `../rigor/references/harness.md` for harness tool mappings and single-context fallbacks), each with the task, the path to the shared grounding, its own output path, and instructions to produce the artifact and a short rationale naming the alternatives it considered and what it rejected.
 
 If a candidate produces no output, proceed with N-1 and note the dropout.
 
 ## Phase C: Cross-judge
 
-After all Phase B candidates complete, choose one of the two strong models (`opus` and `fable` in Claude Code). Prefer a different model from the parent's. Spawn one read-only judge subagent on that model (its brief says "do not edit files"). It sees the rubric and the candidates by path label, scores each criterion, and recommends a base with rationale. It runs in parallel with your reading in Phase D. Don't spawn it while candidates are still writing.
+After all Phase B candidates complete, choose a strong model different from the parent's (`strong` or `independent strong`; see `../rigor/references/harness.md`). Spawn one read-only judge subagent on that model (its brief says "do not edit files"). It sees the rubric and the candidates by path label, scores each criterion, and recommends a base with rationale. It runs in parallel with your reading in Phase D. Don't spawn it while candidates are still writing.
 
 ## Phase D: Pick a base
 

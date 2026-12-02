@@ -1,6 +1,6 @@
 ---
 name: refactor
-description: Refactors without changing behaviour. From a project root, surveys the hotspots and writes a "Refactor pass" plan row per module worth it; given a module, pins its behaviour with tests, subtracts, reshapes, adds a guard and opens a pull request with before and after numbers. Run only when the operator asks for it by name: /refactor, "refactor this module", "run the refactor pass".
+description: Churn-measured, plan-tracked refactoring without changing behaviour. From a project root, surveys git hotspots and writes a "Refactor pass" plan row per module worth it; given a module, pins its behaviour with characterization tests, subtracts, reshapes, adds a structural guard and opens a pull request with before and after numbers (for an ad-hoc repo cleanup without plan rows or guards, use code-cleanup). Run only when the operator asks for it by name: /refactor, "refactor this module", "run the refactor pass".
 argument-hint: [module] | survey
 disable-model-invocation: true
 ---

@@ -1,25 +1,26 @@
 ---
 name: analyze-workflow
-description: Reviews how Claude Code was used on this machine over the last days from its session transcripts, names the three biggest time sinks in minutes (prompts the operator answered, denials, failed and slow tools, interrupted turns, compactions, restarted sessions, hook rejections) and hands the operator copy-paste fixes for settings, hooks and habits. Use for /analyze-workflow, "where did my time go", "review how I use claude code", the morning review.
+description: Reviews how local coding-agent sessions were used on this machine over the last days from JSONL session transcripts, names the three biggest time sinks in minutes (prompts the operator answered, denials, failed and slow tools, interrupted turns, compactions, restarted sessions, hook rejections) and hands the operator copy-paste fixes for settings, hooks and habits. Use for /analyze-workflow, "where did my time go", "review how I use my coding agent", the morning review.
 argument-hint: [days, default 7]
 ---
 
 # Analyze workflow
 
-Find where the operator's time went in Claude Code and cut the biggest sinks. The window
-is the number of days the operator wrote after the skill's name, 7 when they wrote none.
-The operator is the person the session works for. Read-only on the transcripts; the only
-edits you make are allow rules in their settings, after showing them.
+Find where the operator's time went in local coding-agent sessions and cut the biggest
+sinks. The window is the number of days the operator wrote after the skill's name, 7 when
+they wrote none. The operator is the person the session works for. Read-only on the
+transcripts; the only edits you make are allow rules in settings, after showing them.
 
-The transcripts and settings this skill reads are Claude Code's, whichever harness runs
-it. It has no parser for another harness's history: asked for one, say so and stop.
+Inspect whichever local session logs exist on the machine (or the directory the operator
+names): Claude Code JSONL transcripts under `~/.claude/projects/`, Codex JSONL transcripts
+under `~/.codex/sessions/`, or any other JSONL transcript log the operator points to.
+Adapt the throwaway parser to the JSONL schema found; if no readable session transcripts
+exist on disk, say so and stop.
 
-## The transcripts
+## Transcript schemas
 
-One JSONL file per session at `~/.claude/projects/<slug>/<id>.jsonl`, slug = the folder
-path with `/` replaced by `-` (it starts with `-`, so pass paths as `./…` to shell
-tools); subagent transcripts sit beside their session and hold most tool calls, so
-count them. Prefilter by file mtime, then by `timestamp` (ISO) against now minus the
+For Claude Code (`~/.claude/projects/<slug>/<id>.jsonl`, where `<slug>` replaces `/` with
+`-`; pass leading-`-` paths as `./…` to shell tools; include `<id>/subagents/*.jsonl`): Prefilter by file mtime, then by `timestamp` (ISO) against now minus the
 window. Each line is one record; keep `type` `user`, `assistant` and `system`, skip the
 rest (`attachment`, `api-request`, `queue-operation` and others). Records carry `cwd`,
 `sessionId` and `message.content`: a string, or blocks of type `text`, `thinking`,
@@ -55,8 +56,7 @@ project.
 
 ## Measure
 
-Write one throwaway Python script where the project's rules put scratch files (else the
-harness's scratch or temp folder), run it with `python3 -I`, and discard it: read line by line, never print record bodies, and sum the signals per
+Write one throwaway Python script in `.scratch/analyze-workflow/` (or a temp folder outside a repo), run it with `python3 -I`, and discard it: read line by line, never print record bodies, and sum the signals per
 project and overall. For each prompt the operator answered or rule denial on `Bash`, take
 the command after any leading assignments and `cd` segments and count its first two words,
 so the commands prompted most often become allow-rule candidates; leave out anything

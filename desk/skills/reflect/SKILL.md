@@ -12,33 +12,27 @@ Invoke when the user says "reflect" or "/desk:reflect". When they ask to stop a 
 
 ## 1. Locate the active transcript
 
-Before fanning out, find this conversation's transcript. In Claude Code it is in `~/.claude/projects/<slug>/`. The slug is the project path with every character other than a letter or digit changed to `-`, so `/home/you/my_proj` is `-home-you-my-proj`. Do not glob across `~/.claude/projects/*/`. That crosses project boundaries and reads private chats from unrelated projects. On another harness, find its session log for this conversation (`../rigor/references/harness.md`); when it keeps none you can read, write this conversation's turns from your own context to a file and give the reviewers that.
-
-```bash
-ls -t ~/.claude/projects/<slug>/*.jsonl ~/.claude/projects/<slug>/*/subagents/*.jsonl 2>/dev/null | head -10
-```
-
-That covers the session (`<session>.jsonl`) and subagent (`<session>/subagents/<agent>.jsonl`) layouts. The newest `.jsonl` directly in the folder is usually the current session, but another session in the same folder can be newer. Grep the candidates for a distinctive phrase from the conversation's opening user prompt and take the file that holds it. If none matches, pass a tight digest of the session instead.
+Before fanning out, find this conversation's transcript in this project's session log directory only (see `../rigor/references/harness.md`). Do not glob across unrelated projects. When several recent log files exist in the project's folder, grep them for a distinctive phrase from this conversation's opening user prompt and pick the file that holds it. When the harness keeps no readable transcript on disk, write a tight turn-by-turn digest from your current context to `.scratch/reflect/transcript.md` and pass that file to the reviewers.
 
 ## 2. Spawn three reviewers in parallel
 
-One message, three subagents (in Claude Code three Agent tool calls with `subagent_type: "general-purpose"`). Reviewers need MCP access to look up the tickets, chat threads, and observability traces the transcript references, so spawn a kind of subagent that keeps the session's MCP servers, as `general-purpose` does. Each prompt template tells the reviewer not to modify files.
+One turn, three read-only subagents that retain access to the session's MCP tools so they can look up tickets, chat threads, and traces referenced in the transcript (see `../rigor/references/harness.md`). Each prompt template tells the reviewer not to modify files.
 
 Pick each subagent's reasoning level for the job, per the Subagents section of the `desk:rigor` skill. The defaults:
 
-| Lens | Model | Effort | Prompt template |
+| Lens | Model tier | Effort | Prompt template |
 |---|---|---|---|
-| Judgment | strong | highest | `references/judgment-reviewer.md` |
-| Tooling | fast | high | `references/tooling-reviewer.md` |
-| Divergent | strong | highest | `references/divergent-reviewer.md` |
+| Judgment | `strong` | `highest` | `references/judgment-reviewer.md` |
+| Tooling | `fast` | `high` | `references/tooling-reviewer.md` |
+| Divergent | `strong` | `highest` | `references/divergent-reviewer.md` |
 
-In Claude Code, strong is `model: "opus"` with `effort: "xhigh"` and fast is `model: "sonnet"` with `effort: "high"`. The tooling lens runs on a different model so its blind spots differ from the other two. On another harness, `../rigor/references/harness.md` maps these tools and model tiers.
+The tooling lens runs on a different model tier so its blind spots differ from the other two.
 
-Pass each template verbatim, substituting the transcript path or digest where marked. Reviewers return findings in the Agent response body.
+Pass each template verbatim, substituting the transcript path or digest where marked. Reviewers return findings in their response body.
 
 ## 3. Synthesize
 
-One subagent on the strong model at the highest effort (in Claude Code one Agent call, `subagent_type: "general-purpose"`, `model: "opus"`, `effort: "xhigh"`). It spot-verifies citations through MCP, so it keeps the session's MCP servers. Pass `references/synthesizer.md` verbatim, with each reviewer's full output inlined where marked. It returns an Accepted / Rejected / Backlog list.
+Spawn one read-only synthesizer subagent on the `strong` model tier at `highest` effort, keeping access to the session's MCP tools so it can spot-verify citations. Pass `references/synthesizer.md` verbatim, with each reviewer's full output inlined where marked. It returns an Accepted / Rejected / Backlog list.
 
 ## 4. Structural enforcement check
 
@@ -52,7 +46,7 @@ File each Backlog item to your team's devex or backlog tracker without waiting. 
 
 Edit only what the project owns. A skill that ships in a plugin (a `<plugin>:<name>` skill, such as `desk:how`) is not edited in place:
 
-- A lesson that belongs to this project goes in the project's skill folder (a new or existing project skill; `.claude/skills/` in Claude Code, `.agents/skills/` on another harness) or in its agent instruction file (`AGENTS.md`, or `CLAUDE.md` in a project that keeps its rules there).
+- A lesson that belongs to this project goes in the project's skill folder (reuse its existing skill folder, else `.agents/skills/`, per `../rigor/references/harness.md`) or in its agent instruction file (`AGENTS.md`, or whichever instruction file the project already maintains).
 - A lesson that would change the desk plugin for every project (a desk skill's text, its agents, its manifest) is a `desk change:` row. Report it to the user as a suggested change. Do not edit the plugin.
 
 Follow each approved row's Routing exactly:

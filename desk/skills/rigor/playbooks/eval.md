@@ -2,8 +2,8 @@
 
 **You own the experiment's design. Plan, blind, run, synthesize.**
 
-When the skill ships in a plugin with an eval suite, `claude plugin eval` runs it; the
-`claude-code-guide` agent knows how to write one. Otherwise run the blinded arena below.
+When the repository ships an automated eval suite (`evals/run.py`) or your harness ships a
+built-in plugin eval runner, run that first. Otherwise run the blinded arena below.
 
 **Rules for blinding:**
 
@@ -23,7 +23,7 @@ When the skill ships in a plugin with an eval suite, `claude plugin eval` runs i
 
 1. **Frame.** Name the variant under test and the behaviour that counts as success. Write
    the rubric (three to six concrete criteria) for the judge only.
-2. **Set up clean environments.** One folder per candidate in the scratchpad, with the
+2. **Set up clean environments.** One folder per candidate under `.scratch/<task>/`, with the
    variant in place and the context a real task would have: a project skeleton, the
    skills a candidate would naturally read.
 3. **Write one real-looking prompt**, what the user would type, with no hint of what
@@ -32,12 +32,10 @@ When the skill ships in a plugin with an eval suite, `claude plugin eval` runs i
    its own folder, with the same prompt.
 5. **Spawn one blinded judge** on another model, as in `desk:arena`'s Phase C. It sees the
    outputs by label and the rubric, never a model name.
-6. **Check the chain from the transcripts, not from self-report.** In Claude Code each
-   subagent's transcript is under this session's
-   `~/.claude/projects/<slug>/<uuid>/subagents/`; on another harness, use its subagent
-   logs where it keeps them. See which files each candidate actually opened, and grade
-   from that and the code's shape. With no transcript to read, grade from the code's
-   shape alone and say so.
+6. **Check the chain from the transcripts, not from self-report.** Inspect each subagent's
+   session log where your harness stores it (see `../references/harness.md`). See which
+   files each candidate actually opened, and grade from that and the code's shape. With no
+   readable transcript on disk, grade from the code's shape alone and say so.
 7. **Read every output yourself**, end to end, and compare with the judge. Disagreement
    means a model is biased or the rubric is ambiguous. Synthesize.
 

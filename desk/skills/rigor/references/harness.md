@@ -1,50 +1,51 @@
 # Harness map
 
-The desk skills name a job, then give its Claude Code value in parentheses. On Claude Code,
-use that value and skip this file. On any other harness (Antigravity, Codex, Gemini CLI
-and others), this file says what the job is there and what to do when the harness cannot
-do it. Your own tool list comes first: a tool it has for the job beats a row here.
+Every skill in this repository names a job, a model tier, and an effort level without
+naming a vendor or harness. Use this table to map those roles to the harness you run in.
+Your own tool list comes first: a native tool for the job always beats a row here.
 
 ## Tools
 
-| Job | In Claude Code | On another harness | When it has none |
-|---|---|---|---|
-| Spawn a subagent | the Agent tool, `subagent_type: "general-purpose"` | its subagent tool (`invoke_subagent` in Antigravity) | Do each role yourself, one after another. Write a role's output to a file before you start the next, and say the roles shared one context. |
-| Choose a subagent's model | `model` on the Agent call | the model setting of its subagent tool | Same model, fresh context. Say the opinions are not independent. |
-| Set reasoning effort | `effort` on the Agent call | its effort setting | Leave it out. |
-| Give a writer its own checkout | `isolation: "worktree"` on the Agent call | `git worktree add <path> -b <branch>` yourself, then pass the path | The same `git worktree add`. |
-| Spawn a named agent (`desk:comment-sicko`) | `subagent_type: "desk:comment-sicko"` | a general subagent whose brief is the agent's file | Follow the agent's file yourself. |
-| Keep a todo list | the todo or task tool the session has | its todo tool | Keep the list in your reply and update it at each phase. |
-| Run another skill | the Skill tool; it refuses a manual-only skill | its skill tool or slash command | Read `../<name>/SKILL.md` and follow it. That works everywhere. |
-| List MCP tools | the `mcp__<server>__*` tools, and deferred ones through ToolSearch | the MCP tools in its tool list | Skip the source and say so. |
-| Review or simplify a diff | `/code-review`, `/simplify` | its review command (`codex review` in Codex) | Read the diff yourself against the skill's rules. |
-| Pick up an edited plugin skill | `/reload-plugins` | reinstall the skill, then start a new session | Start a new session. |
+| Job | Examples across harnesses | Fallback when unavailable |
+|---|---|---|
+| Spawn a subagent | Claude Code: `Agent` (`subagent_type: "general-purpose"`); Antigravity: `invoke_subagent`; Codex / Gemini CLI: native subagent tool | Run each role sequentially yourself. Write each role's output to a file in `.scratch/<task>/` before starting the next, and note that the roles shared one context. |
+| Choose a subagent's model | The `model` parameter on the subagent tool | Same model in a fresh context. State in the report that opinions came from one model. |
+| Set reasoning effort | The `effort` parameter on the subagent tool (`highest`, `high`, `default`, `low`) | Omit the parameter and use the harness default. |
+| Give a writer its own checkout | Native worktree isolation on the subagent tool, or `git worktree add <path> -b <branch>` before spawning | `git worktree add <path> -b <branch>` before starting the worker. |
+| Spawn a named agent (`comment-sicko`) | Named agent tool if the harness registers `desk:comment-sicko`; otherwise a general subagent briefed with `references/comment-sicko.md` | Follow `references/comment-sicko.md` directly. |
+| Keep a task / todo list | The session's todo or step-tracking tool | Keep the list in your reply and update it at each phase. |
+| Run another skill | The harness's skill loader or slash command (note: manual-only skills may be refused by automated loaders) | Read `../<name>/SKILL.md` directly and follow it. That works everywhere. |
+| List MCP tools | All MCP tools exposed in the session's tool list (loading deferred tools first if the harness uses deferred discovery) | Skip the unavailable evidence source and record the gap. |
+| Review or simplify a diff | The harness's built-in review or simplify command when available (`codex review`, `/code-review`, `/simplify`) | Review `git diff <base>...` yourself against the skill's rules. |
+| Pick up an edited skill | Plugin reload command if loaded as a plugin, else reinstall (`./install.sh`) and start a new session | Start a new session. |
 
 ## Model tiers
 
-| Tier | In Claude Code | On another harness |
+| Tier | Capability role | Typical mapping |
 |---|---|---|
-| Strong | `opus` | the most capable model it offers |
-| Fast | `sonnet` | its everyday coding model |
-| Cheap | `haiku` | its smallest model |
-| Second strong | `fable` | a strong model from another family or generation than the first |
+| `strong` | Cross-cutting architecture, hard debugging, synthesis, judgment, prose | The harness's most capable frontier reasoning model |
+| `independent strong` | Second opinion in arena or adversarial review | A strong model from a different model family or generation than the primary `strong` model |
+| `fast` | Exploration, routine coding, verification, parallel source reading | The harness's fast everyday coding model |
+| `cheap` | Wide mechanical slices, log scanning, high-volume triage | The harness's smallest low-latency model |
 
-A harness with one model runs every role on it. Then a "different model" step still runs,
-in a fresh context, and its report says both opinions came from one model.
+A harness configured with only one model runs every role on it. Steps that ask for a
+different model still run in a fresh context, and the report states that both opinions
+came from one model.
+
+## Effort tiers
+
+| Tier | When to use |
+|---|---|
+| `highest` | Design synthesis, reflection synthesis, contested architecture |
+| `high` | Adversarial review, arena runners, non-trivial implementation |
+| `default` | Routine code, exploration, verification |
+| `low` | Mechanical fan-out slices |
 
 ## Files and folders
 
-| What | In Claude Code | On another harness |
+| Role | Default (harness-agnostic) | Harness-specific notes |
 |---|---|---|
-| The project's agent instruction file | `CLAUDE.md` where the project keeps one, else `AGENTS.md` | `AGENTS.md` |
-| The project's skill folder | `.claude/skills/<name>/` | `.agents/skills/<name>/` |
-| This conversation's transcript | `~/.claude/projects/<slug>/<uuid>.jsonl` | its own session log, where it keeps one you can read (Codex: under `~/.codex/sessions/`) |
-| A scratch folder | where the project's rules put scratch files, else the session's scratchpad | where the project's rules put scratch files, else a temp folder |
-
-- Write a rule to the instruction file the project already has. Never start a second file
-  that repeats the first; where a project needs both names, one imports or links the other.
-- A project that several harnesses work in keeps each skill's real folder in
-  `.agents/skills/` and links `.claude/skills/<name>` to it. The link goes that way round
-  because Codex does not list a skill folder that is a symlink.
-- With no transcript you can read, a step that checks the transcript checks the
-  conversation in your context instead, and its report says the check was partial.
+| Project instruction file | `AGENTS.md` | Edit whichever instruction file the project already has (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`). Never duplicate rules across two files; link or import if a project needs two names. |
+| Project-local skills | `.agents/skills/<name>/` | Reuse the project's existing skill folder if it already has one. Where multiple harnesses share a repo, keep real folders in `.agents/skills/` and symlink `.claude/skills/<name>` to them (Codex skips symlinked skill folders). |
+| Scratch files | `.scratch/<task>/` at the project root | Matches `shared/working-rules.md`; use instead of `/tmp` or a harness scratchpad. |
+| Session transcripts | Harness-native session log, if readable locally | Claude Code: `~/.claude/projects/<slug>/<uuid>.jsonl`; Codex: `~/.codex/sessions/`; Antigravity: brain logs; Gemini CLI: session files. If no local log is readable, check the current conversation context and report the check as partial. |

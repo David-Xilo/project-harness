@@ -7,10 +7,10 @@ disable-model-invocation: true
 # Rigor
 
 The playbooks this file names are in `playbooks/<name>.md`, next to it. The other skills
-are in this plugin, at `../<name>/SKILL.md`. Most of the skills named below are manual-only,
-so a skill-loading tool may refuse them: read that SKILL.md and follow it. On a harness
-other than Claude Code, read `references/harness.md` first; it maps the tools and model
-tiers these skills name. For a help question ("/desk:rigor help",
+are beside this folder, at `../<name>/SKILL.md`. Most of the skills named below are manual-only,
+so an automated skill loader may refuse them: read that `SKILL.md` and follow it directly.
+Read `references/harness.md` to map abstract jobs, model tiers, effort levels, and folders
+to the harness you run in. For a help question ("rigor help",
 "which skill does X", "how do I word this"), read `references/help.md` and answer from it
 without starting the work.
 
@@ -65,21 +65,18 @@ principles you read this session.
 
 ## Subagents
 
-Spawn them with your harness's subagent tool (the Agent tool in Claude Code). A skill that sets its own models (`desk:how`, `desk:why`,
-`desk:interrogate`, `desk:reflect`, `desk:arena`, `desk:swarm`, `desk:architect`) keeps
-them. Otherwise:
+Spawn subagents with your harness's subagent tool (see `references/harness.md` for mappings
+and single-context fallbacks). A skill that specifies its own model tiers (`how`, `why`,
+`interrogate`, `reflect`, `arena`, `swarm`, `architect`) keeps them. Otherwise:
 
-- The strong model for the hardest changes (cross-cutting design, concurrency, subtle
-  algorithms) and for judgment and prose; the fast model for routine code and
-  verification; the cheap model for mechanical, wide slices. In Claude Code these are
-  `opus`, `sonnet` and `haiku`.
-- Pick each one's effort for the job, where the harness has that setting (`effort` in
-  Claude Code): `high` or `xhigh` for design and review, the default for routine work,
-  `low` for mechanical slices.
+- Use the `strong` tier for the hardest changes (cross-cutting design, concurrency, subtle
+  algorithms) and for judgment and prose; `fast` for routine code and verification; `cheap`
+  for mechanical, wide slices.
+- Set reasoning effort where the harness supports it: `highest` or `high` for design and
+  review, `default` for routine work, `low` for mechanical slices.
 - Run them in the background, give them file paths rather than pasted context, and tell
   each whether it may write. Several subagents that edit one checkout overwrite each
-  other; one that writes code gets its own git worktree (`isolation: worktree` in Claude
-  Code).
+  other; give every writer its own isolated git worktree.
 - You own their work: review the diff, check the artifact, and write your own summary.
   A second opinion is the same brief on another model; agreement is a strong signal.
 - **Fresh by default.** Give new work (a fix round, a retry, the next item) to a fresh

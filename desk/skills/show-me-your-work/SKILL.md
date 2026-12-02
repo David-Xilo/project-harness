@@ -34,7 +34,7 @@ ts	phase	decision	why	evidence	result
 
 Write each entry the way you'd tell a teammate what you did. Plain words, concrete actions, no AI speak or abstract jargon (the `desk:unslop` skill applies to log text too).
 
-Use the helper `scripts/log.sh <logfile> <phase> <decision> <why> <evidence> <result>`, in the `scripts/` folder next to this SKILL.md (in Claude Code, `${CLAUDE_SKILL_DIR}/scripts/log.sh`). It stamps `ts`, writes the header on first use, strips stray tabs/newlines, and prefixes any cell starting with `=`, `+`, `-`, or `@` with a single quote. A bare `printf` appending a row works too, but mind those same bytes if cells come from generated or user-supplied text.
+Use the helper `scripts/log.sh <logfile> <phase> <decision> <why> <evidence> <result>`, in the `scripts/` folder next to this SKILL.md. It stamps `ts`, writes the header on first use (serialized with `flock` when available), strips stray tabs/newlines, and prefixes any cell whose first non-whitespace character is `=`, `+`, `-`, `@`, or `|` with a single quote. A bare `printf` appending a row works too, but mind those same bytes if cells come from generated or user-supplied text.
 
 Log decision points and milestones, not every action: a fork chosen, a unit completed with its verification result, a pivot or revert with its trigger, a blocker surfaced, a gate fixed. For loop runs, one row per iteration. Skip the trivial and self-evident.
 
@@ -42,7 +42,7 @@ A run is one conversation, including its later turns and any summary of it. A pi
 
 ## Where it lives
 
-By default the log is a working artifact, not committed. Keep it at `decisions.tsv` in the work dir, or `.audit/<task-slug>.tsv` when several efforts run at once, and leave it out of git.
+By default the log is a working artifact, not committed. Keep it at `.scratch/<task>/decisions.tsv` at the project root (matching `shared/working-rules.md`), and leave it out of git.
 
 Commit it only when the work is ambitious enough that a reviewer needs the trail to trust the result.
 
@@ -53,7 +53,7 @@ Commit it only when the work is ambitious enough that a reviewer needs the trail
 
 ## Audit the log against the transcript
 
-At the end of the run, before handing back, check the log told the truth. Read this run's transcript. In Claude Code it is `~/.claude/projects/<slug>/<session>.jsonl`. The slug is the working directory with every character other than a letter or digit changed to `-`, so `/home/you/my_proj` is `-home-you-my-proj`. The newest `.jsonl` directly in that folder is usually the current conversation, but another session in the same folder can be newer. Grep the candidates for a distinctive phrase from this conversation's opening prompt and take the file that holds it. Don't glob across `~/.claude/projects/*/`. That reads unrelated private chats. On another harness, read its own session log for this conversation; when it keeps none you can read, walk the rows against the conversation in your context and say the check was partial (`../rigor/references/harness.md`). Walk this run's rows against what actually happened. Each stretch of them begins at one of this run's `start` rows, or at the first row if this run created the log, and ends at the next `start` row of another run:
+At the end of the run, before handing back, check the log told the truth. Read this run's transcript from this project's session log directory (see `../rigor/references/harness.md`; never search across unrelated projects). When several recent logs exist in the project's folder, grep them for a distinctive phrase from this conversation's opening prompt and pick the matching file. When the harness keeps no readable transcript on disk, walk the rows against the conversation in your context and say the check was partial. Walk this run's rows against what actually happened. Each stretch of them begins at one of this run's `start` rows, or at the first row if this run created the log, and ends at the next `start` row of another run:
 
 - Check that every row maps to a real decision or action.
 - Check that each row's evidence resolves and shows what the row claims.
@@ -63,7 +63,7 @@ Correct the log, not the story. The audit never edits or removes a row, even an 
 
 ## Cross-model review of the trail
 
-Before handing back, spawn a subagent on a different model from the one that did the work (in Claude Code the Agent tool, on `fable` or `sonnet` when the session runs on `opus`, `opus` otherwise). Where the harness cannot choose a subagent's model, use a subagent on the same model with a fresh context and say so in the hand-back. Self-review is not a substitute. The subagent reads the audit trail and the run's transcript, then flags what the user should pay attention to. Not a redo of the work, a scan for what's suboptimal or risky. Pick each subagent's effort for the job, per the Subagents section of the `desk:rigor` skill.
+Before handing back, spawn a read-only subagent on a different model tier from the one that did the work (`independent strong` or `fast` when the session runs on `strong`, `strong` otherwise; see `../rigor/references/harness.md`). Where the harness cannot choose a subagent's model, use a subagent on the same model with a fresh context and say so in the hand-back. Self-review is not a substitute. The subagent reads the audit trail and the run's transcript, then flags what the user should pay attention to. Not a redo of the work, a scan for what's suboptimal or risky. Pick each subagent's effort for the job, per the Subagents section of the `desk:rigor` skill.
 
 - Decisions logged with weak or absent evidence.
 - Verification steps skipped or claimed without proof in the transcript.

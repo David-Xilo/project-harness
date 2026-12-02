@@ -8,9 +8,9 @@ disable-model-invocation: true
 
 Investigate the motivation and intent behind code. The companion `desk:how` skill answers what the code does and how it works. This skill answers what forces led to its shape.
 
-Investigators run on the fast model and the synthesizer on the strong one (`sonnet` and `opus` in Claude Code).
+Investigators run on the `fast` model tier and the synthesizer on the `strong` model tier (see `../rigor/references/harness.md`).
 
-Every spawn is a subagent that keeps the session's MCP tools (in Claude Code the Agent tool with `subagent_type: "general-purpose"`). Investigators still write nothing and run no git writes. On another harness, `../rigor/references/harness.md` maps these tools and model tiers.
+Every spawn is a read-only subagent that keeps the session's MCP tools; investigators write nothing and run no git writes.
 
 ## Operating Posture
 
@@ -32,7 +32,7 @@ Before spawning investigators, build the seed context inline: file paths and lin
 
 ### Discovery
 
-Before spawning investigators, list the MCP servers this session has from your tool list (in Claude Code the `mcp__<server>__*` tools, and the deferred tools named in system reminders, which ToolSearch loads before use). The GitHub MCP, when present, covers issues and PRs next to `gh`.
+Before spawning investigators, list the MCP servers this session has from your tool list (loading any deferred tools first if your harness uses deferred discovery; see `../rigor/references/harness.md`). The GitHub MCP, when present, covers issues and PRs next to `gh`.
 
 Map each available MCP to one evidence category:
 
@@ -46,10 +46,10 @@ Map each available MCP to one evidence category:
 
 Source control is always available through git and `gh`. For the other six, classify using the MCP name, server instructions, tool names, and resource descriptors. If an MCP could fit more than one category, choose the one matching its primary evidence. Record ambiguous cases in the coverage map.
 
-Spawn one investigator per category that has a matching MCP, all in a single message so they run concurrently, each owning exactly one tool or MCP. Don't ask one agent to cover multiple MCPs. Each runs on the fast model (`sonnet` in Claude Code).
+Spawn one investigator per category that has a matching MCP, all in a single turn so they run concurrently, each owning exactly one tool or MCP. Don't ask one agent to cover multiple MCPs. Each runs on the `fast` model tier. Skip any category whose MCP is not installed and record the gap; source control (`git` and `gh`) is always run.
 
 Each investigator's prompt is `references/investigator-prompt.md` filled in, plus:
-- the category playbook `references/sources/<source>.md` for the selected MCP, adapted from the examples in `references/source-playbook.md`
+- the optional category playbook `references/sources/<source>.md` as a starting template (adapt tool names to the actual MCP schema exposed in your session; see `references/source-playbook.md`)
 - `references/sources/incident-postmortem.md` **if the target code looks defensive** (null checks, retry logic, timeout handling, rate limiting, feature flags, egress guards, OOM handlers)
 - the code anchor and the user's original question
 
@@ -76,7 +76,7 @@ If your scope assessment suggests a single-commit trivial target where the PR de
 
 ## Step 4. Synthesize
 
-Spawn one synthesizer on the strong model (`opus` in Claude Code). It gets:
+Spawn one read-only synthesizer on the `strong` model tier. It gets:
 1. The investigator findings, including any null results and any categories skipped with justification
 2. The code anchor
 3. The user's original question

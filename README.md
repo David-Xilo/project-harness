@@ -72,9 +72,10 @@ installs an update once you accept it.
 
 ## Harnesses
 
-Every skill names a job, gives its Claude Code tool in parentheses, and says what to do on
-a harness without one. [harness.md](desk/skills/rigor/references/harness.md) maps the
-tools, model tiers and folders for the desk skills.
+Every skill is model- and harness-agnostic: skill prose names capability tiers (`strong`,
+`independent strong`, `fast`, `cheap`), effort levels, and generic jobs rather than vendor
+model names or harness-specific tools. [harness.md](desk/skills/rigor/references/harness.md)
+maps those roles to each harness in one place.
 
 | Harness | Account and third-party skills | desk skills | How `/kickoff` starts work |
 |---|---|---|---|
@@ -102,20 +103,22 @@ tools, model tiers and folders for the desk skills.
 - Outside Claude Code the desk skills load under their bare names (`how`, not
   `desk:how`), and a step that asks for a model on another tier runs on the models that
   harness has.
-- What was checked: `claude plugin validate` passes, and Codex lists every skill
-  `install.sh` copies (`codex debug prompt-input`). Antigravity's and Gemini CLI's
-  folders and frontmatter rules come from the files they ship; no session was run in
-  either.
+- What was checked: `claude plugin validate` passes on the marketplace and `desk`, Gemini
+  CLI (`0.70.0`) discovers both copied and symlinked skills (`gemini skills list --all`),
+  and Codex lists every skill `install.sh` copies (`codex debug prompt-input`). Antigravity
+  reads `~/.gemini/config/skills/`.
 
 ## More
 
 - [shared/working-rules.md](shared/working-rules.md): the author's rules for every
-  project on one machine, and [shared/doc-budget.sh](shared/doc-budget.sh), a check that
-  fails when a plan file is over its size budget or still holds finished rows.
-- [shared/harness-lint.sh](shared/harness-lint.sh): this repository's check. It fails when
-  a skill or script names a Claude Code tool, command, model or folder without saying so
-  in the same paragraph, uses `$ARGUMENTS`, or has frontmatter another harness would
-  trip on.
+  project on one machine; [shared/doc-budget.sh](shared/doc-budget.sh), a check that
+  fails when a plan file is over its size budget or still holds finished rows; and
+  [shared/hub-merge-gate.sh](shared/hub-merge-gate.sh), a deterministic pre-merge gate for
+  `/kickoff` that blocks drafts, oversized diffs, missing base ancestry, and PRs touching
+  protected control or check files.
+- [shared/harness-lint.sh](shared/harness-lint.sh): enforces model- and harness-agnostic
+  skills (no vendor model or tool names outside the adapter layer, no `$ARGUMENTS`, valid
+  portable frontmatter, and manual-only disclosure in descriptions).
 
 - [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md),
   [SECURITY.md](SECURITY.md), [LICENSE](LICENSE) (MIT).

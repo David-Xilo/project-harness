@@ -11,7 +11,7 @@ between runs: the plan rows, git and the harness's list of running sessions are 
 | `/kickoff` | Reads the plan, asks one round of questions, starts each ready unit with its brief (a desktop session, else a subagent in its own worktree, else a printed brief), then stays up as the hub. Where a project's `AGENTS.md` has a `Hub merge` line, the hub merges the PRs that pass its gate. |
 | `/decisions` | One table of everything only the operator can do, with full steps for what is due now; `apply` records their chat answers in the plans. |
 | `/refactor` | Surveys hotspots into plan rows, or refactors one module: pin, subtract, reshape, guard, PR with numbers. |
-| `/analyze-workflow` | Reads the Claude Code transcripts, from whichever harness runs it, and names the three biggest time sinks with copy-paste fixes. |
+| `/analyze-workflow` | Reads local coding-agent session transcripts (Claude Code, Codex, or another JSONL log) and names the three biggest time sinks with copy-paste fixes. |
 
 Install or update them all, from the root of your checkout:
 

@@ -66,7 +66,6 @@ version moves to 1.1.0 so `claude plugin update desk@project-harness` picks the 
   check and the git rules live; the plan rows, git and the desktop session list are the
   only state. `/kickoff` starts streams as desktop sessions and stays up as the hub;
   `/analyze-workflow` writes a throwaway parser per run instead of carrying one.
-  `account-skills/shared/projects.py` lists them with their contracts.
 - The account skills are self-contained and name nothing in this repository: each upload
   carries its own scripts and references, built by `account-skills/build.sh`.
 - `refactor` and `kickoff` no longer call desk skills: `refactor` carries what it used from

@@ -6,11 +6,13 @@ Issues and pull requests are welcome. For a large change, open an issue first.
   release.
 - A skill lives in `desk/skills/<name>/SKILL.md`, with its frontmatter `name` and a
   `description` that says when to use it. Detail goes in `references/` beside it.
-- Write a skill for any harness: name the job, put the Claude Code tool or model in
-  parentheses with the words "Claude Code", and say what a harness without it does. Say
-  in prose what the operator may write after the skill's name.
-- Run the check before you open the pull request, and include its output:
-  `shared/harness-lint.sh`.
+- Write skills to be model- and harness-agnostic: name jobs and capability tiers
+  (`strong`, `independent strong`, `fast`, `cheap`) instead of vendor model names or
+  harness-specific tools. Keep harness mappings in
+  `desk/skills/rigor/references/harness.md` and `shared/harnesses.sh`. Say in prose what
+  the operator may write after the skill's name (never `$ARGUMENTS`).
+- Run the repository check before you open a pull request, and include its output:
+  `./scripts/check.sh`.
 - Check a changed skill in a real session too: in Claude Code run `/reload-plugins`, then
   use the skill once on real material.
 - Commit subjects read `<area>: <what changed>`, in short plain sentences.
