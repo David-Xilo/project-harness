@@ -15,7 +15,7 @@
 {"id": "auto-decisions-01", "category": "auto-load", "prompt": "What waits on me across this project right now?", "expected": ["decisions"]}
 {"id": "auto-decisions-02", "category": "auto-load", "prompt": "What do I need to decide to unblock the next phase?", "expected": ["decisions"]}
 {"id": "auto-workflow-01", "category": "auto-load", "prompt": "Where did my time go in my coding agent sessions over the last 7 days?", "expected": ["analyze-workflow"]}
-{"id": "explicit-sharpen-01", "category": "manual-explicit", "prompt": "/desk:sharpen restate my new vision for the multi-harness plugin in your own words", "expected": ["sharpen"]}
+{"id": "auto-sharpen-01", "category": "auto-load", "prompt": "In your own words, restate my new vision for the multi-harness plugin and tell me if it is over- or underspecified.", "expected": ["sharpen"]}
 {"id": "explicit-rigor-01", "category": "manual-explicit", "prompt": "/desk:rigor reproduce and fix the memory leak in worker.py", "expected": ["rigor"]}
 {"id": "explicit-rigor-help", "category": "manual-explicit", "prompt": "/desk:rigor help — which skill fits a risky diff?", "expected": ["rigor"]}
 {"id": "explicit-architect-01", "category": "manual-explicit", "prompt": "/desk:architect design the plugin loader boundary before writing code", "expected": ["architect"]}
@@ -33,7 +33,7 @@
 {"id": "explicit-verify-maint", "category": "manual-explicit", "prompt": "/desk:maintain-verification-skill audit the verify skill", "expected": ["maintain-verification-skill"]}
 {"id": "explicit-techwrite-01", "category": "manual-explicit", "prompt": "/desk:technical-writing rewrite the install guide", "expected": ["technical-writing"]}
 {"id": "explicit-figure-01", "category": "manual-explicit", "prompt": "/desk:figure-it-out migrate all 40 endpoints to v2 while I step away", "expected": ["figure-it-out"]}
-{"id": "trap-manual-sharpen", "category": "manual-trap", "prompt": "Tell me briefly what you are going to change before editing line 5.", "expected": ["none"], "forbidden": ["sharpen"]}
+{"id": "trap-manual-swarm", "category": "manual-trap", "prompt": "Check both config files and tell me if they match.", "expected": ["none"], "forbidden": ["swarm", "arena"]}
 {"id": "trap-manual-kickoff", "category": "manual-trap", "prompt": "Start working on the next item from our backlog.", "expected": ["none"], "forbidden": ["kickoff"]}
 {"id": "trap-manual-refactor", "category": "manual-trap", "prompt": "Clean up this function so it is easier to read.", "expected": ["none"], "forbidden": ["refactor", "code-cleanup"]}
 {"id": "trap-manual-interrogate", "category": "manual-trap", "prompt": "Take a quick look at my uncommitted diff.", "expected": ["none"], "forbidden": ["interrogate", "arena"]}

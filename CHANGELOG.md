@@ -17,10 +17,11 @@ added as a reusable setup package.
   `project-harness` itself and covered by `tests/test_crossreview.py`.
 - Retired `desk:tdd` (behavioral test discipline remains under
   `desk:principles/references/test-behavior-not-implementation.md`).
-- Load-mode tuning: `desk:sharpen` is now manual-only (invoked deliberately for new vision
-  asks), while `desk:architect`, `desk:rigor` (now capped at `<= 4` parallel subagents per
-  step by default), and `desk:benchmark-checklist` auto-load when the agent judges a task
-  warrants them.
+- Load-mode tuning: `desk:architect`, `desk:rigor` (now capped at `<= 4` parallel
+  subagents per step by default), `desk:benchmark-checklist`, and `desk:sharpen`
+  auto-load when the agent judges a task warrants them; `desk:sharpen` is now composed
+  into `desk:rigor`, `desk:architect`, `desk:figure-it-out`, and the Multi-phase plan
+  playbook for broad or ambiguous asks.
 - `/kickoff` defaults tighten to **max 4 parallel streams** per wave, pause new waves when
   **3 or more open PRs** wait on the operator (both overridable in `AGENTS.md`), inspect
   `Locks:` lines in open PR bodies, and require `Author-model: <family>` + no commit

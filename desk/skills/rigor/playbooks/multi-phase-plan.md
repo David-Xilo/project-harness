@@ -5,7 +5,8 @@ and the user audits from the evidence.** The plan is the deliverable; don't
 implement.
 
 1. When the change is one or two files with an obvious approach, skip the plan. Say so
-   and stop.
+   and stop. When the goal or scope is broad or ambiguous, run `desk:sharpen` first so the
+   plan targets the real outcome and carries an outside check.
 2. Settle the open questions by prototype before writing (the Prototype playbook). Keep
    each one's scratch path and evidence for the plan's notes. Ask the user only a
    product or preference call no run can settle, with options.

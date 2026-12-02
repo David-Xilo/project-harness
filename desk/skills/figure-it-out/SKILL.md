@@ -14,7 +14,7 @@ Open a todo list (the session's todo tool if it has one, otherwise keep the list
 
 ## Phase A: Frame
 
-Ground first, then commit. Don't start the run until you can state:
+Ground first, then commit. When the ask is broad or ambiguous, run the `desk:sharpen` skill first so you don't build an auditable run around a fuzzy premise. Don't start the run until you can state:
 
 - The definition of done as a falsifiable predicate (the [prove-it-works](../principles/references/prove-it-works.md) reference of the `desk:principles` skill).
 - Scope, quantified: rough units and effort, plus the blockers grounding surfaced.

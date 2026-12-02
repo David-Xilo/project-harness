@@ -129,6 +129,7 @@ def _run_mock(prompt: str) -> AdapterResult:
             ("unslop", (r"\bunslop\b", r"ai slop", r"sounds like ai")),
             ("typescript-best-practices", (r"\.tsx?\b", r"\btypescript\b", r"discriminated union")),
             ("how", (r"how does", r"teach me", r"walkthrough", r"where should")),
+            ("sharpen", (r"in your own words", r"over- or underspecified", r"sharpen")),
             ("show-me-your-work", (r"decision trail", r"audit trail", r"decisions\.tsv")),
             ("principles", (r"engineering principles", r"design principles")),
             ("decisions", (r"what waits on me", r"what do i need to decide")),

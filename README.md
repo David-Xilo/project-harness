@@ -53,9 +53,10 @@ Not sure which skill fits? Ask `/desk:rigor help`.
 Half the skills are manual-only (`disable-model-invocation: true`): they cost nothing until
 you type them. A harness that ignores that key lists them like any other skill, so each
 one's description ends by saying it runs only when asked for by name. `rigor`, `architect`,
-`benchmark-checklist`, `how`, `blast-radius`, `principles`, `show-me-your-work`,
+`sharpen`, `benchmark-checklist`, `how`, `blast-radius`, `principles`, `show-me-your-work`,
 `no-comments`, `unslop` and `typescript-best-practices` also load on their own when the
-agent decides a task warrants them; `sharpen` is manual-only for deliberate framing asks.
+agent decides a task warrants them (and compose into other skills where framing or
+verification needs them).
 
 `kickoff`, `decisions`, `refactor` and `analyze-workflow` are account skills, not plugin
 skills, and each runs as `/<name>`. Their source is in [account-skills/](account-skills/):

@@ -20,6 +20,8 @@ Open a todo list with one entry per phase before starting. Use the session's tod
 
 ## Phase A: Ground the problem
 
+When the request is broad, ambiguous, or still taking shape, run the `desk:sharpen` skill first so the competing sketches solve the right problem with a clear outside check.
+
 Build a real mental model of every system the new code touches. Run the `desk:how` skill over the relevant subsystems. Naming a file isn't grounding. Produce the architectural explanation `desk:how` prescribes. If the design redefines ownership or layering, also follow the `desk:why` skill (`../why/SKILL.md`, beside this skill's folder) on the existing shape so the rationale becomes a constraint, not a guess.
 
 Skip Phase A only when the work is genuinely greenfield with no surrounding system to integrate.

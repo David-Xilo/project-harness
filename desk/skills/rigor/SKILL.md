@@ -17,6 +17,8 @@ without starting the work.
 
 Each line is a trigger and the skill it calls.
 
+- **A long, ambiguous, or shifted request, or a new vision ask:** the `desk:sharpen` skill
+  before starting so the goal, constraints, and outside check are clear.
 - **A non-trivial change, an architecture decision, or "are we sure?":** the `desk:how` skill.
 - **About to ask "which approach" or "what should this do":** classify it first. If the
   answer is a fact you could observe by running something (behaviour, timing, layout,

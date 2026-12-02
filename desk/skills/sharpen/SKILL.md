@@ -1,7 +1,6 @@
 ---
 name: sharpen
-description: "Sharpen a new vision ask or ambiguous request before starting: restate the operator's goal in your own words, how a top expert would approach it, and whether it is over- or underspecified. Manual-only: run it only when asked for by name (/desk:sharpen, 'in your own words')."
-disable-model-invocation: true
+description: "Sharpen a task before starting: restate the operator's goal in your own words, how a top expert would approach it, and whether it is over- or underspecified. Use for /desk:sharpen, 'in your own words', new vision asks, or before any request whose framing decides most of the result (long, ambiguous, or shifted mid-conversation)."
 ---
 
 # Sharpen
