@@ -1,0 +1,469 @@
+"""Deterministic unit and adversarial regression tests for project-harness scripts."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd or ROOT),
+        env=merged_env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def git(cwd: Path, *args: str) -> str:
+    env = {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    res = run(["git", "-c", "commit.gpgsign=false", *args], cwd=cwd, env=env)
+    if res.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr}")
+    return res.stdout.strip()
+
+
+class TestDocBudget(unittest.TestCase):
+    script = str(ROOT / "shared/doc-budget.sh")
+
+    def test_clean_plan_and_fenced_blocks_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plan = Path(td) / "plan.md"
+            plan.write_text(
+                "# Plan\n"
+                "```markdown\n"
+                "- [x] Example done checkbox inside fence\n"
+                "| A1 | Done | Example table row inside fence |\n"
+                "```\n"
+                "| A2 | Open | Done when tests pass |\n"
+                "- [ ] Real open task\n",
+                encoding="utf-8",
+            )
+            r = run(["bash", self.script, f"{plan}:10"])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("ok       ", r.stdout)
+
+    def test_detects_finished_rows_with_accurate_line_numbers_after_fence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plan = Path(td) / "plan.md"
+            plan.write_text(
+                "# Plan\n"
+                "```\n"
+                "- [x] ignored\n"
+                "```\n"
+                "- [ ] open\n"
+                "| R1 | **Done.** | finished |\n"
+                "- [X] finished bullet\n",
+                encoding="utf-8",
+            )
+            r = run(["bash", self.script, f"{plan}:10"])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("finished rows: 2, the first on line 6", r.stdout)
+
+    def test_keep_done_and_over_budget_and_invalid_regex(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plan = Path(td) / "plan.md"
+            plan.write_text("- [x] done\n" + ("x" * 2048), encoding="utf-8")
+            r_keep = run(["bash", self.script, "--keep-done", f"{plan}:10"])
+            self.assertEqual(r_keep.returncode, 0, r_keep.stdout + r_keep.stderr)
+
+            r_over = run(["bash", self.script, "--keep-done", f"{plan}:1"])
+            self.assertEqual(r_over.returncode, 1)
+            self.assertIn("over     ", r_over.stdout)
+
+            r_bad = run(["bash", self.script, "--done", "[unclosed", f"{plan}:10"])
+            self.assertEqual(r_bad.returncode, 2)
+
+
+class TestLogSh(unittest.TestCase):
+    script = str(ROOT / "desk/skills/show-me-your-work/scripts/log.sh")
+
+    def test_formula_neutralization_including_leading_space_and_pipe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "sub" / "trail.tsv"
+            r = run(["bash", self.script, str(lf), "phase", "=1+1", " +2+2", "|DDE", " -3\tline\n2"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = lf.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0], "ts\tphase\tdecision\twhy\tevidence\tresult")
+            cols = lines[1].split("\t")
+            self.assertEqual(len(cols), 6)
+            self.assertEqual(cols[2], "'=1+1")
+            self.assertEqual(cols[3], "' +2+2")
+            self.assertEqual(cols[4], "'|DDE")
+            self.assertEqual(cols[5], "' -3 line 2")
+
+    def test_concurrent_appends_write_single_header_and_all_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "concurrent.tsv"
+            procs = [
+                subprocess.Popen(
+                    ["bash", self.script, str(lf), f"p{i}", f"dec {i}", "why", f"ev-{i}", "ok"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for i in range(12)
+            ]
+            for p in procs:
+                _, err = p.communicate()
+                self.assertEqual(p.returncode, 0, err)
+            lines = lf.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 13)
+            self.assertEqual(sum(1 for l in lines if l.startswith("ts\tphase\t")), 1)
+            for row in lines[1:]:
+                self.assertEqual(len(row.split("\t")), 6, row)
+
+
+class TestInstallSh(unittest.TestCase):
+    script = str(ROOT / "install.sh")
+
+    def test_copy_check_link_codex_copy_and_foreign_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            dest = home / "custom-skills"
+            env = {"HOME": str(home)}
+
+            # Copy account + desk into custom folder and check
+            r = run(["bash", self.script, "--to", str(dest), "account", "desk"], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue((dest / "kickoff" / "SKILL.md").is_file())
+            self.assertTrue((dest / "kickoff" / ".project-harness").is_file())
+            # no-comments symlink must be dereferenced into a real file on copy
+            sicko = dest / "no-comments" / "references" / "comment-sicko.md"
+            self.assertTrue(sicko.is_file() and not sicko.is_symlink())
+            self.assertIn("Comment Sicko", sicko.read_text(encoding="utf-8"))
+
+            r_chk = run(["bash", self.script, "--check", "--to", str(dest), "account", "desk"], env=env)
+            self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+
+            # Foreign skill without marker must NOT be clobbered without --force
+            foreign_dest = home / "foreign-skills"
+            (foreign_dest / "kickoff").mkdir(parents=True)
+            (foreign_dest / "kickoff" / "SKILL.md").write_text("foreign", encoding="utf-8")
+            r_keep = run(["bash", self.script, "--to", str(foreign_dest), "account"], env=env)
+            self.assertEqual(r_keep.returncode, 1)
+            self.assertEqual((foreign_dest / "kickoff" / "SKILL.md").read_text(encoding="utf-8"), "foreign")
+
+            r_force = run(["bash", self.script, "--force", "--to", str(foreign_dest), "account"], env=env)
+            self.assertEqual(r_force.returncode, 0, r_force.stdout + r_force.stderr)
+            self.assertIn("Kickoff", (foreign_dest / "kickoff" / "SKILL.md").read_text(encoding="utf-8"))
+
+            # --link to codex must copy, not symlink
+            r_codex = run(["bash", self.script, "--link", "--to", "codex", "account"], env=env)
+            self.assertEqual(r_codex.returncode, 0, r_codex.stdout + r_codex.stderr)
+            codex_kickoff = home / ".codex" / "skills" / "kickoff"
+            self.assertTrue(codex_kickoff.is_dir() and not codex_kickoff.is_symlink())
+
+
+class TestThirdPartySync(unittest.TestCase):
+    def _make_bare_skill_repo(self, base: Path, rel_name: str, skill_path: str, body: str, add_symlink: bool = False) -> tuple[Path, Path, str]:
+        bare = base / rel_name
+        bare.parent.mkdir(parents=True, exist_ok=True)
+        git(base, "init", "--bare", str(bare))
+        work = base / (rel_name.replace("/", "_") + "_work")
+        git(base, "clone", str(bare), str(work))
+        sdir = work / skill_path
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "SKILL.md").write_text(body, encoding="utf-8")
+        if add_symlink:
+            os.symlink("/etc/passwd", sdir / "leak.txt")
+        git(work, "add", ".")
+        git(work, "commit", "-m", "initial")
+        branch = git(work, "rev-parse", "--abbrev-ref", "HEAD")
+        git(work, "push", "origin", branch)
+        git(bare, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        sha = git(work, "rev-parse", "HEAD")
+        return bare, work, sha
+
+    def _setup_sync_sandbox(self, td: Path, rows: list[str]) -> tuple[Path, dict[str, str]]:
+        # Copy sync.sh and shared/harnesses.sh into isolated sandbox tree
+        (td / "shared").mkdir()
+        (td / "third-party-skills").mkdir()
+        shutil.copy2(ROOT / "shared/harnesses.sh", td / "shared/harnesses.sh")
+        shutil.copy2(ROOT / "third-party-skills/sync.sh", td / "third-party-skills/sync.sh")
+        os.chmod(td / "third-party-skills/sync.sh", 0o755)
+        (td / "third-party-skills/sources.tsv").write_text(
+            "# skill\trepository\tpath\tcommit\n" + "\n".join(rows) + "\n",
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(td / "home"),
+            "XDG_CACHE_HOME": str(td / "cache"),
+            "SKILL_CLONES": "",
+        }
+        return td / "third-party-skills/sync.sh", env
+
+    def test_colliding_repo_basenames_and_toctou_and_foreign_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            bare_a, work_a, sha_a = self._make_bare_skill_repo(
+                td / "remotes", "org-a/skills.git", "skills/alpha", "---\nname: alpha\ndescription: A\n---\nA1\n"
+            )
+            bare_b, _, sha_b = self._make_bare_skill_repo(
+                td / "remotes", "org-b/skills.git", "skills/beta", "---\nname: beta\ndescription: B\n---\nB1\n"
+            )
+            sync_sh, env = self._setup_sync_sandbox(
+                td,
+                [
+                    f"alpha\t{bare_a}\tskills/alpha\t{sha_a}",
+                    f"beta\t{bare_b}\tskills/beta\t{sha_b}",
+                ],
+            )
+            dest = td / "dest"
+
+            r_inst = run(["bash", str(sync_sh), "--to", str(dest), "--install"], env=env)
+            self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
+            self.assertIn("A1", (dest / "alpha/SKILL.md").read_text(encoding="utf-8"))
+            self.assertIn("B1", (dest / "beta/SKILL.md").read_text(encoding="utf-8"))
+
+            r_chk = run(["bash", str(sync_sh), "--to", str(dest), "--check"], env=env)
+            self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+
+            # --accept without prior --diff must fail
+            r_no_diff = run(["bash", str(sync_sh), "--to", str(dest), "--accept", "alpha"], env=env)
+            self.assertEqual(r_no_diff.returncode, 1)
+            self.assertIn("run --diff first", r_no_diff.stderr)
+
+            # Push v2 and run --diff (records v2 as reviewed)
+            (work_a / "skills/alpha/SKILL.md").write_text("---\nname: alpha\ndescription: A\n---\nA2\n", encoding="utf-8")
+            git(work_a, "add", ".")
+            git(work_a, "commit", "-m", "v2")
+            git(work_a, "push", "origin", "HEAD")
+            sha_a2 = git(work_a, "rev-parse", "HEAD")
+
+            r_diff = run(["bash", str(sync_sh), "--to", str(dest), "--diff"], env=env)
+            self.assertEqual(r_diff.returncode, 0, r_diff.stdout + r_diff.stderr)
+            self.assertIn("changed    alpha", r_diff.stdout)
+
+            # Simulate TOCTOU: another commit v3 lands and gets fetched into cache without re-running --diff
+            (work_a / "skills/alpha/SKILL.md").write_text("---\nname: alpha\ndescription: A\n---\nA3-unreviewed\n", encoding="utf-8")
+            git(work_a, "add", ".")
+            git(work_a, "commit", "-m", "v3")
+            git(work_a, "push", "origin", "HEAD")
+            sha_a3 = git(work_a, "rev-parse", "HEAD")
+            cache_dir = td / "cache" / "third-party-skills"
+            for repo_clone in cache_dir.iterdir():
+                if repo_clone.is_dir() and (repo_clone / ".git").is_dir():
+                    git(repo_clone, "fetch", "origin")
+
+            r_toctou = run(["bash", str(sync_sh), "--to", str(dest), "--accept", "alpha"], env=env)
+            self.assertEqual(r_toctou.returncode, 1)
+            self.assertIn("upstream moved since last --diff", r_toctou.stderr)
+            self.assertIn("A1", (dest / "alpha/SKILL.md").read_text(encoding="utf-8"))
+
+            # Explicit @sha accept of reviewed v2 succeeds without touching unreviewed v3
+            r_acc_explicit = run(["bash", str(sync_sh), "--to", str(dest), "--accept", f"alpha@{sha_a2}"], env=env)
+            self.assertEqual(r_acc_explicit.returncode, 0, r_acc_explicit.stdout + r_acc_explicit.stderr)
+            self.assertIn("A2", (dest / "alpha/SKILL.md").read_text(encoding="utf-8"))
+            self.assertIn(sha_a2, (td / "third-party-skills/sources.tsv").read_text(encoding="utf-8"))
+
+            # Re-run --diff then --accept picks up v3 cleanly
+            r_diff2 = run(["bash", str(sync_sh), "--to", str(dest), "--diff"], env=env)
+            self.assertEqual(r_diff2.returncode, 0, r_diff2.stdout + r_diff2.stderr)
+            r_acc3 = run(["bash", str(sync_sh), "--to", str(dest), "--accept", "alpha"], env=env)
+            self.assertEqual(r_acc3.returncode, 0, r_acc3.stdout + r_acc3.stderr)
+            self.assertIn("A3-unreviewed", (dest / "alpha/SKILL.md").read_text(encoding="utf-8"))
+            self.assertIn(sha_a3, (td / "third-party-skills/sources.tsv").read_text(encoding="utf-8"))
+
+            # Foreign skill folder without marker must not be overwritten without --force
+            foreign = td / "foreign"
+            (foreign / "alpha").mkdir(parents=True)
+            (foreign / "alpha/SKILL.md").write_text("do-not-clobber", encoding="utf-8")
+            r_for = run(["bash", str(sync_sh), "--to", str(foreign), "--install"], env=env)
+            self.assertEqual(r_for.returncode, 1)
+            self.assertEqual((foreign / "alpha/SKILL.md").read_text(encoding="utf-8"), "do-not-clobber")
+
+    def test_rejects_symlinks_non_sha_and_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            bare, _, sha = self._make_bare_skill_repo(
+                td / "remotes", "evil/skills.git", "skills/bad", "---\nname: bad\ndescription: bad\n---\n", add_symlink=True
+            )
+            dest = td / "dest"
+
+            # Symlink rejection
+            sync_sh, env = self._setup_sync_sandbox(td, [f"bad\t{bare}\tskills/bad\t{sha}"])
+            r_sym = run(["bash", str(sync_sh), "--to", str(dest), "--install"], env=env)
+            self.assertNotEqual(r_sym.returncode, 0)
+            self.assertIn("symlink", r_sym.stderr.lower())
+            self.assertFalse((dest / "bad").exists())
+
+            # Non-SHA rejection
+            (td / "third-party-skills/sources.tsv").write_text(f"bad\t{bare}\tskills/bad\tmain\n", encoding="utf-8")
+            r_sha = run(["bash", str(sync_sh), "--to", str(dest), "--install"], env=env)
+            self.assertNotEqual(r_sha.returncode, 0)
+            self.assertIn("40-char hex SHA", r_sha.stderr)
+
+            # Path traversal rejection
+            (td / "third-party-skills/sources.tsv").write_text(f"bad\t{bare}\t../escape\t{sha}\n", encoding="utf-8")
+            r_trv = run(["bash", str(sync_sh), "--to", str(dest), "--install"], env=env)
+            self.assertNotEqual(r_trv.returncode, 0)
+            self.assertIn("unsafe skill path", r_trv.stderr)
+
+
+class TestHubMergeGate(unittest.TestCase):
+    script = str(ROOT / "shared/hub-merge-gate.sh")
+
+    def _run_gate(self, payload: dict, extra: list[str] | None = None) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as td:
+            pj = Path(td) / "pr.json"
+            pj.write_text(json.dumps(payload), encoding="utf-8")
+            cmd = ["bash", self.script, "--pr-json", str(pj), "--base", "development", *(extra or [])]
+            return run(cmd)
+
+    def _valid_payload(self) -> dict:
+        return {
+            "state": "OPEN",
+            "isDraft": False,
+            "baseRefName": "development",
+            "headRefOid": "a" * 40,
+            "additions": 25,
+            "deletions": 10,
+            "files": [{"path": "src/widget.py"}],
+            "body": "Implements row R4. All checks green.",
+        }
+
+    def test_valid_pr_passes(self) -> None:
+        r = self._run_gate(self._valid_payload(), ["--skip-git"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PASS     " + "a" * 40, r.stdout)
+
+    def test_rejects_protected_paths_draft_oversize_and_operator_body(self) -> None:
+        for protected in (
+            "AGENTS.md",
+            "sub/AGENTS.md",
+            "CLAUDE.md",
+            ".github/workflows/ci.yml",
+            "Makefile",
+            "package.json",
+            "shared/doc-budget.sh",
+            "shared/hub-merge-gate.sh",
+            "scripts/check.sh",
+        ):
+            p = self._valid_payload()
+            p["files"] = [{"path": protected}]
+            r = self._run_gate(p, ["--skip-git"])
+            self.assertEqual(r.returncode, 1, f"expected reject for {protected}")
+            self.assertIn("protected path", r.stdout)
+
+        p_draft = self._valid_payload()
+        p_draft["isDraft"] = True
+        self.assertEqual(self._run_gate(p_draft, ["--skip-git"]).returncode, 1)
+
+        p_big = self._valid_payload()
+        p_big["additions"] = 500
+        self.assertEqual(self._run_gate(p_big, ["--skip-git", "--max-lines", "400"]).returncode, 1)
+
+        p_op = self._valid_payload()
+        p_op["body"] = "Tests skipped; check not run locally."
+        r_op = self._run_gate(p_op, ["--skip-git"])
+        self.assertEqual(r_op.returncode, 1)
+        self.assertIn("unrun checks", r_op.stdout)
+
+    def test_git_worktree_ancestry_and_dirty_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            bare = td / "origin.git"
+            git(td, "init", "--bare", str(bare))
+            repo = td / "repo"
+            git(td, "clone", str(bare), str(repo))
+            git(repo, "checkout", "-b", "development")
+            (repo / "app.py").write_text("v1\n", encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "base")
+            git(repo, "push", "-u", "origin", "development")
+
+            # Create feature branch
+            git(repo, "checkout", "-b", "feat")
+            (repo / "app.py").write_text("v2\n", encoding="utf-8")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "feat")
+            feat_sha = git(repo, "rev-parse", "HEAD")
+
+            payload = self._valid_payload()
+            payload["headRefOid"] = feat_sha
+            payload["files"] = [{"path": "app.py"}]
+
+            # Clean and ancestor -> PASS
+            r_ok = self._run_gate(payload, ["--repo-dir", str(repo)])
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            # Dirty worktree -> REJECT
+            (repo / "dirty.txt").write_text("untracked", encoding="utf-8")
+            r_dirty = self._run_gate(payload, ["--repo-dir", str(repo)])
+            self.assertEqual(r_dirty.returncode, 1)
+            self.assertIn("worktree is dirty", r_dirty.stdout)
+            (repo / "dirty.txt").unlink()
+
+            # Advance origin/development without updating feat -> REJECT ancestry
+            other = td / "other"
+            git(td, "clone", "-b", "development", str(bare), str(other))
+            (other / "other.py").write_text("base2\n", encoding="utf-8")
+            git(other, "add", ".")
+            git(other, "commit", "-m", "base2")
+            git(other, "push", "origin", "development")
+            git(repo, "fetch", "origin")
+            r_behind = self._run_gate(payload, ["--repo-dir", str(repo)])
+            self.assertEqual(r_behind.returncode, 1)
+            self.assertIn("does not contain origin/development", r_behind.stdout)
+
+
+class TestHarnessLintMutations(unittest.TestCase):
+    script = str(ROOT / "shared/harness-lint.sh")
+
+    def test_rejects_vendor_models_tools_arguments_and_bad_frontmatter(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            bad_cases = {
+                "vendor_model": (
+                    "---\nname: s1\ndescription: Test skill.\n---\nRun this on `opus`.\n",
+                    "vendor model name",
+                ),
+                "vendor_tool": (
+                    "---\nname: s2\ndescription: Test skill.\n---\nUse the Agent tool here.\n",
+                    "vendor-specific reference",
+                ),
+                "arguments_var": (
+                    "---\nname: s3\ndescription: Test skill.\n---\nRead $ARGUMENTS.\n",
+                    "$ARGUMENTS",
+                ),
+                "manual_disclosure": (
+                    "---\nname: s4\ndescription: Does a thing.\ndisable-model-invocation: true\n---\nBody.\n",
+                    "manual-only",
+                ),
+                "stale_scratch": (
+                    "---\nname: s5\ndescription: Test skill.\n---\nWrite to the scratchpad.\n",
+                    "stale scratch path",
+                ),
+            }
+            for idx, (label, (content, expected)) in enumerate(bad_cases.items(), 1):
+                sdir = td / f"s{idx}"
+                sdir.mkdir()
+                sf = sdir / "SKILL.md"
+                sf.write_text(content, encoding="utf-8")
+                r = run(["bash", self.script, str(sf)])
+                self.assertEqual(r.returncode, 1, f"{label} unexpectedly passed: {r.stdout}")
+                self.assertIn(expected, r.stdout, f"{label} missing expected error '{expected}': {r.stdout}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,4 +32,4 @@ Every flag names code inside the scope and tells the truth. I invent nothing. I 
 
 Report only. Name touched files, deletion count, `MUST KILL` flags with one line each, and skips.
 
-Adapted from pstack (MIT, [license](../skills/LICENSE-pstack)).
+Adapted from pstack (MIT; see `desk/skills/LICENSE-pstack`).
