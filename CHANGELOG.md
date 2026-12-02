@@ -26,6 +26,9 @@ added as a reusable setup package.
   (overridable in `AGENTS.md`), inspects `Locks:` lines in open PR bodies, and requires
   `Author-model: <family>` + no commit attribution trailers (`shared/working-rules.md`,
   `/refactor`, and `desk:rigor` aligned).
+- `install.sh` ends by saying that a session reads its skills when it starts, and the README
+  says the account skills show up in desktop Code sessions started after the install, not
+  in Cowork.
 - Pruned `diagnosing-bugs`, `prototype`, and `handoff` from `third-party-skills/sources.tsv`
   (zero 90-day uses and redundant with `desk:rigor` playbooks), keeping `socratic-tutor`
   and five other pinned third-party skills.

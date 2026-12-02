@@ -61,7 +61,10 @@ verification needs them).
 `kickoff`, `decisions`, `refactor` and `analyze-workflow` are account skills, not plugin
 skills, and each runs as `/<name>`. Their source is in [account-skills/](account-skills/):
 one `SKILL.md` per skill, no scripts and no reference files, installed into every harness
-on the machine by `./install.sh`. Each runs from a project's
+on the machine by `./install.sh`. They are skills in your home folder, not skills saved
+to a claude.ai account, so a session sees them only if it started after the install, and
+in the Claude desktop app they show up in Code sessions; Cowork lists only the skills saved
+to the account. Each runs from a project's
 root folder and reads that project's `AGENTS.md` to learn where its plan, its items
 waiting on the operator (the person the session works for), its decision log, its check
 and its git rules live; it names no project and keeps no files between runs.

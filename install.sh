@@ -124,4 +124,7 @@ for set in "${sets[@]}"; do
     done
   done <<<"$dests"
 done
+if ((!check)); then
+  echo "note     a session reads its skills when it starts: start a new session to use these"
+fi
 exit "$failed"
