@@ -31,6 +31,9 @@ bash shared/harness-lint.sh
 echo "==> Repository structural validator"
 python3 scripts/validate_repo.py
 
+echo "==> Cross-review template parity"
+bash shared/cross-review/setup.sh . --check
+
 echo "==> Automated unit and adversarial script tests"
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 

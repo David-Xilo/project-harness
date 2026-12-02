@@ -357,6 +357,8 @@ class TestHubMergeGate(unittest.TestCase):
             "package.json",
             "shared/doc-budget.sh",
             "shared/hub-merge-gate.sh",
+            "shared/cross-review/setup.sh",
+            "scripts/crossreview.py",
             "scripts/check.sh",
         ):
             p = self._valid_payload()
@@ -474,7 +476,7 @@ class TestEvalHarnessOffline(unittest.TestCase):
             self.assertIn("Manual-only false-autoload rate: 0/6 (0.0%)", r.stdout)
 
     def test_task_oracles_accept_valid_solutions(self) -> None:
-        # 1. tdd-bug-fix oracle accepts fixed intervals.py + real regression test
+        # 1. regression-bug-fix oracle accepts fixed intervals.py + real regression test
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             (work / "intervals.py").write_text(
@@ -499,7 +501,7 @@ class TestEvalHarnessOffline(unittest.TestCase):
                 "        self.assertEqual(merge_intervals([(3, 5), (1, 3)]), [(1, 5)])\n",
                 encoding="utf-8",
             )
-            r = run(["python3", str(ROOT / "evals/tasks/tdd-bug-fix/verify.py"), str(work)])
+            r = run(["python3", str(ROOT / "evals/tasks/regression-bug-fix/verify.py"), str(work)])
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
         # 2. blast-radius-contract oracle accepts accurate report

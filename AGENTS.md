@@ -7,14 +7,24 @@ guard scripts for coding agents.
 
 - **Base branch:** `development`. `main` moves only at tagged releases.
 - **Check command:** `./scripts/check.sh`
-- **Git rules:** Branch from `development`, open pull requests against `development`, and
-  write commit subjects as `<area>: <what changed>` in short plain sentences. Never
-  force-push, rewrite published history, or push directly to `main`.
+- **Parallelism & queue caps:** At most **4** parallel streams per wave; pause new streams
+  when **3** or more open PRs wait on the operator. List written paths on a `Locks:` line
+  in each PR body.
+- **Git & PR rules:** Branch from `development`, open pull requests against `development`,
+  and write commit subjects as `<area>: <what changed>` in short plain sentences with no
+  `Co-Authored-By:` or session attribution trailers. Never force-push, rewrite published
+  history, or push directly to `main`.
+- **Cross-model PR review:** Include `Author-model: claude` or `Author-model: gemini` on
+  its own line in every PR body. Marking a PR ready triggers one read-only review from the
+  other model ([cross-review.yml](.github/workflows/cross-review.yml)) and labels it
+  `cross-reviewed`. Answer every finding once (fix or reply), resolve addressed threads
+  (`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the operator to
+  merge. Only the repository owner removes `cross-reviewed` or `cross-review-failed`.
 - **Scratch files:** Put throwaway scripts, logs, and fixtures in `.scratch/<task>/` at
   the repository root; delete `.scratch/<task>/` once work is pushed.
 - **Protected paths (never auto-merge):** `AGENTS.md`, `.github/`, `scripts/check.sh`,
-  `shared/hub-merge-gate.sh`, `shared/harness-lint.sh`, `third-party-skills/sources.tsv`,
-  and `.claude-plugin/`.
+  `scripts/crossreview.py`, `shared/cross-review/`, `shared/hub-merge-gate.sh`,
+  `shared/harness-lint.sh`, `third-party-skills/sources.tsv`, and `.claude-plugin/`.
 
 ## Rules and what enforces them
 
@@ -23,6 +33,7 @@ guard scripts for coding agents.
 | Skills stay model- and harness-agnostic (no vendor model or tool names outside the adapter layer) | `shared/harness-lint.sh` (via `./scripts/check.sh`) |
 | Valid portable frontmatter, manual-only disclosure, description budgets, offline links, and doc parity | `scripts/validate_repo.py` (via `./scripts/check.sh`) |
 | Shell syntax, portability (`mawk`/`gawk`/macOS Bash 3.2), symlink refusal, formula safety, and hub-merge gate invariants | `tests/test_scripts.py` + `shellcheck` (via `./scripts/check.sh` and `.github/workflows/ci.yml`) |
+| Cross-model PR review routing, inline diff mapping, thread resolution, and template parity | `tests/test_crossreview.py` + `shared/cross-review/setup.sh . --check` (via `./scripts/check.sh`) |
 | Valid Claude Code plugin/marketplace manifests | `claude plugin validate` (when `claude` is installed) + `scripts/validate_repo.py` |
 | No committed secrets or credentials | `gitleaks` (via `./scripts/check.sh` and CI) |
 | Behavioral trigger routing and coding-skill effectiveness | `evals/run.py` (run manually or before releases) |

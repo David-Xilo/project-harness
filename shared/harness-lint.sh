@@ -25,7 +25,7 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 
 # Files whose job IS mapping, protecting, or parsing specific harness paths/schemas:
-exempt=" shared/harnesses.sh shared/hub-merge-gate.sh desk/skills/rigor/references/harness.md account-skills/analyze-workflow/SKILL.md install.sh third-party-skills/sync.sh "
+exempt=" shared/harnesses.sh shared/hub-merge-gate.sh shared/cross-review/setup.sh desk/skills/rigor/references/harness.md account-skills/analyze-workflow/SKILL.md install.sh third-party-skills/sync.sh "
 keys=" name description argument-hint disable-model-invocation effort paths license metadata allowed-tools compatibility "
 
 [[ $# -gt 0 ]] || set -- account-skills desk shared third-party-skills install.sh
