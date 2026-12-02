@@ -23,17 +23,21 @@ permissions: {}
 
 jobs:
   route:
+    # Restrict pull_request triggers to same-repo, owner-authored PRs so external forks
+    # on public repositories can never invoke the self-hosted runner or burn review tokens.
     if: >-
       github.event_name == 'workflow_dispatch'
-      || (github.event.action == 'unlabeled'
-          && github.event.sender.login == github.repository_owner
-          && !github.event.pull_request.draft
-          && (github.event.label.name == 'cross-reviewed'
-              || github.event.label.name == 'cross-review-failed'))
-      || (github.event.action != 'unlabeled'
-          && !github.event.pull_request.draft
-          && !contains(github.event.pull_request.labels.*.name, 'cross-reviewed')
-          && !contains(github.event.pull_request.labels.*.name, 'cross-review-failed'))
+      || (github.event.pull_request.head.repo.full_name == github.repository
+          && github.event.pull_request.user.login == github.repository_owner
+          && ((github.event.action == 'unlabeled'
+               && github.event.sender.login == github.repository_owner
+               && !github.event.pull_request.draft
+               && (github.event.label.name == 'cross-reviewed'
+                   || github.event.label.name == 'cross-review-failed'))
+              || (github.event.action != 'unlabeled'
+                  && !github.event.pull_request.draft
+                  && !contains(github.event.pull_request.labels.*.name, 'cross-reviewed')
+                  && !contains(github.event.pull_request.labels.*.name, 'cross-review-failed'))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

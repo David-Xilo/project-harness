@@ -271,9 +271,20 @@ def route(
     state = pr.get("state")
     if state is not None and state != "open":
         return "none", f"pull request state is {state!r}, not open"
-    base_ref = (pr.get("base") or {}).get("ref")
+    base_obj = pr.get("base") or {}
+    head_obj = pr.get("head") or {}
+    base_ref = base_obj.get("ref")
     if base_ref is not None and base_ref != base:
         return "none", f"base branch {base_ref!r} is not {base!r}"
+    base_repo = (base_obj.get("repo") or {}).get("full_name")
+    if "repo" in head_obj:
+        head_repo = (head_obj.get("repo") or {}).get("full_name")
+        if not head_repo:
+            return "none", "fork or deleted head repository is not reviewed automatically"
+        if base_repo and head_repo.lower() != base_repo.lower():
+            return "none", f"fork PR from {head_repo!r} is not reviewed automatically"
+    elif base_repo:
+        return "none", "missing head repository metadata; refusing automatic review"
     if pr.get("draft"):
         return "none", "a draft waits until it is marked ready"
     labels = {label.get("name") for label in pr.get("labels") or []}

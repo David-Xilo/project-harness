@@ -15,8 +15,11 @@ get one automated, read-only review from another model family when marked ready.
    - **Claude PR → Gemini reviewer** via `agy` in read-only sandboxed plan mode
      (`--mode plan --sandbox`, explicit shell/write deny rules, structured `--json-schema`
      output) on your self-hosted runner (`[self-hosted, cross-review]` by default).
-3. The workflow applies `cross-reviewed` (or posts a fixed-text failure note +
-   `cross-review-failed`). Pushes (`synchronize`) never re-trigger reviews, preventing
+3. The workflow accepts only same-repo, owner-authored PRs (`head.repo.full_name ==
+   github.repository` and `user.login == github.repository_owner`, plus a same-repo check
+   inside `crossreview.py`) so external fork PRs on public repositories can never trigger
+   the self-hosted runner. It applies `cross-reviewed` (or posts a fixed-text failure note
+   + `cross-review-failed`). Pushes (`synchronize`) never re-trigger reviews, preventing
    infinite loops. Only the repository owner removing a stop label (or running
    `workflow_dispatch`) triggers one fresh round.
 4. The author answers every finding once (fix or reply), resolves addressed review threads

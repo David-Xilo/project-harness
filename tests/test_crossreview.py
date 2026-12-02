@@ -70,6 +70,27 @@ class TestRoutingAndMarkers(unittest.TestCase):
             "gemini",
         )
 
+    def test_rejects_fork_and_deleted_head_repo_prs(self) -> None:
+        same_repo = self._pr(
+            base={"ref": "development", "repo": {"full_name": "acme/demo"}},
+            head={"sha": "a" * 40, "repo": {"full_name": "acme/demo"}},
+        )
+        self.assertEqual(cr.route(same_repo)[0], "gemini")
+
+        fork_pr = self._pr(
+            base={"ref": "development", "repo": {"full_name": "acme/demo"}},
+            head={"sha": "a" * 40, "repo": {"full_name": "attacker/demo"}},
+        )
+        reviewer, reason = cr.route(fork_pr)
+        self.assertEqual(reviewer, "none")
+        self.assertIn("fork PR", reason)
+
+        deleted_fork = self._pr(
+            base={"ref": "development", "repo": {"full_name": "acme/demo"}},
+            head={"sha": "a" * 40, "repo": None},
+        )
+        self.assertEqual(cr.route(deleted_fork)[0], "none")
+
     def test_custom_review_map_and_base(self) -> None:
         rmap = cr.parse_review_map("codex:claude,claude:gemini")
         self.assertEqual(
