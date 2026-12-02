@@ -82,9 +82,9 @@ worktree on its own branch where the project lands work by PR, in the project's 
 folder and branch where it lands by direct push. A row without an ID is named by its file
 and position (`<plan> Next 2`). Take a unit only when its dependencies are done, no other
 stream in the wave or open PR (`Locks:` line) writes the same paths, open PRs waiting on
-the operator are below the project's cap (default **3**), and it fits the project's limit
-on parallel sessions: **at most 4** in a wave by default unless `AGENTS.md` sets a
-different cap or the operator asks for more. Work that is the operator's (a decision,
+the operator are below the project's cap (default **3**), and it fits any parallel
+session cap the project's `AGENTS.md` explicitly sets (with none set, do not artificially
+cap the number of independent subagent streams in a wave). Work that is the operator's (a decision,
 sudo, an account, a play session, a review) is never a stream; it goes in their steps. A
 short read-only question (a survey, a prototype that settles a doubt) goes to a subagent,
 not a stream.

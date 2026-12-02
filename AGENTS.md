@@ -7,9 +7,9 @@ guard scripts for coding agents.
 
 - **Base branch:** `development`. `main` moves only at tagged releases.
 - **Check command:** `./scripts/check.sh`
-- **Parallelism & queue caps:** At most **4** parallel streams per wave; pause new streams
-  when **3** or more open PRs wait on the operator. List written paths on a `Locks:` line
-  in each PR body.
+- **Parallelism & queue caps:** No fixed cap on parallel subagent streams with disjoint
+  paths; pause new streams when **3** or more open PRs wait on the operator. List written
+  paths on a `Locks:` line in each PR body.
 - **Git & PR rules:** Branch from `development`, open pull requests against `development`,
   and write commit subjects as `<area>: <what changed>` in short plain sentences with no
   `Co-Authored-By:` or session attribution trailers. Never force-push, rewrite published

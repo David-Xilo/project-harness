@@ -82,10 +82,10 @@ and single-context fallbacks). A skill that specifies its own model tiers (`how`
 - Run them in the background, give them file paths rather than pasted context, and tell
   each whether it may write. Several subagents that edit one checkout overwrite each
   other; give every writer its own isolated git worktree.
-- **Fan-out budget:** keep default parallel subagents to **at most 4 per step** unless the
-  operator explicitly asks for wider fan-out. Scale skill depth to blast radius: skip
-  unavailable MCP categories silently and do not stack `arena` + `interrogate` +
-  `show-me-your-work` on routine changes.
+- **Scale depth to blast radius:** do not impose an arbitrary cap on parallel subagents
+  when independent slices benefit from fan-out, but skip unavailable MCP categories
+  silently and do not stack `arena` + `interrogate` + `show-me-your-work` on routine
+  changes.
 - You own their work: review the diff, check the artifact, and write your own summary.
   A second opinion is the same brief on another model; agreement is a strong signal.
 - **Fresh by default.** Give new work (a fix round, a retry, the next item) to a fresh
