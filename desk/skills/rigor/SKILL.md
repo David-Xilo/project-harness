@@ -1,7 +1,6 @@
 ---
 name: rigor
-description: "Rigorous engineering mode: match the task to a playbook (investigation, bug fix, perf, hillclimb, runtime or trace forensics, feature, refactoring, prototype, visual parity, authoring a skill, eval, session pickup, pause safely, multi-phase plan), copy its steps into the todo list, and run the other engineering skills as the steps need them. Use for /desk:rigor, '/desk:rigor help', or non-trivial work that must be verified on the real thing. Manual-only: run it only when asked for by name."
-disable-model-invocation: true
+description: "Rigorous engineering mode: match non-trivial multi-step work to a playbook (investigation, bug fix, perf, hillclimb, runtime or trace forensics, feature, refactoring, prototype, visual parity, authoring a skill, eval, session pickup, pause safely, multi-phase plan) and verify on the real artifact. Use for /desk:rigor, '/desk:rigor help', or complex multi-file work (skip for typos, single-file tweaks, or simple questions)."
 ---
 
 # Rigor
@@ -34,8 +33,12 @@ Each line is a trigger and the skill it calls.
 - **Non-trivial multi-step work:** the throughput checkpoint (Feature, step 3).
 - **Any prose, the reply included:** `desk:unslop`. Docs, commit messages and PR bodies:
   `desk:technical-writing`.
-- **Before a PR:** `code-review` on the diff, and fix what it finds or say why a finding
-  stays. `desk:no-comments` before the review when the diff added comments.
+- **Before every PR:** run the project's checks, `desk:no-comments` when the diff added
+  comments, `desk:blast-radius` when changing a shared interface/contract, and a diff
+  review (`code-review` or reading `git diff <base>...`), fixing what holds or stating why
+  a finding stays. When the repository runs automated cross-model PR review, include
+  `Author-model: <family>` in the PR body, answer findings in one round, and resolve
+  addressed threads.
 - **A UI, a CLI or a running service:** drive the real surface yourself, through the
   project's verification skill when it has one (`desk:create-verification-skill` makes
   one). Reproduce a bug on that surface before fixing it.
@@ -77,6 +80,10 @@ and single-context fallbacks). A skill that specifies its own model tiers (`how`
 - Run them in the background, give them file paths rather than pasted context, and tell
   each whether it may write. Several subagents that edit one checkout overwrite each
   other; give every writer its own isolated git worktree.
+- **Fan-out budget:** keep default parallel subagents to **at most 4 per step** unless the
+  operator explicitly asks for wider fan-out. Scale skill depth to blast radius: skip
+  unavailable MCP categories silently and do not stack `arena` + `interrogate` +
+  `show-me-your-work` on routine changes.
 - You own their work: review the diff, check the artifact, and write your own summary.
   A second opinion is the same brief on another model; agreement is a strong signal.
 - **Fresh by default.** Give new work (a fix round, a retry, the next item) to a fresh

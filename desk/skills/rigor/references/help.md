@@ -35,7 +35,6 @@ gives.
 | Get several attempts at one brief, merged into the best | `/desk:arena` |
 | Run parallel checks over slices, or race workers | `/desk:swarm` |
 | Have two models review a diff and try to break it | `/desk:interrogate` |
-| Fix a bug test-first when a cheap test exists | `/desk:tdd` |
 | Apply TypeScript rules to `.ts` work | `/desk:typescript-best-practices` |
 | Strip comments before review | `/desk:no-comments` |
 | Clean AI tells out of prose | `/desk:unslop` |
@@ -80,7 +79,7 @@ Swap in the real paths and done checks. Informal wording works.
 - `/desk:rigor investigate why <symptom>. what we know, what data you used, your best hypotheses. no code changes yet.`
 - `use /desk:how to understand <subsystem>, then /desk:why to find out why it broke recently.`
 - `/desk:rigor <symptom>. repro first, then fix and verify.`
-- `/desk:rigor repro <bug> with the project's verification skill. if there's a cheap test path, /desk:tdd it.`
+- `/desk:rigor repro <bug> with the project's verification skill, fix the root cause, and prove the repro passes.`
 - `/desk:rigor add <behaviour>. <current output> stays byte-identical. verify both.`
 - `/desk:rigor move <code> into one module, no behaviour change. record the output first and prove it unchanged after.`
 - `/desk:rigor <operation> takes <time> on <input>. trace it, fix the measured cause, show before and after.`

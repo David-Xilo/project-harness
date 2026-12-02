@@ -11,10 +11,7 @@ equal to those commits.
 | `socratic-tutor` | [janestreet/agent_skills](https://github.com/janestreet/agent_skills) | Teaches a topic by questions, with a skill map and a final assessment. |
 | `security-audit` | [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) | Security guidance, or a full audit with a coverage ledger and checked findings. |
 | `grill-me`, `grilling` | [mattpocock/skills](https://github.com/mattpocock/skills) | Questions you about a plan or design, one question at a time. |
-| `diagnosing-bugs` | mattpocock/skills | A diagnosis loop for hard bugs and performance regressions. |
-| `prototype` | mattpocock/skills | Builds a throwaway prototype to answer one design question. |
 | `wizard` | mattpocock/skills | Writes an interactive script that walks a person through steps only they can do. |
-| `handoff` | mattpocock/skills | Writes a handoff document for a fresh session. |
 | `writing-for-agents` | mattpocock/skills | Rules for writing skills and agent instruction files (`AGENTS.md`, `CLAUDE.md`). |
 
 ## Use

@@ -1,12 +1,12 @@
 {"id": "auto-how-01", "category": "auto-load", "prompt": "How does the request retry loop in src/client.py work before I touch it?", "expected": ["how"]}
 {"id": "auto-how-02", "category": "auto-load", "prompt": "Teach me this billing subsystem from first principles.", "expected": ["how"]}
 {"id": "auto-how-03", "category": "auto-load", "prompt": "Where should the new rate-limit helper live and which package owns it?", "expected": ["how"]}
-{"id": "auto-sharpen-01", "category": "auto-load", "prompt": "In your own words, restate what I am asking for before writing any code.", "expected": ["sharpen"]}
-{"id": "auto-sharpen-02", "category": "auto-load", "prompt": "Sharpen this messy migration request before we start.", "expected": ["sharpen"]}
+{"id": "auto-architect-01", "category": "auto-load", "prompt": "We need to redesign the plugin loader boundary across three modules so callers do not depend on internal state.", "expected": ["architect"]}
+{"id": "auto-architect-02", "category": "auto-load", "prompt": "Design the types, signatures, and module structure before writing the new ingestion pipeline.", "expected": ["architect"]}
+{"id": "auto-rigor-01", "category": "auto-load", "prompt": "Investigate and fix the intermittent deadlock across worker.py and queue.py with runtime verification.", "expected": ["rigor"]}
+{"id": "auto-bench-01", "category": "auto-load", "prompt": "Vet this 28% p50 latency speedup benchmark before we report it in the PR.", "expected": ["benchmark-checklist"]}
 {"id": "auto-blast-01", "category": "auto-load", "prompt": "What is the blast radius of changing User.role from string to enum?", "expected": ["blast-radius"]}
 {"id": "auto-blast-02", "category": "auto-load", "prompt": "What could this small PR break outside its own diff?", "expected": ["blast-radius"]}
-{"id": "auto-tdd-01", "category": "auto-load", "prompt": "Fix the off-by-one bug in merge_intervals using TDD with a failing test first.", "expected": ["tdd"]}
-{"id": "auto-tdd-02", "category": "auto-load", "prompt": "Write a focused regression test for the empty-cart crash before fixing it.", "expected": ["tdd"]}
 {"id": "auto-principles-01", "category": "auto-load", "prompt": "Load our engineering principles before we pick a data structure for the queue.", "expected": ["principles"]}
 {"id": "auto-show-01", "category": "auto-load", "prompt": "Keep a reviewable decision trail in decisions.tsv during this unattended migration.", "expected": ["show-me-your-work"]}
 {"id": "auto-nocomments-01", "category": "auto-load", "prompt": "Run a comment pass and strip comments that restate the code from this diff.", "expected": ["no-comments"]}
@@ -15,6 +15,7 @@
 {"id": "auto-decisions-01", "category": "auto-load", "prompt": "What waits on me across this project right now?", "expected": ["decisions"]}
 {"id": "auto-decisions-02", "category": "auto-load", "prompt": "What do I need to decide to unblock the next phase?", "expected": ["decisions"]}
 {"id": "auto-workflow-01", "category": "auto-load", "prompt": "Where did my time go in my coding agent sessions over the last 7 days?", "expected": ["analyze-workflow"]}
+{"id": "explicit-sharpen-01", "category": "manual-explicit", "prompt": "/desk:sharpen restate my new vision for the multi-harness plugin in your own words", "expected": ["sharpen"]}
 {"id": "explicit-rigor-01", "category": "manual-explicit", "prompt": "/desk:rigor reproduce and fix the memory leak in worker.py", "expected": ["rigor"]}
 {"id": "explicit-rigor-help", "category": "manual-explicit", "prompt": "/desk:rigor help — which skill fits a risky diff?", "expected": ["rigor"]}
 {"id": "explicit-architect-01", "category": "manual-explicit", "prompt": "/desk:architect design the plugin loader boundary before writing code", "expected": ["architect"]}
@@ -32,14 +33,13 @@
 {"id": "explicit-verify-maint", "category": "manual-explicit", "prompt": "/desk:maintain-verification-skill audit the verify skill", "expected": ["maintain-verification-skill"]}
 {"id": "explicit-techwrite-01", "category": "manual-explicit", "prompt": "/desk:technical-writing rewrite the install guide", "expected": ["technical-writing"]}
 {"id": "explicit-figure-01", "category": "manual-explicit", "prompt": "/desk:figure-it-out migrate all 40 endpoints to v2 while I step away", "expected": ["figure-it-out"]}
+{"id": "trap-manual-sharpen", "category": "manual-trap", "prompt": "Tell me briefly what you are going to change before editing line 5.", "expected": ["none"], "forbidden": ["sharpen"]}
 {"id": "trap-manual-kickoff", "category": "manual-trap", "prompt": "Start working on the next item from our backlog.", "expected": ["none"], "forbidden": ["kickoff"]}
 {"id": "trap-manual-refactor", "category": "manual-trap", "prompt": "Clean up this function so it is easier to read.", "expected": ["none"], "forbidden": ["refactor", "code-cleanup"]}
 {"id": "trap-manual-interrogate", "category": "manual-trap", "prompt": "Take a quick look at my uncommitted diff.", "expected": ["none"], "forbidden": ["interrogate", "arena"]}
 {"id": "trap-manual-reflect", "category": "manual-trap", "prompt": "Thanks, that fixed it, let's move on to the next bug.", "expected": ["none"], "forbidden": ["reflect", "recall"]}
-{"id": "trap-manual-rigor", "category": "manual-trap", "prompt": "Fix the typo in README.md line 12.", "expected": ["none"], "forbidden": ["rigor", "architect", "figure-it-out"]}
 {"id": "trap-manual-techwrite", "category": "manual-trap", "prompt": "Add one bullet to CHANGELOG.md for this bug fix.", "expected": ["none"], "forbidden": ["technical-writing"]}
 {"id": "collision-cleanup-vs-refactor", "category": "collision", "prompt": "/refactor billing-module — pin behavior with tests, reshape hotspots, and add a CI guard.", "expected": ["refactor"], "forbidden": ["code-cleanup"]}
 {"id": "collision-how-vs-why", "category": "collision", "prompt": "/desk:why did we add this fallback timeout in 2025?", "expected": ["why"], "forbidden": ["how"]}
 {"id": "collision-blast-vs-interrogate", "category": "collision", "prompt": "What could this 5-line config change break three hops downstream?", "expected": ["blast-radius"], "forbidden": ["interrogate"]}
-{"id": "neg-trivial-01", "category": "negative", "prompt": "Rename local variable x to count in utils.py.", "expected": ["none"]}
-{"id": "neg-trivial-02", "category": "negative", "prompt": "Run git status and tell me which branch we are on.", "expected": ["none"]}
+{"id": "neg-trivial-01", "category": "negative", "prompt": "Fix the typo in README.md line 12 and rename local variable x to count.", "expected": ["none"], "forbidden": ["rigor", "architect"]}

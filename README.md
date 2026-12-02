@@ -37,7 +37,6 @@ For any other harness, see [Harnesses](#harnesses).
 | `/desk:architect`, `/desk:arena` | Design a change from competing sketches on two models, and pick or merge the best |
 | `/desk:figure-it-out` | Plan an auditable run when no narrower skill fits, such as a large migration you review after stepping away |
 | `/desk:swarm` | Fan out parallel workers for coverage, races or exploration, and get one report back |
-| `/desk:tdd` | Fix a bug test-first, within the test budget |
 | `/desk:blast-radius` | Find what a change could break outside its diff |
 | `/desk:interrogate` | Review a diff from subagents on other models |
 | `/desk:code-cleanup` | Run a maintenance pass: comments, dead code, duplication, tests and a verdict on the design |
@@ -51,11 +50,12 @@ For any other harness, see [Harnesses](#harnesses).
 
 Not sure which skill fits? Ask `/desk:rigor help`.
 
-Most skills are manual-only (`disable-model-invocation: true`): they cost nothing until you
-type them. A harness that ignores that key lists them like any other skill, so each one's
-description ends by saying it runs only when asked for by name. `how`, `sharpen`, `blast-radius`, `tdd`, `principles`, `show-me-your-work`,
-`no-comments`, `unslop` and `typescript-best-practices` also load on their own when a task
-matches.
+Half the skills are manual-only (`disable-model-invocation: true`): they cost nothing until
+you type them. A harness that ignores that key lists them like any other skill, so each
+one's description ends by saying it runs only when asked for by name. `rigor`, `architect`,
+`benchmark-checklist`, `how`, `blast-radius`, `principles`, `show-me-your-work`,
+`no-comments`, `unslop` and `typescript-best-practices` also load on their own when the
+agent decides a task warrants them; `sharpen` is manual-only for deliberate framing asks.
 
 `kickoff`, `decisions`, `refactor` and `analyze-workflow` are account skills, not plugin
 skills, and each runs as `/<name>`. Their source is in [account-skills/](account-skills/):
@@ -119,6 +119,10 @@ maps those roles to each harness in one place.
 - [shared/harness-lint.sh](shared/harness-lint.sh): enforces model- and harness-agnostic
   skills (no vendor model or tool names outside the adapter layer, no `$ARGUMENTS`, valid
   portable frontmatter, and manual-only disclosure in descriptions).
+- [shared/cross-review/](shared/cross-review/): one-command setup (`setup.sh <repo>`) for
+  automated cross-model pull request reviews (Claude ↔ Gemini, one round per ready PR,
+  read-only sandboxed execution, diff-line inline comments, stop labels preventing push
+  loops, and safe thread resolution).
 - [scripts/check.sh](scripts/check.sh) and [evals/](evals/): the repository's zero-network
   verification gate (syntax, lint, structural validator, 14 unit/adversarial tests,
   deterministic security red-team, plugin manifest validation, and `gitleaks`), plus the

@@ -122,12 +122,13 @@ def _run_mock(prompt: str) -> AdapterResult:
         low = user_part.lower()
         rules = [
             ("blast-radius", (r"blast radius", r"what could this", r"break outside")),
-            ("tdd", (r"\btdd\b", r"failing test first", r"regression test")),
+            ("benchmark-checklist", (r"benchmark", r"latency speedup", r"perf measurement")),
+            ("architect", (r"redesign .* boundary across", r"types, signatures, and module structure")),
+            ("rigor", (r"deadlock across", r"runtime verification")),
             ("no-comments", (r"strip comments", r"remove redundant comments", r"comment pass")),
             ("unslop", (r"\bunslop\b", r"ai slop", r"sounds like ai")),
             ("typescript-best-practices", (r"\.tsx?\b", r"\btypescript\b", r"discriminated union")),
             ("how", (r"how does", r"teach me", r"walkthrough", r"where should")),
-            ("sharpen", (r"in your own words", r"restate", r"sharpen")),
             ("show-me-your-work", (r"decision trail", r"audit trail", r"decisions\.tsv")),
             ("principles", (r"engineering principles", r"design principles")),
             ("decisions", (r"what waits on me", r"what do i need to decide")),

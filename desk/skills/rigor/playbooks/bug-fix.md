@@ -24,9 +24,10 @@ justifies ships, nothing more.
 4. Verify on the same surface: the original repro now passes. "Inconclusive" or the wrong
    surface is not a pass: say so. Unit tests show branch behaviour, not that the bug is
    gone.
-5. Order the commits so the failing repro lands before the fix. With a cheap local test
-   path, use the `desk:tdd` skill and keep the test only if the test budget allows it; skip
-   it when the test would be expensive or unclear (`sequence-verifiable-units`).
+5. Order the commits so the repro check proves the bug before the fix lands. Keep a
+   permanent regression test only when a cheap behavioral test earns its place under the
+   `test-behavior-not-implementation` principle (`sequence-verifiable-units`); avoid
+   piling up brittle or redundant tests.
 6. `code-review` on the diff, then the PR.
 
 **Reply:** what was broken, the cause, the fix, how you verified it, with the failing and

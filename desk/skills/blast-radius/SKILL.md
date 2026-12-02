@@ -1,6 +1,6 @@
 ---
 name: blast-radius
-description: "Find what a change could break somewhere else before it ships, beyond the diff, and prove the one fact it's safe because of by running real code instead of writing it up. Use for 'blast radius of X', 'what could this break', or reviewing a small diff you don't trust."
+description: "Find what a change could break somewhere else before it ships, beyond the diff, and prove the one fact it's safe because of by running real code instead of writing it up. Use for 'blast radius of X', 'what could this break', reviewing a small diff you don't trust, or before opening a PR that changes a shared interface, config, or wire format."
 ---
 
 # Blast radius
@@ -46,6 +46,6 @@ Step 4 is usually one small script that imports the same library the app ships a
 
 Write it through `desk:unslop`, cite real code, and strip anything private before it goes anywhere public.
 
-**Reply:** the writeup above, with the one safety fact either proven or marked unproven. A proof script that is worth keeping goes into the change, within the test budget of the `desk:tdd` skill.
+**Reply:** the writeup above, with the one safety fact either proven or marked unproven. A proof script that is worth keeping goes into the change, within the test budget of the `test-behavior-not-implementation` principle (the `desk:principles` skill).
 
 Adapted from pstack ([license](../LICENSE-pstack)).

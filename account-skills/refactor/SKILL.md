@@ -82,11 +82,16 @@ stop. Reply with the ranking.
    yourself; fix what holds. Revert any
    step that did not make the code easier to read somewhere: fewer branches, layers,
    names or paths.
-7. Hand back: push the branch and open the PR against the base with the report as its
-   body: the before and after table, each move in plain words (what moved where and why),
-   the guards, the plan rows written, what was reverted and why. Where the project leaves
-   the merge to the operator, add it where the project lists their steps. Reply with the
-   numbers that moved, the commits, the PR and the plan rows.
+7. Hand back: push the branch (no `Co-Authored-By:` or session attribution trailers in
+   commits) and open the PR against the base with the report as its body: `Locks:` paths,
+   `Author-model: <family>` on its own line when the repository runs cross-model PR
+   review, the before and after table, each move in plain words (what moved where and
+   why), the guards, the plan rows written, what was reverted and why. If automated
+   cross-model review posts findings, answer each once (fix or reply), resolve addressed
+   threads (`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the
+   operator. Where the project leaves the merge to the operator, add it where the project
+   lists their steps. Reply with the numbers that moved, the commits, the PR and the plan
+   rows.
 
 ## Rules
 

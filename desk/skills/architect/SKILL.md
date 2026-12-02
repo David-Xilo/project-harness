@@ -1,7 +1,6 @@
 ---
 name: architect
-description: "Sketch types, signatures, and module structure before code, then stay in the loop while implementation fills in. Use for /desk:architect, 'architect this', 'design this', or non-trivial work where jumping to code would lock in the wrong shape. Manual-only: run it only when asked for by name."
-disable-model-invocation: true
+description: "Sketch types, signatures, and module structure before code, then stay in the loop while implementation fills in. Use when a task changes interfaces, ownership, or contracts across modules where jumping straight to code would lock in the wrong shape, or on /desk:architect, 'architect this', 'design this'."
 effort: high
 ---
 

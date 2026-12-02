@@ -42,14 +42,19 @@ base branch has it on the remote: `git show origin/<base>:<path>` in that reposi
 application/vnd.github.raw'` for a module that is not cloned here. The file on disk is
 older: a root pins each module to a past commit, and a checkout trails its remote. Then
 the state of the work, in the root and in each module repository a candidate lives in:
-`git status --short`, `gh pr list --state open`, `git worktree list`, branches ahead of
-the base branch, and any sessions or subagents already running if your harness exposes
-a session/subagent list (otherwise skip that check and say so). A row that already has a PR, a worktree
-or a running session is in flight, not a candidate. Uncommitted plan edits left by an
-earlier run are committed first by the git rule. There is no kickoff file: a re-run
-continues from this state, so the next wave starts from what the plan and git say is
-left. When nothing is ready, say so; the round then asks whether to lift a gate or run no
-stream, and the reply is the operator's steps only.
+`git status --short`, `gh pr list --state open --json number,title,headRefName,isDraft,body`,
+`git worktree list`, branches ahead of the base branch, and any sessions or subagents
+already running if your harness exposes a session/subagent list (otherwise skip that
+check and say so). A row that already has a PR, a worktree or a running session is in
+flight, not a candidate; also read each open PR body's `Locks:` line so no new stream
+writes a path already locked by an open PR. Count open ready PRs waiting on the operator:
+when that count meets or exceeds the project's open-PR limit (default **3**, unless
+`AGENTS.md` sets another limit), pause starting new streams and present the waiting PRs
+and operator steps instead. Uncommitted plan edits left by an earlier run are committed
+first by the git rule. There is no kickoff file: a re-run continues from this state, so
+the next wave starts from what the plan and git say is left. When nothing is ready, say
+so; the round then asks whether to lift a gate or run no stream, and the reply is the
+operator's steps only.
 
 ## Challenge round
 
@@ -76,11 +81,13 @@ result: in a
 worktree on its own branch where the project lands work by PR, in the project's own
 folder and branch where it lands by direct push. A row without an ID is named by its file
 and position (`<plan> Next 2`). Take a unit only when its dependencies are done, no other
-stream in the wave writes the same paths, and it fits the project's limit on parallel
-sessions; at most six in a wave unless the operator asks for more. Work that is the
-operator's (a decision, sudo, an account, a play session, a review) is never a stream; it
-goes in their steps. A short read-only question (a survey, a prototype that settles a
-doubt) goes to a subagent, not a stream.
+stream in the wave or open PR (`Locks:` line) writes the same paths, open PRs waiting on
+the operator are below the project's cap (default **3**), and it fits the project's limit
+on parallel sessions: **at most 4** in a wave by default unless `AGENTS.md` sets a
+different cap or the operator asks for more. Work that is the operator's (a decision,
+sudo, an account, a play session, a review) is never a stream; it goes in their steps. A
+short read-only question (a survey, a prototype that settles a doubt) goes to a subagent,
+not a stream.
 
 ## Briefs
 
@@ -89,11 +96,15 @@ conversation: the plan row ID and file (the row is the source of truth; the brie
 points), goal, do, out of scope, done when (the project's own check, copied, never
 paraphrased; for a unit that creates the check, the check it must leave behind), the
 paths it owns and the streams running alongside, where it stops for the operator, the git
-rule, and these lines: "Commit and push your own work without asking; open the PR or
-push, as the project's rules say; never merge. When done, close the plan row as the
-project's rules say. When a step is the operator's, write it where the project keeps such
-steps and say so in your report: numbered, exact commands from the folder they run in, a
-Done when check." No brief files on disk.
+rule, and these lines: "Commit (with no `Co-Authored-By:` or session attribution trailers)
+and push your own work without asking; run the project checks and pre-PR review; open the
+PR (with `Locks:` and, where cross-model review is configured, `Author-model: <family>` on
+its own line) or push, as the project's rules say; never merge. When cross-model review
+posts findings, answer each once (fix or reply), resolve addressed threads
+(`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the operator.
+When done, close the plan row as the project's rules say. When a step is the operator's,
+write it where the project keeps such steps and say so in your report: numbered, exact
+commands from the folder they run in, a Done when check." No brief files on disk.
 
 ## Spawn
 

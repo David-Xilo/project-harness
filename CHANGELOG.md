@@ -3,6 +3,32 @@
 Each release is a milestone or a patch between milestones; its tag notes list what it
 brings.
 
+## Unreleased (v1.2.0)
+
+`desk` moves to `1.2.0` (22 skills; `tdd` retired to avoid test bloat), skill load modes
+and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
+added as a reusable setup package.
+
+- Added `shared/cross-review/` (`crossreview.py`, `cross-review.yml.tmpl`, `setup.sh`,
+  `README.md`): one command installs automated cross-model PR reviews (one read-only
+  review round per ready PR, never re-triggered on push, `cross-reviewed` /
+  `cross-review-failed` stop labels, inline diff comments with safe fallback, and
+  `resolve-threads` refusing unanswered threads) into any GitHub repository, dogfooded in
+  `project-harness` itself and covered by `tests/test_crossreview.py`.
+- Retired `desk:tdd` (behavioral test discipline remains under
+  `desk:principles/references/test-behavior-not-implementation.md`).
+- Load-mode tuning: `desk:sharpen` is now manual-only (invoked deliberately for new vision
+  asks), while `desk:architect`, `desk:rigor` (now capped at `<= 4` parallel subagents per
+  step by default), and `desk:benchmark-checklist` auto-load when the agent judges a task
+  warrants them.
+- `/kickoff` defaults tighten to **max 4 parallel streams** per wave, pause new waves when
+  **3 or more open PRs** wait on the operator (both overridable in `AGENTS.md`), inspect
+  `Locks:` lines in open PR bodies, and require `Author-model: <family>` + no commit
+  attribution trailers (`shared/working-rules.md`, `/refactor`, and `desk:rigor` aligned).
+- Pruned `diagnosing-bugs`, `prototype`, and `handoff` from `third-party-skills/sources.tsv`
+  (zero 90-day uses and redundant with `desk:rigor` playbooks), keeping `socratic-tutor`
+  and five other pinned third-party skills.
+
 ## v1.1.0 (2026-12-02)
 
 The desk plugin drops from 31 skills to 23, and only 9 of them load on their own. The

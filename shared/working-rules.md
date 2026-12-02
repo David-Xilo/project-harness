@@ -15,14 +15,26 @@ paste, and a 'done when' check; never a summary they have to ask to expand.
 - End with a "Done when" check.
 - Settings files go to them as complete files to paste over, never fragments.
 
-## Git
+## Git and pull requests
 
-Commit without asking for a preview or approval; follow the repository's AGENTS.md for
+Commit without asking for a preview or approval; follow the repository's `AGENTS.md` for
 message style.
 
 - Where a project's rules name task branches, commit only on your own.
 - Push your own work without asking. Never force-push, rewrite published history or delete
   remote branches.
+- Carry no `Co-Authored-By:`, `Claude-Session:`, or other attribution trailers in commit
+  messages. Leave already-pushed commits alone.
+- Before opening or marking a PR ready: run the project's checks, run `no-comments` when
+  the diff adds comments, run `blast-radius` when changing shared interfaces or contracts,
+  and review the diff (`code-review` or reading `git diff <base>...`).
+- In a PR body, list the paths written on a `Locks:` line when the repository runs
+  parallel lanes, and include `Author-model: <family>` (`claude` or `gemini`, etc.) on a
+  line of its own when the repository runs cross-model PR review.
+- When cross-model review posts findings, answer every finding in one round (fix or reply
+  saying why not), resolve each addressed review thread on GitHub
+  (`python3 -I scripts/crossreview.py resolve-threads <PR>`), then stop for the operator
+  to review and merge. Never remove stop labels yourself.
 - Project files may add exceptions; for example, a project may land work by pull request.
 
 ## Questions and defaults
