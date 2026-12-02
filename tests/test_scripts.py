@@ -467,6 +467,88 @@ class TestHarnessLintMutations(unittest.TestCase):
                 self.assertIn(expected, r.stdout, f"{label} missing expected error '{expected}': {r.stdout}")
 
 
+class TestFrontmatterYamlValidation(unittest.TestCase):
+    def _load_validator(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "validate_repo", str(ROOT / "scripts/validate_repo.py")
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_rejects_unquoted_colons_brackets_and_wrong_types_with_and_without_pyyaml(self) -> None:
+        mod = self._load_validator()
+        real_yaml = mod.yaml
+        for use_pyyaml in (True, False):
+            mod.yaml = real_yaml if use_pyyaml else None
+            try:
+                # 1. Unquoted ': ' inside description (kickoff/refactor bug)
+                fm, errs = mod.parse_yaml_frontmatter(
+                    'name: demo\ndescription: Run only when asked by name: /demo.\n',
+                    "demo/SKILL.md",
+                )
+                self.assertIsNone(fm)
+                self.assertTrue(errs, f"expected error (pyyaml={use_pyyaml})")
+
+                # 2. Unquoted '[module] | survey' in argument-hint
+                fm, errs = mod.parse_yaml_frontmatter(
+                    'name: demo\ndescription: "Valid."\nargument-hint: [module] | survey\n',
+                    "demo/SKILL.md",
+                )
+                self.assertIsNone(fm)
+                self.assertTrue(errs, f"expected error (pyyaml={use_pyyaml})")
+
+                # 3. Unquoted '[module or phase] [extra scope]' in argument-hint
+                fm, errs = mod.parse_yaml_frontmatter(
+                    'name: demo\ndescription: "Valid."\nargument-hint: [module or phase] [extra scope]\n',
+                    "demo/SKILL.md",
+                )
+                self.assertIsNone(fm)
+                self.assertTrue(errs, f"expected error (pyyaml={use_pyyaml})")
+
+                # 4. Valid YAML flow list assigned to string-only argument-hint
+                fm, errs = mod.parse_yaml_frontmatter(
+                    'name: demo\ndescription: "Valid."\nargument-hint: ["apply"]\n',
+                    "demo/SKILL.md",
+                )
+                self.assertIsNotNone(fm)
+                self.assertEqual(errs, [])
+                type_errs = mod.validate_frontmatter_types("demo/SKILL.md", fm)
+                self.assertTrue(
+                    any("argument-hint" in e and "YAML string" in e for e in type_errs),
+                    f"expected string type error (pyyaml={use_pyyaml}), got {type_errs}",
+                )
+
+                # 5. Unquoted ' #' inline comment hazard
+                fm, errs = mod.parse_yaml_frontmatter(
+                    'name: demo\ndescription: Fixes issue #123 in repo.\n',
+                    "demo/SKILL.md",
+                )
+                self.assertIsNone(fm)
+                self.assertTrue(errs, f"expected comment error (pyyaml={use_pyyaml})")
+
+                # 6. Properly quoted strings + flow list paths + bool pass cleanly
+                fm, errs = mod.parse_yaml_frontmatter(
+                    'name: demo\n'
+                    'description: "Run only when asked by name: /demo, \'try this\'."\n'
+                    'argument-hint: "[module] | survey"\n'
+                    'disable-model-invocation: true\n'
+                    'paths: ["**/*.ts", "**/*.tsx"]\n',
+                    "demo/SKILL.md",
+                )
+                self.assertEqual(errs, [], f"unexpected errors (pyyaml={use_pyyaml}): {errs}")
+                assert fm is not None
+                self.assertEqual(mod.validate_frontmatter_types("demo/SKILL.md", fm), [])
+                self.assertIs(fm["disable-model-invocation"], True)
+                self.assertEqual(fm["argument-hint"], "[module] | survey")
+                self.assertEqual(fm["paths"], ["**/*.ts", "**/*.tsx"])
+            finally:
+                mod.yaml = real_yaml
+
+
 class TestEvalHarnessOffline(unittest.TestCase):
     def test_triggers_mock_exact_and_zero_false_autoload(self) -> None:
         with tempfile.TemporaryDirectory() as td:

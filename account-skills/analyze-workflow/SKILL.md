@@ -1,7 +1,7 @@
 ---
 name: analyze-workflow
-description: Reviews how local coding-agent sessions were used on this machine over the last days from JSONL session transcripts, names the three biggest time sinks in minutes (prompts the operator answered, denials, failed and slow tools, interrupted turns, compactions, restarted sessions, hook rejections) and hands the operator copy-paste fixes for settings, hooks and habits. Use for /analyze-workflow, "where did my time go", "review how I use my coding agent", the morning review.
-argument-hint: [days, default 7]
+description: "Reviews how local coding-agent sessions were used on this machine over the last days from JSONL session transcripts, names the three biggest time sinks in minutes (prompts the operator answered, denials, failed and slow tools, interrupted turns, compactions, restarted sessions, hook rejections) and hands the operator copy-paste fixes for settings, hooks and habits. Use for /analyze-workflow, 'where did my time go', 'review how I use my coding agent', the morning review."
+argument-hint: "[days, default 7]"
 ---
 
 # Analyze workflow

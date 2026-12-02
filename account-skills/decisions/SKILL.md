@@ -1,7 +1,7 @@
 ---
 name: decisions
-description: Lists everything only the operator can do in the project at the current folder (or in each project one folder below), in one table with full steps and commands for what is due now, ordered by what it unblocks. With "apply", records the choices and done notes the operator gave in chat into the plan files and commits them. Use for /decisions, "what waits on me", "what do I need to decide", or when the operator reports a pick, a play verdict or "O46 done".
-argument-hint: [apply]
+description: "Lists everything only the operator can do in the project at the current folder (or in each project one folder below), in one table with full steps and commands for what is due now, ordered by what it unblocks. With 'apply', records the choices and done notes the operator gave in chat into the plan files and commits them. Use for /decisions, 'what waits on me', 'what do I need to decide', or when the operator reports a pick, a play verdict or 'O46 done'."
+argument-hint: "[apply]"
 ---
 
 # Decisions

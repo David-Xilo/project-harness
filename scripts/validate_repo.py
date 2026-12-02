@@ -17,8 +17,14 @@ import os
 import re
 import sys
 
+from typing import Any
+
+try:
+    import yaml  # type: ignore[import-untyped]
+except ImportError:
+    yaml = None
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-os.chdir(ROOT)
 
 errors: list[str] = []
 
@@ -70,21 +76,145 @@ def check_manifests() -> None:
                 fail(f"{rel}: version '{ver}' is not semver X.Y.Z")
 
 
-def parse_frontmatter(path: str) -> tuple[dict[str, str], str] | tuple[None, str]:
+YAML_UNSAFE_START = tuple("{}],&*!|>%@`?")
+YAML_AMBIGUOUS_SCALARS = {"null", "~", "yes", "no", "on", "off", "true", "false"}
+
+
+def _parse_yaml_scalar_stdlib(raw_val: str, path: str, lineno: int, key: str) -> tuple[Any, list[str]]:
+    """Strict stdlib YAML value parser for single-line frontmatter values.
+
+    Catches unquoted colons, inline comments, flow-sequence/mapping hazards,
+    and malformed quotes even when PyYAML is not installed.
+    """
+    val = raw_val.strip()
+    if not val:
+        return "", [f"{path}:{lineno}: empty value for frontmatter key '{key}'"]
+    if val.startswith('"'):
+        try:
+            parsed = json.loads(val)
+        except json.JSONDecodeError as exc:
+            return None, [f"{path}:{lineno}: invalid double-quoted YAML string for '{key}': {exc}"]
+        if not isinstance(parsed, str):
+            return None, [f"{path}:{lineno}: expected string for '{key}'"]
+        return parsed, []
+    if val.startswith("'"):
+        if len(val) < 2 or not val.endswith("'"):
+            return None, [f"{path}:{lineno}: unterminated single-quoted YAML string for '{key}'"]
+        inner = val[1:-1]
+        if "'" in inner.replace("''", ""):
+            return None, [f"{path}:{lineno}: unescaped single quote inside single-quoted YAML string for '{key}'"]
+        return inner.replace("''", "'"), []
+    if val.startswith("["):
+        try:
+            parsed = json.loads(val)
+        except json.JSONDecodeError as exc:
+            return None, [
+                f"{path}:{lineno}: unquoted '[' in '{key}' is not a valid YAML flow sequence "
+                f"(quote the value if it is a string): {exc}"
+            ]
+        return parsed, []
+    if val == "true":
+        return True, []
+    if val == "false":
+        return False, []
+    if val[0] in YAML_UNSAFE_START or val.startswith(("- ", ": ")) or val in ("-", ":"):
+        return None, [
+            f"{path}:{lineno}: unquoted YAML indicator in '{key}' ({val!r}); quote the value"
+        ]
+    if ": " in val or ":\t" in val or val.endswith(":"):
+        return None, [
+            f"{path}:{lineno}: unquoted ':' in YAML scalar for '{key}'; quote the value"
+        ]
+    if " #" in val or "\t#" in val:
+        return None, [
+            f"{path}:{lineno}: unquoted ' #' starts a YAML comment in '{key}'; quote the value"
+        ]
+    if val.lower() in YAML_AMBIGUOUS_SCALARS:
+        return None, [
+            f"{path}:{lineno}: ambiguous unquoted YAML scalar {val!r} for '{key}'; quote it or use lowercase true/false"
+        ]
+    return val, []
+
+
+def parse_yaml_frontmatter(raw: str, path: str = "<frontmatter>") -> tuple[dict[str, Any] | None, list[str]]:
+    """Parse and strictly validate a YAML frontmatter block."""
+    fm_errors: list[str] = []
+    fm: dict[str, Any] = {}
+
+    for lineno, line in enumerate(raw.splitlines(), 2):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[0] in (" ", "\t"):
+            fm_errors.append(
+                f"{path}:{lineno}: unexpected indented frontmatter line (use single-line quoted strings or flow sequences): {line!r}"
+            )
+            continue
+        if ":" not in line:
+            fm_errors.append(f"{path}:{lineno}: malformed frontmatter line: {line!r}")
+            continue
+        k, v = line.split(":", 1)
+        key = k.strip()
+        if not re.match(r"^[A-Za-z0-9_-]+$", key):
+            fm_errors.append(f"{path}:{lineno}: invalid frontmatter key {key!r}")
+            continue
+        if key in fm:
+            fm_errors.append(f"{path}:{lineno}: duplicate frontmatter key '{key}'")
+            continue
+        parsed_val, val_errs = _parse_yaml_scalar_stdlib(v, path, lineno, key)
+        if val_errs:
+            fm_errors.extend(val_errs)
+            continue
+        fm[key] = parsed_val
+
+    if yaml is not None:
+        try:
+            pyyaml_data = yaml.safe_load(raw)
+        except yaml.YAMLError as exc:
+            fm_errors.append(f"{path}: PyYAML failed to parse frontmatter: {exc}")
+        else:
+            if not isinstance(pyyaml_data, dict):
+                fm_errors.append(f"{path}: frontmatter must parse as a YAML mapping, got {type(pyyaml_data).__name__}")
+            elif not fm_errors:
+                for k, v in pyyaml_data.items():
+                    if fm.get(k) != v or type(fm.get(k)) is not type(v):
+                        fm_errors.append(
+                            f"{path}: frontmatter key '{k}' parsed differently under PyYAML ({v!r}) vs strict parser ({fm.get(k)!r})"
+                        )
+
+    return (None if fm_errors else fm), fm_errors
+
+
+def parse_frontmatter(path: str) -> tuple[dict[str, Any] | None, str]:
     text = open(path, encoding="utf-8").read()
     m = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.S)
     if not m:
         return None, text
-    fm: dict[str, str] = {}
-    for line in m.group(1).splitlines():
-        if not line.strip() or line.startswith("#") or line.startswith(" "):
-            continue
-        if ":" not in line:
-            fail(f"{path}: malformed frontmatter line: {line!r}")
-            continue
-        k, v = line.split(":", 1)
-        fm[k.strip()] = v.strip().strip('"').strip("'")
+    fm, fm_errors = parse_yaml_frontmatter(m.group(1), path)
+    for err in fm_errors:
+        fail(err)
     return fm, m.group(2)
+
+
+def validate_frontmatter_types(rel: str, fm: dict[str, Any]) -> list[str]:
+    """Ensure every frontmatter key has the portable YAML type expected by all harnesses."""
+    type_errors: list[str] = []
+    string_keys = ("name", "description", "argument-hint", "effort", "license", "compatibility", "tools")
+    for k in string_keys:
+        if k in fm and not isinstance(fm[k], str):
+            type_errors.append(
+                f"{rel}: frontmatter key '{k}' must be a YAML string, got {type(fm[k]).__name__} ({fm[k]!r})"
+            )
+    if "disable-model-invocation" in fm and not isinstance(fm["disable-model-invocation"], bool):
+        type_errors.append(
+            f"{rel}: frontmatter key 'disable-model-invocation' must be a YAML boolean, got {type(fm['disable-model-invocation']).__name__}"
+        )
+    if "paths" in fm:
+        val = fm["paths"]
+        if not isinstance(val, list) or not val or not all(isinstance(x, str) and x for x in val):
+            type_errors.append(
+                f"{rel}: frontmatter key 'paths' must be a non-empty list of strings, got {val!r}"
+            )
+    return type_errors
 
 
 def check_skills_and_agents() -> tuple[set[str], set[str], set[str]]:
@@ -108,21 +238,26 @@ def check_skills_and_agents() -> tuple[set[str], set[str], set[str]]:
 
     for rel in sorted(glob.glob("desk/skills/*/SKILL.md") + glob.glob("account-skills/*/SKILL.md")):
         folder = os.path.basename(os.path.dirname(rel))
+        raw_text = open(rel, encoding="utf-8").read()
+        if not re.match(r"^---\n(.*?)\n---\n", raw_text, re.S):
+            fail(f"{rel}: missing YAML frontmatter")
+            continue
         fm, _ = parse_frontmatter(rel)
         if fm is None:
-            fail(f"{rel}: missing YAML frontmatter")
             continue
         for k in fm:
             if k not in allowed_skill_keys:
                 fail(f"{rel}: unsupported frontmatter key '{k}'")
+        for err in validate_frontmatter_types(rel, fm):
+            fail(err)
         if fm.get("name") != folder:
             fail(f"{rel}: frontmatter name {fm.get('name')!r} != folder {folder!r}")
-        desc = fm.get("description", "")
+        desc = fm.get("description") if isinstance(fm.get("description"), str) else ""
         if not desc:
             fail(f"{rel}: missing description")
         elif len(desc) > max_desc_chars:
             fail(f"{rel}: description is {len(desc)} chars (max {max_desc_chars})")
-        if fm.get("disable-model-invocation") == "true":
+        if fm.get("disable-model-invocation") is True:
             if not re.search(r"only when .*by name", desc, re.I):
                 fail(f"{rel}: manual-only skill must state 'only when ... by name' in description")
         if rel.startswith("desk/skills/"):
@@ -132,10 +267,15 @@ def check_skills_and_agents() -> tuple[set[str], set[str], set[str]]:
 
     for rel in sorted(glob.glob("desk/agents/*.md")):
         stem = os.path.splitext(os.path.basename(rel))[0]
-        fm, _ = parse_frontmatter(rel)
-        if fm is None:
+        raw_text = open(rel, encoding="utf-8").read()
+        if not re.match(r"^---\n(.*?)\n---\n", raw_text, re.S):
             fail(f"{rel}: agent missing YAML frontmatter")
             continue
+        fm, _ = parse_frontmatter(rel)
+        if fm is None:
+            continue
+        for err in validate_frontmatter_types(rel, fm):
+            fail(err)
         if fm.get("name") != stem:
             fail(f"{rel}: agent name {fm.get('name')!r} != filename {stem!r}")
         if not fm.get("description"):
@@ -221,6 +361,8 @@ def check_sources_tsv() -> None:
 
 
 def main() -> int:
+    os.chdir(ROOT)
+    errors.clear()
     check_manifests()
     desk_skills, desk_agents, account_skills = check_skills_and_agents()
     check_links_and_refs(desk_skills, desk_agents)

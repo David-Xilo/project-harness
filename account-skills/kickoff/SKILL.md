@@ -1,7 +1,7 @@
 ---
 name: kickoff
-description: Starts the next round of work on the project at the current folder. Reads its plan, asks the operator one round of numbered questions with a recommendation each, starts every ready unit as its own session or subagent with its own brief, then stays up as the hub that relays pull requests and questions and, where the project's rules allow it, merges the low-risk ones. Run only when the operator asks for it by name: /kickoff, "kick off", "start the next wave", "continue the kickoff", "what is ready to start".
-argument-hint: [module or phase] [extra scope]
+description: "Starts the next round of work on the project at the current folder. Reads its plan, asks the operator one round of numbered questions with a recommendation each, starts every ready unit as its own session or subagent with its own brief, then stays up as the hub that relays pull requests and questions and, where the project's rules allow it, merges the low-risk ones. Run only when the operator asks for it by name: /kickoff, 'kick off', 'start the next wave', 'continue the kickoff', 'what is ready to start'."
+argument-hint: "[module or phase] [extra scope]"
 disable-model-invocation: true
 ---
 
