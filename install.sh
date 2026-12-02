@@ -10,7 +10,7 @@
 #   --check   install nothing; exit 1 when an installed skill is missing or differs
 #   --force   replace a skill of the same name that this script did not install
 set -euo pipefail
-shopt -s inherit_errexit
+shopt -s inherit_errexit 2>/dev/null || true
 root="$(cd "$(dirname "$0")" && pwd -P)"
 # shellcheck source=shared/harnesses.sh
 source "$root/shared/harnesses.sh"
@@ -40,10 +40,24 @@ while [[ $# -gt 0 ]]; do
 done
 [[ ${#sets[@]} -gt 0 ]] || sets=(account)
 
+resolve_path() {
+  local p="$1"
+  if [[ -d "$p" ]]; then
+    (cd "$p" 2>/dev/null && pwd -P)
+  else
+    local dir base
+    dir="$(dirname "$p")"
+    base="$(basename "$p")"
+    echo "$(cd "$dir" 2>/dev/null && pwd -P)/$base"
+  fi
+}
+
 # A skill this script put there: a link into this checkout, or a copy carrying the marker.
 ours() {
   if [[ -L "$1" ]]; then
-    [[ "$(readlink -f "$1")" == "$root"/* ]]
+    local resolved
+    resolved="$(resolve_path "$1" 2>/dev/null || true)"
+    [[ -n "$resolved" && "$resolved" == "$root"/* ]]
   else
     [[ -f "$1/$marker" ]]
   fi

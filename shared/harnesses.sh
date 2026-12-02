@@ -24,7 +24,7 @@ harness_present() {
     claude) [[ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ]] ;;
     antigravity) [[ -d "$HOME/.gemini/config" ]] ;;
     codex) [[ -d "${CODEX_HOME:-$HOME/.codex}" ]] ;;
-    gemini) [[ -f "$HOME/.gemini/settings.json" ]] ;;
+    gemini) [[ -f "$HOME/.gemini/settings.json" || -d "$HOME/.gemini/skills" ]] ;;
     *) return 1 ;;
   esac
 }

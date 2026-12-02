@@ -44,11 +44,18 @@ for arg in "$@"; do
     echo "ok       $file is $size KB, budget $budget KB"
   fi
   [[ -n "$done_row" ]] || continue
-  # grep, not awk: gawk rewrites the backslashes of a regex passed with -v, mawk does not.
-  found="$(grep -cE -- "$done_row" "$file" || true)"
-  if ((found > 0)); then
-    first="$(grep -nE -m1 -- "$done_row" "$file")"
-    echo "done     $file has finished rows: $found, the first on line ${first%%:*}"
+  # Strip fenced code blocks (preserving line numbers), then match with grep -E
+  # rather than awk -v (gawk rewrites backslashes passed via -v).
+  stripped="$(awk '/^[[:space:]]*(```|~~~)/ { f = !f; print ""; next } f { print ""; next } { print }' "$file")"
+  rc=0
+  matches="$(printf '%s\n' "$stripped" | grep -nE -- "$done_row")" || rc=$?
+  if ((rc == 2)); then
+    echo "error    invalid --done regex: $done_row" >&2
+    exit 2
+  elif ((rc == 0)); then
+    found="$(printf '%s\n' "$matches" | wc -l | tr -d ' ')"
+    first="${matches%%:*}"
+    echo "done     $file has finished rows: $found, the first on line $first"
     failed=1
   fi
 done

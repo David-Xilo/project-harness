@@ -33,8 +33,10 @@ Without `--to`, the script works on `$SKILLS_DEST` when it is set, else on every
 whose home folder exists; [harnesses.sh](../shared/harnesses.sh) holds the folders.
 
 `--check` exits 1 when a copy is missing or differs. `--accept` with no name accepts every
-changed skill. It never fetches, so it accepts only what the last `--diff` showed. Commit
-`sources.tsv` after an accept.
+changed skill whose upstream tip matches what the last `--diff` showed (or pass
+`<skill>@<40-char-sha>` to accept an explicit commit). It never fetches, refuses upstream
+folders that contain symlinks, and leaves existing folders it did not install alone unless
+`--force` is passed. Commit `sources.tsv` after an accept.
 
 A skill is text an agent follows with your permissions. Read the diff before you accept it.
 

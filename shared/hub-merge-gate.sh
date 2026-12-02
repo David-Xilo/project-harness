@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Deterministic eligibility and safety gate for autonomous Hub merges.
+# Checks PR metadata, protected paths, diff size, operator-action markers, and
+# (when --repo-dir is given) git ancestry and clean worktree HEAD before any
+# check script runs or gh pr merge is invoked.
+#
+# Usage:
+#   hub-merge-gate.sh [--pr-json <file>] [--repo-dir <dir>] [--base <branch>]
+#                     [--max-lines <N>] [--allow-path <glob>]... [--deny-path <glob>]...
+#                     [--skip-git] [<pr-number>]
+#
+# Exit 0 on PASS (prints "PASS <headRefOid>"), exit 1 on REJECT (prints reasons),
+# exit 2 on usage or missing tool error.
+set -euo pipefail
+shopt -s inherit_errexit 2>/dev/null || true
+
+usage() {
+  sed -n '2,13s/^# \{0,1\}//p' "$0" >&2
+  exit 2
+}
+
+command -v jq >/dev/null 2>&1 || { echo "error: jq is required" >&2; exit 2; }
+
+pr_json=""
+repo_dir=""
+base_branch=""
+max_lines=400
+skip_git=0
+allow_paths=()
+deny_paths=()
+pr_number=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --pr-json)
+      [[ $# -ge 2 ]] || usage
+      pr_json="$2"
+      shift 2
+      ;;
+    --repo-dir)
+      [[ $# -ge 2 ]] || usage
+      repo_dir="$2"
+      shift 2
+      ;;
+    --base)
+      [[ $# -ge 2 ]] || usage
+      base_branch="$2"
+      shift 2
+      ;;
+    --max-lines)
+      [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || usage
+      max_lines="$2"
+      shift 2
+      ;;
+    --allow-path)
+      [[ $# -ge 2 ]] || usage
+      allow_paths+=("$2")
+      shift 2
+      ;;
+    --deny-path)
+      [[ $# -ge 2 ]] || usage
+      deny_paths+=("$2")
+      shift 2
+      ;;
+    --skip-git)
+      skip_git=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      ;;
+    -*)
+      usage
+      ;;
+    *)
+      [[ -z "$pr_number" ]] || usage
+      pr_number="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -n "$pr_json" ]]; then
+  [[ -f "$pr_json" ]] || { echo "error: missing --pr-json file: $pr_json" >&2; exit 2; }
+  payload="$(cat "$pr_json")"
+else
+  [[ -n "$pr_number" ]] || usage
+  command -v gh >/dev/null 2>&1 || { echo "error: gh is required without --pr-json" >&2; exit 2; }
+  if [[ -n "$repo_dir" ]]; then
+    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body)"
+    if [[ -z "$base_branch" ]]; then
+      base_branch="$(cd "$repo_dir" && gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
+    fi
+  else
+    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body)"
+    if [[ -z "$base_branch" ]]; then
+      base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
+    fi
+  fi
+fi
+
+# Non-overridable protected paths: a PR that edits rules, CI, build manifests,
+# git hooks, or check scripts must never run unattended checks or auto-merge.
+is_protected_path() {
+  local p="$1"
+  case "$p" in
+    AGENTS.md | */AGENTS.md | CLAUDE.md | */CLAUDE.md) return 0 ;;
+    .github/* | .githooks/* | .claude/* | .agents/*) return 0 ;;
+    Makefile | */Makefile | GNUmakefile | */GNUmakefile) return 0 ;;
+    package.json | */package.json | package-lock.json | */package-lock.json) return 0 ;;
+    pyproject.toml | */pyproject.toml | Cargo.toml | */Cargo.toml | go.mod | */go.mod) return 0 ;;
+    *doc-budget* | *hub-merge-gate* | *harness-lint*) return 0 ;;
+    scripts/check* | */scripts/check* | check.sh | */check.sh) return 0 ;;
+    /* | -* | .. | ../* | */.. | */../*) return 0 ;;
+  esac
+  return 1
+}
+
+matches_any_glob() {
+  local p="$1"
+  shift
+  local g
+  for g in "$@"; do
+    # shellcheck disable=SC2254
+    case "$p" in
+      $g) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+reasons=()
+reject() { reasons+=("$1"); }
+
+state="$(printf '%s' "$payload" | jq -r '.state // "OPEN"')"
+is_draft="$(printf '%s' "$payload" | jq -r 'if .isDraft == null then "true" else (.isDraft | tostring) end')"
+pr_base="$(printf '%s' "$payload" | jq -r '.baseRefName // ""')"
+head_oid="$(printf '%s' "$payload" | jq -r '.headRefOid // ""')"
+additions="$(printf '%s' "$payload" | jq -r '.additions // 0')"
+deletions="$(printf '%s' "$payload" | jq -r '.deletions // 0')"
+body="$(printf '%s' "$payload" | jq -r '.body // ""')"
+
+[[ "$state" == "OPEN" ]] || reject "PR state is $state, not OPEN"
+[[ "$is_draft" == "false" ]] || reject "PR is draft"
+[[ "$head_oid" =~ ^[0-9a-f]{40}$ ]] || reject "missing or invalid headRefOid: $head_oid"
+if [[ -n "$base_branch" && "$pr_base" != "$base_branch" ]]; then
+  reject "base branch is '$pr_base', expected '$base_branch'"
+fi
+
+total_lines=$((additions + deletions))
+if ((total_lines > max_lines)); then
+  reject "diff size $total_lines lines (+$additions/-$deletions) exceeds max $max_lines"
+fi
+
+file_count=0
+while IFS= read -r fpath; do
+  [[ -n "$fpath" ]] || continue
+  file_count=$((file_count + 1))
+  if is_protected_path "$fpath"; then
+    reject "touches protected path: $fpath"
+  fi
+  if [[ ${#deny_paths[@]} -gt 0 ]] && matches_any_glob "$fpath" "${deny_paths[@]}"; then
+    reject "matches denied path rule: $fpath"
+  fi
+  if [[ ${#allow_paths[@]} -gt 0 ]] && ! matches_any_glob "$fpath" "${allow_paths[@]}"; then
+    reject "outside allowed paths: $fpath"
+  fi
+done < <(printf '%s' "$payload" | jq -r '(.files // [])[] | if type == "string" then . else (.path // "") end')
+
+if ((file_count == 0)); then
+  reject "PR lists zero changed files"
+fi
+
+# Reject PR bodies that explicitly leave work or unrun checks to the operator.
+if printf '%s\n' "$body" | grep -qiE 'check(s)? not run|skipped check|waiting on (the )?operator|operator action required|TODO\(operator\)|crosses gate|hard line'; then
+  reject "PR body indicates unrun checks or operator action"
+fi
+
+if [[ -n "$repo_dir" ]] && ((!skip_git)); then
+  if [[ -n "$(git -C "$repo_dir" status --porcelain)" ]]; then
+    reject "worktree is dirty: $repo_dir"
+  fi
+  wt_head="$(git -C "$repo_dir" rev-parse HEAD 2>/dev/null || true)"
+  if [[ "$wt_head" != "$head_oid" ]]; then
+    reject "worktree HEAD (${wt_head:0:7}) does not match PR head (${head_oid:0:7})"
+  fi
+  if [[ -n "$base_branch" ]]; then
+    if ! git -C "$repo_dir" merge-base --is-ancestor "origin/$base_branch" "$head_oid" 2>/dev/null; then
+      reject "PR head (${head_oid:0:7}) does not contain origin/$base_branch"
+    fi
+  fi
+fi
+
+if [[ ${#reasons[@]} -gt 0 ]]; then
+  for r in "${reasons[@]}"; do
+    echo "REJECT   $r"
+  done
+  exit 1
+fi
+
+echo "PASS     $head_oid ($file_count files, +$additions/-$deletions)"
+exit 0
