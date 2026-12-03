@@ -611,6 +611,26 @@ class TestBootstrapProject(unittest.TestCase):
             self.assertIn("refuse", r_sym.stderr)
             self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
 
+    def test_local_only_mode_installs_into_gitignored_harness_dir_with_clean_git_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            repo = td / "clean-repo"
+            self._init_repo(repo, branch="development")
+
+            r_inst = run(["bash", self.script, str(repo), "--local-only"])
+            self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
+            self.assertTrue((repo / ".harness/scripts/doc-budget.sh").is_file())
+            self.assertTrue((repo / ".harness/scripts/hub-merge-gate.sh").is_file())
+            self.assertTrue((repo / ".harness/scripts/crossreview.py").is_file())
+            self.assertFalse((repo / ".github/workflows/cross-review.yml").exists())
+            self.assertFalse((repo / "scripts/doc-budget.sh").exists())
+            # git status MUST be completely empty (zero untracked or modified files!)
+            st = run(["git", "-C", str(repo), "status", "--porcelain"])
+            self.assertEqual(st.stdout.strip(), "", f"expected clean git status, got: {st.stdout!r}")
+
+            r_chk = run(["bash", self.script, str(repo), "--local-only", "--check"])
+            self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+
 
 class TestFrontmatterYamlValidation(unittest.TestCase):
     def _load_validator(self):

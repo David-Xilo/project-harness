@@ -576,5 +576,214 @@ class TestWorkflowTemplateInvariants(unittest.TestCase):
             self.assertRegex(ref, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
 
 
+class TestBidirectionalAndWatcher(unittest.TestCase):
+    def _load_watch(self):
+        import sys
+
+        spec = importlib.util.spec_from_file_location("cross_review_watch", ROOT / "shared/cross-review/watch.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["cross_review_watch"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_parse_claude_output_handles_structured_and_list_envelopes_and_errors(self) -> None:
+        # 1. Single dict with structured_output
+        single = json.dumps(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "structured_output": {
+                    "summary": "Found one bug.",
+                    "findings": [{"path": "a.py", "line": 4, "severity": "high", "body": "off by one"}],
+                },
+            }
+        )
+        got = cr.parse_claude_output(single)
+        self.assertEqual(len(got["findings"]), 1)
+        self.assertEqual(got["findings"][0]["path"], "a.py")
+
+        # 2. List of stream events ending with result JSON string
+        stream = json.dumps(
+            [
+                {"type": "system", "subtype": "init"},
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": json.dumps({"summary": "Clean.", "findings": []}),
+                },
+            ]
+        )
+        self.assertEqual(cr.parse_claude_output(stream)["findings"], [])
+
+        # 3. Error envelope raises ReviewError with diagnostics
+        err_raw = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True, "result": ""})
+        with self.assertRaises(cr.ReviewError):
+            cr.parse_claude_output(err_raw, stderr="rate limited")
+
+    def test_review_pr_auto_mode_dispatches_claude_and_applies_stop_labels(self) -> None:
+        diff = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1,1 +1,2 @@\n a = 1\n+b = 2\n"
+        gemini_pr = {
+            "number": 19,
+            "title": "Gemini PR",
+            "body": "Author-model: gemini",
+            "draft": False,
+            "state": "open",
+            "user": {"login": "alice"},
+            "base": {"ref": "development", "repo": {"full_name": "alice/app"}},
+            "head": {"sha": "9" * 40, "repo": {"full_name": "alice/app"}},
+            "labels": [],
+        }
+        calls = {"claude": [], "posts": [], "labels": []}
+
+        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None):
+            if args[0] == "claude":
+                calls["claude"].append(args)
+                return json.dumps(
+                    {
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": False,
+                        "structured_output": {
+                            "summary": "Looks solid.",
+                            "findings": [{"path": "x.py", "line": 2, "severity": "low", "body": "minor"}],
+                        },
+                    }
+                )
+            path = next(a for a in args[2:] if a.startswith("repos/"))
+            if path.endswith("/labels") and "-f" in args:
+                calls["labels"].append(args[args.index("-f") + 1])
+                return "{}"
+            if "--method" in args and "DELETE" in args:
+                return "{}"
+            if "--method" in args and path.endswith("/reviews"):
+                calls["posts"].append((path, json.loads(stdin)))
+                return "{}"
+            if "Accept: application/vnd.github.diff" in args:
+                return diff
+            if path.endswith("/files?per_page=100&page=1"):
+                return json.dumps([{"filename": "x.py", "status": "modified", "additions": 1, "deletions": 0}])
+            if "/reviews?" in path or "/events?" in path:
+                return "[]"
+            if path == "repos/alice/app/pulls/19":
+                return json.dumps(gemini_pr)
+            raise AssertionError(f"unexpected call: {args}")
+
+        with tempfile.TemporaryDirectory() as td:
+            checkout = Path(td)
+            (checkout / "AGENTS.md").write_text("rules\n", encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(cr, "run", fake_run), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cr.review_pr(
+                    19,
+                    checkout,
+                    base="development",
+                    reviewer_mode="auto",
+                    repo_slug="alice/app",
+                    expected_owner="alice",
+                    apply_labels=True,
+                    extra_prompt_text="Check invariants.",
+                )
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertEqual(len(calls["claude"]), 1)
+            claude_args = calls["claude"][0]
+            self.assertIn("--permission-mode", claude_args)
+            self.assertIn("plan", claude_args)
+            self.assertIn("--disallowedTools", claude_args)
+            self.assertIn("--json-schema", claude_args)
+            self.assertIn("Check invariants.", claude_args[claude_args.index("-p") + 1])
+            [(post_path, review)] = calls["posts"]
+            self.assertEqual(post_path, "repos/alice/app/pulls/19/reviews")
+            self.assertTrue(review["body"].startswith("**Claude's review** of"))
+            self.assertEqual(calls["labels"], ["labels[]=cross-reviewed"])
+
+        # Non-owner PR refused by expected_owner
+        other_pr = dict(gemini_pr, user={"login": "stranger"})
+        self.assertEqual(cr.route(other_pr, expected_owner="alice")[0], "none")
+
+    def test_watch_config_discovery_dry_run_and_systemd_installer(self) -> None:
+        watch = self._load_watch()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompts = root / "prompts"
+            prompts.mkdir()
+            (prompts / "app.md").write_text("No binary floats.\n", encoding="utf-8")
+            cfg_path = root / "watch.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "owner": "alice",
+                        "max_reviews_per_tick": 2,
+                        "repos": [
+                            {
+                                "repo": "alice/app",
+                                "base": "development",
+                                "extra_rule_files": ["docs/exact.md"],
+                                "prompt_file": "./prompts/app.md",
+                            },
+                            {"repo": "alice/lib", "base": "main"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = watch.load_watch_config(cfg_path)
+            self.assertEqual(cfg.owner, "alice")
+            self.assertEqual(len(cfg.repos), 2)
+            self.assertEqual(cfg.repos[0].prompt_text, "No binary floats.")
+            self.assertEqual(cfg.repos[0].extra_rule_files, ("docs/exact.md",))
+
+            search_resp = {
+                "items": [
+                    {"number": 10, "repository_url": "https://api.github.com/repos/alice/app"},
+                    {"number": 99, "repository_url": "https://api.github.com/repos/alice/unlisted"},
+                ]
+            }
+            live_pr = {
+                "number": 10,
+                "state": "open",
+                "draft": False,
+                "user": {"login": "alice"},
+                "base": {"ref": "development", "repo": {"full_name": "alice/app"}},
+                "head": {"sha": "a" * 40, "repo": {"full_name": "alice/app"}},
+                "labels": [],
+                "body": "Author-model: claude",
+            }
+
+            def fake_gh(*args, **kwargs):
+                path = args[0]
+                if path.startswith("search/issues?"):
+                    return json.dumps(search_resp)
+                if path == "repos/alice/app/pulls/10":
+                    return json.dumps(live_pr)
+                raise AssertionError(f"unexpected gh call: {args}")
+
+            out = io.StringIO()
+            with mock.patch.object(watch.cr, "gh", side_effect=fake_gh), contextlib.redirect_stdout(out):
+                summary = watch.run_tick(cfg, root / "work", dry_run=True)
+            self.assertEqual(summary["candidates"], 1)
+            self.assertEqual(summary["reviewed"], 1)
+            self.assertEqual(summary["results"][0]["reviewer"], "gemini")
+
+            # Systemd installer dry-run renders clean unit & timer
+            r_sd = subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / "shared/cross-review/deploy/install-systemd.sh"),
+                    "--config",
+                    str(cfg_path),
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_sd.returncode, 0, r_sd.stdout + r_sd.stderr)
+            self.assertIn("OnUnitActiveSec=60s", r_sd.stdout)
+            self.assertIn("NoNewPrivileges=true", r_sd.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

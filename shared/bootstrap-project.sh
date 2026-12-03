@@ -26,6 +26,7 @@
 #   --install-skills               Run project-harness install.sh --link account desk before bootstrapping
 #   --submodule <rel[:base[:dir]]> Register a child git repo (repeatable; env: PROJECT_SUBMODULES)
 #   --with-submodules              Also apply/check registered submodules (env: INCLUDE_SUBMODULES=1)
+#   --local-only                   Install into gitignored .harness/ + .git/info/exclude (zero tracked files; env: LOCAL_ONLY=1)
 #   --verify-github                Read-only gh check for labels, reviewer secret, and runner registration
 #   --check                        Read-only drift & completeness check; exit 1 if anything enabled is missing/differs
 #   --dry-run                      Print every planned action without modifying files or GitHub
@@ -59,6 +60,7 @@ init_agents="${INIT_AGENTS:-0}"
 sync_claude_pointer="${SYNC_CLAUDE_POINTER:-1}"
 install_skills="${INSTALL_SKILLS:-0}"
 include_submodules="${INCLUDE_SUBMODULES:-0}"
+local_only="${LOCAL_ONLY:-0}"
 verify_github="${VERIFY_GITHUB:-0}"
 check_only=0
 dry_run=0
@@ -187,6 +189,10 @@ while [[ $# -gt 0 ]]; do
       include_submodules=1
       shift
       ;;
+    --local-only)
+      local_only=1
+      shift
+      ;;
     --verify-github)
       verify_github=1
       shift
@@ -293,6 +299,35 @@ sync_file() {
   chmod "$mode" "$dest"
   echo "wrote    $dest"
 }
+
+ensure_git_exclude_entries() {
+  local repo="$1"
+  shift
+  local exclude_rel exclude_path entry
+  exclude_rel="$(git -C "$repo" rev-parse --git-path info/exclude)"
+  if [[ "$exclude_rel" == /* ]]; then
+    exclude_path="$exclude_rel"
+  else
+    exclude_path="$repo/$exclude_rel"
+  fi
+  for entry in "$@"; do
+    if [[ -f "$exclude_path" ]] && grep -Fqx "$entry" "$exclude_path"; then
+      echo "ok       $exclude_path excludes $entry"
+      continue
+    fi
+    if ((check_only)); then
+      echo "missing  $entry in $exclude_path"
+      failed=1
+    elif ((dry_run)); then
+      echo "dry-run  would append $entry to $exclude_path"
+    else
+      mkdir -p "$(dirname "$exclude_path")"
+      printf '%s\n' "$entry" >>"$exclude_path"
+      echo "excluded $entry in $exclude_path"
+    fi
+  done
+}
+
 
 ensure_scratch_gitignore() {
   local repo="$1"
@@ -441,6 +476,9 @@ verify_github_state() {
   fi
 
   local secrets_out
+  if ((local_only)); then
+    return
+  fi
   if secrets_out="$(gh secret list --repo "$slug" 2>/dev/null)"; then
     if awk '{print $1}' <<<"$secrets_out" | grep -qx 'CLAUDE_CODE_OAUTH_TOKEN'; then
       echo "ok       github secret CLAUDE_CODE_OAUTH_TOKEN set on $slug"
@@ -498,18 +536,44 @@ bootstrap_one_repo() {
     return
   fi
 
-  local base
+  local base effective_sdir="$sdir"
   base="$(detect_base_branch "$repo" "$explicit_base")"
-  echo "==> $repo (base: $base, scripts: $sdir)"
+  if ((local_only)); then
+    effective_sdir=".harness/scripts"
+    echo "==> $repo (base: $base, mode: local-only -> $effective_sdir)"
+    ensure_git_exclude_entries "$repo" "/.harness/" "/.scratch/"
+  else
+    echo "==> $repo (base: $base, scripts: $effective_sdir)"
+  fi
 
   ensure_scratch_gitignore "$repo"
 
   if ((enable_doc_budget)); then
-    sync_file "$harness_root/shared/doc-budget.sh" "$repo/$sdir/doc-budget.sh" 0755
+    sync_file "$harness_root/shared/doc-budget.sh" "$repo/$effective_sdir/doc-budget.sh" 0755
   fi
 
   if ((enable_hub_merge_gate)); then
-    sync_file "$harness_root/shared/hub-merge-gate.sh" "$repo/$sdir/hub-merge-gate.sh" 0755
+    sync_file "$harness_root/shared/hub-merge-gate.sh" "$repo/$effective_sdir/hub-merge-gate.sh" 0755
+  fi
+
+  if ((local_only)); then
+    sync_file "$harness_root/shared/cross-review/crossreview.py" "$repo/$effective_sdir/crossreview.py" 0755
+    if ((create_labels)) && ((!check_only)) && ((!dry_run)); then
+      if command -v gh >/dev/null 2>&1; then
+        local remote_url slug
+        remote_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
+        slug="$(github_slug_from_remote "$remote_url")"
+        if [[ -n "$slug" ]]; then
+          gh label create cross-reviewed --repo "$slug" --color "0E8A16" --description "One cross-model PR review completed" --force
+          gh label create cross-review-failed --repo "$slug" --color "D93F0B" --description "Automated cross-model PR review failed; remove label to retry once" --force
+        fi
+      fi
+    fi
+    echo "note     --local-only: zero files added to git; cross-review runs via shared/cross-review/watch.py"
+    if ((verify_github)) && ((!dry_run)); then
+      verify_github_state "$repo" "$gemini_runner"
+    fi
+    return
   fi
 
   if ((enable_cross_review)); then
