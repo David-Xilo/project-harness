@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """One cross-model review per pull request when marked ready.
 
-usage: python3 -I scripts/crossreview.py route-pr PR_NUMBER [--base BRANCH]
-       python3 -I scripts/crossreview.py review-pr PR_NUMBER --checkout DIR [--base BRANCH] [--dry-run]
+usage: python3 -I scripts/crossreview.py route-pr PR_NUMBER [--base BRANCH] [--config-dir DIR]
+       python3 -I scripts/crossreview.py review-pr PR_NUMBER --checkout DIR [--base BRANCH] [--config-dir DIR] [--dry-run]
        python3 -I scripts/crossreview.py resolve-threads PR_NUMBER [THREAD_ID ...] [--dry-run]
 
 A pull request names the model family that wrote it on an unfenced body line of its own,
@@ -194,6 +194,20 @@ def configured_review_map(root: Path | None = None) -> dict[str, str]:
     if cfg.get("review_map"):
         return parse_review_map(cfg["review_map"])
     return dict(DEFAULT_REVIEW_MAP)
+
+
+def configured_extra_rule_files(root: Path | None = None) -> list[str]:
+    cfg = load_config(root)
+    raw = cfg.get("extra_rule_files")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            rel = item.strip()
+            if not rel.startswith("/") and ".." not in Path(rel).parts:
+                out.append(rel)
+    return out
 
 
 def _repo_from_git_remote(cwd: Path | None = None) -> str:
@@ -527,11 +541,15 @@ def pages(path: str, get=gh) -> list[dict]:
         page += 1
 
 
-def touched_rule_files(checkout: Path, files: list[dict]) -> list[str]:
-    """Return root and touched-module AGENTS.md / CLAUDE.md files present in checkout."""
+def touched_rule_files(
+    checkout: Path, files: list[dict], extra_rule_files: list[str] | None = None
+) -> list[str]:
+    """Return root, configured extra, and touched-module AGENTS.md / CLAUDE.md files present in checkout."""
     found: list[str] = []
     seen: set[str] = set()
     candidates = [Path("AGENTS.md"), Path("CLAUDE.md")]
+    for rel_extra in extra_rule_files or []:
+        candidates.append(Path(rel_extra))
     for entry in files:
         fname = str(entry.get("filename") or "")
         parts = Path(fname).parts
@@ -578,9 +596,16 @@ def write_context(
     return context_path, diff_path
 
 
-def review_prompt(checkout: Path, context_path: Path, diff_path: Path, rule_files: list[str]) -> str:
+def review_prompt(
+    checkout: Path,
+    context_path: Path,
+    diff_path: Path,
+    rule_files: list[str],
+    config_root: Path | None = None,
+) -> str:
     rules_hint = ", ".join(rule_files) if rule_files else "AGENTS.md"
-    extra_path = checkout / ".github" / "cross-review-prompt.md"
+    extra_base = config_root or checkout
+    extra_path = extra_base / ".github" / "cross-review-prompt.md"
     extra = ""
     if extra_path.is_file():
         extra_text = extra_path.read_text(encoding="utf-8").strip()
@@ -612,14 +637,21 @@ def selected_gemini_model(root: Path | None = None) -> str:
     return model
 
 
-def ask_gemini(checkout: Path, pr: dict, diff: str, files: list[dict]) -> tuple[dict, str]:
-    model = selected_gemini_model(checkout)
-    rule_files = touched_rule_files(checkout, files)
+def ask_gemini(
+    checkout: Path,
+    pr: dict,
+    diff: str,
+    files: list[dict],
+    config_root: Path | None = None,
+) -> tuple[dict, str]:
+    cfg_root = config_root or checkout
+    model = selected_gemini_model(cfg_root)
+    rule_files = touched_rule_files(checkout, files, configured_extra_rule_files(cfg_root))
     schema_json = json.dumps(FINDINGS_SCHEMA, separators=(",", ":"))
     settings_json = json.dumps(AGY_READONLY_SETTINGS, separators=(",", ":"))
     with tempfile.TemporaryDirectory(prefix="cross-review-") as ctx_dir:
         context_path, diff_path = write_context(Path(ctx_dir), pr, diff, files, rule_files)
-        prompt = review_prompt(checkout, context_path, diff_path, rule_files)
+        prompt = review_prompt(checkout, context_path, diff_path, rule_files, config_root=cfg_root)
         cmd = [
             os.environ.get("AGY", "agy"),
             "--model", model,
@@ -643,10 +675,17 @@ def ask_gemini(checkout: Path, pr: dict, diff: str, files: list[dict]) -> tuple[
     return parse_agy_output(out), model
 
 
-def post(number: int, payload: dict, fallback: dict, live_sha: str | None = None) -> None:
+def post(
+    number: int,
+    payload: dict,
+    fallback: dict,
+    live_sha: str | None = None,
+    *,
+    repo_slug: str | None = None,
+) -> None:
     """Post the review. Only fall back to body-only comments when GitHub refuses inline
     comments with HTTP 404/406/410/422 (never on a 5xx/network error, which could double-post)."""
-    path = f"repos/{repo()}/pulls/{number}/reviews"
+    path = f"repos/{repo_slug or repo()}/pulls/{number}/reviews"
     if "comments" in payload:
         try:
             gh(path, "--method", "POST", "--input", "-", stdin=json.dumps(payload))
@@ -667,17 +706,18 @@ def post(number: int, payload: dict, fallback: dict, live_sha: str | None = None
         raise
 
 
-def earlier_review(number: int) -> bool:
+def earlier_review(number: int, *, repo_slug: str | None = None) -> bool:
     """True when Gemini already posted a review newer than the last stop-label removal."""
+    rslug = repo_slug or repo()
     removed = max(
         (
             e.get("created_at") or ""
-            for e in pages(f"repos/{repo()}/issues/{number}/events")
+            for e in pages(f"repos/{rslug}/issues/{number}/events")
             if e.get("event") == "unlabeled" and (e.get("label") or {}).get("name") in STOP_LABELS
         ),
         default="",
     )
-    reviews = pages(f"repos/{repo()}/pulls/{number}/reviews")
+    reviews = pages(f"repos/{rslug}/pulls/{number}/reviews")
     return any(
         (r.get("body") or "").startswith(REVIEW_MARK) and (r.get("submitted_at") or "") > removed
         for r in reviews
@@ -717,10 +757,10 @@ def pr_lock(number: int, repo_slug: str = ""):
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
-def _post_failure_comment(number: int, public_message: str) -> None:
+def _post_failure_comment(number: int, public_message: str, *, repo_slug: str | None = None) -> None:
     try:
         gh(
-            f"repos/{repo()}/issues/{number}/comments",
+            f"repos/{repo_slug or repo()}/issues/{number}/comments",
             "--method",
             "POST",
             "-f",
@@ -733,12 +773,21 @@ def _post_failure_comment(number: int, public_message: str) -> None:
         print(f"#{number}: failed to post failure comment: {comment_err!r}", file=sys.stderr)
 
 
-def review_pr(number: int, checkout: Path, *, base: str | None = None, dry_run: bool = False) -> int:
+def review_pr(
+    number: int,
+    checkout: Path,
+    *,
+    base: str | None = None,
+    config_dir: Path | None = None,
+    dry_run: bool = False,
+) -> int:
     if not checkout.is_dir():
         print(f"checkout directory does not exist: {checkout}", file=sys.stderr)
         return 1
-    target_base = configured_base(base, checkout)
-    rmap = configured_review_map(checkout)
+    cfg_root = config_dir or checkout
+    target_base = configured_base(base, cfg_root)
+    rmap = configured_review_map(cfg_root)
+    rslug: str | None = None
     try:
         rslug = repo(checkout)
         with pr_lock(number, rslug):
@@ -749,12 +798,12 @@ def review_pr(number: int, checkout: Path, *, base: str | None = None, dry_run: 
                 if not dry_run:
                     _write_output("outcome", "skipped")
                 return 0
-            if earlier_review(number):
+            if earlier_review(number, repo_slug=rslug):
                 print(f"#{number}: an earlier run already posted Gemini's review; skipping")
                 if not dry_run:
                     _write_output("outcome", "reviewed")
                 return 0
-            model = selected_gemini_model(checkout)
+            model = selected_gemini_model(cfg_root)
             if dry_run:
                 print(f"#{number} would be reviewed: {reason} (model {model})")
                 return 0
@@ -762,20 +811,20 @@ def review_pr(number: int, checkout: Path, *, base: str | None = None, dry_run: 
             diff = fetch("-H", "Accept: application/vnd.github.diff", f"repos/{rslug}/pulls/{number}")
             files = pages(f"repos/{rslug}/pulls/{number}/files", get=fetch)
             sync_checkout(checkout, sha)
-            answer, model = ask_gemini(checkout, pr, diff, files)
+            answer, model = ask_gemini(checkout, pr, diff, files, config_root=cfg_root)
             live = json.loads(gh(f"repos/{rslug}/pulls/{number}"))
             live_reviewer, live_reason = route(live, base=target_base, review_map=rmap, allow_failed=True)
             if live_reviewer != "gemini":
                 print(f"#{number}: skipped before posting ({live_reason})")
                 _write_output("outcome", "skipped")
                 return 0
-            if earlier_review(number):
+            if earlier_review(number, repo_slug=rslug):
                 print(f"#{number}: an earlier run already posted Gemini's review; skipping")
                 _write_output("outcome", "reviewed")
                 return 0
             payload = review_payload(answer, diff, sha, inline=True, model=model, pr_number=number)
             fallback = review_payload(answer, diff, sha, inline=False, model=model, pr_number=number)
-            post(number, payload, fallback, live_sha=live["head"]["sha"])
+            post(number, payload, fallback, live_sha=live["head"]["sha"], repo_slug=rslug)
             _write_output("outcome", "reviewed")
             print(f"#{number}: reviewed with {model}, {len(answer['findings'])} findings")
             return 0
@@ -784,13 +833,13 @@ def review_pr(number: int, checkout: Path, *, base: str | None = None, dry_run: 
         return 1
     except ReviewError as e:
         if not dry_run:
-            _post_failure_comment(number, str(e))
+            _post_failure_comment(number, str(e), repo_slug=rslug)
         print(f"#{number}: {e}: {e.detail}", file=sys.stderr)
         return 1
     except Exception as e:  # noqa: BLE001 - report fixed text to PR, full detail to log
         detail = (getattr(e, "stderr", None) or "").strip()
         if not dry_run:
-            _post_failure_comment(number, "unexpected error during review")
+            _post_failure_comment(number, "unexpected error during review", repo_slug=rslug)
         print(f"#{number}: review failed: {e!r} {detail}", file=sys.stderr)
         return 1
 
@@ -888,10 +937,14 @@ def resolve_threads(number: int, thread_ids: list[str] | None = None, dry_run: b
     return 0
 
 
-def route_pr(number: int, *, base: str | None = None) -> int:
-    rslug = repo()
+def route_pr(number: int, *, base: str | None = None, config_dir: Path | None = None) -> int:
+    rslug = repo(config_dir)
     pr = json.loads(gh(f"repos/{rslug}/pulls/{number}"))
-    reviewer, reason = route(pr, base=configured_base(base), review_map=configured_review_map())
+    reviewer, reason = route(
+        pr,
+        base=configured_base(base, config_dir),
+        review_map=configured_review_map(config_dir),
+    )
     safe_reason = " ".join(reason.splitlines())
     print(f"reviewer={reviewer}")
     print(f"reason={safe_reason}")
@@ -935,12 +988,14 @@ def main(argv: list[str]) -> int:
 
     try:
         base_opt, rest = _pop_flag_value(rest, "--base")
+        config_dir_opt, rest = _pop_flag_value(rest, "--config-dir")
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    config_dir = Path(config_dir_opt) if config_dir_opt else None
 
     if cmd == "route-pr" and not rest:
-        return route_pr(number, base=base_opt)
+        return route_pr(number, base=base_opt, config_dir=config_dir)
 
     if cmd == "review-pr":
         dry_run = False
@@ -953,7 +1008,13 @@ def main(argv: list[str]) -> int:
             print(f"error: {e}", file=sys.stderr)
             return 2
         if checkout_str and not rest:
-            return review_pr(number, Path(checkout_str), base=base_opt, dry_run=dry_run)
+            return review_pr(
+                number,
+                Path(checkout_str),
+                base=base_opt,
+                config_dir=config_dir,
+                dry_run=dry_run,
+            )
 
     if cmd == "resolve-threads":
         dry_run = False

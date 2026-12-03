@@ -33,6 +33,7 @@ export CROSS_REVIEW_CLAUDE_MODEL=""
 export CROSS_REVIEW_CLAUDE_EFFORT=""
 export CROSS_REVIEW_GEMINI_MODEL=""
 export CROSS_REVIEW_PROMPT=""
+export CROSS_REVIEW_EXTRA_RULE_FILES=""
 
 # Optional space-separated child repos ("relpath:base_branch"); enabled with --with-submodules.
 export PROJECT_SUBMODULES=""

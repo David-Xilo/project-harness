@@ -19,6 +19,7 @@
 #   --claude-effort <level>        Override Claude reviewer effort (env: CROSS_REVIEW_CLAUDE_EFFORT)
 #   --gemini-model <id>            Override Gemini reviewer model (env: CROSS_REVIEW_GEMINI_MODEL)
 #   --cross-review-prompt <file>   Copy/check project-specific .github/cross-review-prompt.md (env: CROSS_REVIEW_PROMPT)
+#   --extra-rule-file <relpath>    Extra repo rule file listed in cross-review.json (repeatable; env: CROSS_REVIEW_EXTRA_RULE_FILES)
 #   --create-labels                Create cross-reviewed / cross-review-failed GitHub labels (env: CREATE_LABELS=1)
 #   --init-agents                  Scaffold starter AGENTS.md (+ CLAUDE.md pointer) when AGENTS.md is missing
 #   --claude-pointer | --no-claude-pointer   Ensure 1-line CLAUDE.md -> @AGENTS.md when AGENTS.md exists (default: 1)
@@ -67,6 +68,13 @@ if [[ -n "${PROJECT_SUBMODULES:-}" ]]; then
   while IFS= read -r _sm; do
     [[ -n "$_sm" ]] && submodules+=("$_sm")
   done < <(printf '%s\n' "$PROJECT_SUBMODULES" | tr ' \t' '\n\n')
+fi
+
+extra_rule_files=()
+if [[ -n "${CROSS_REVIEW_EXTRA_RULE_FILES:-}" ]]; then
+  while IFS= read -r _rf; do
+    [[ -n "$_rf" ]] && extra_rule_files+=("$_rf")
+  done < <(printf '%s\n' "$CROSS_REVIEW_EXTRA_RULE_FILES" | tr ' \t' '\n\n')
 fi
 
 while [[ $# -gt 0 ]]; do
@@ -143,6 +151,11 @@ while [[ $# -gt 0 ]]; do
     --cross-review-prompt)
       [[ $# -ge 2 ]] || usage
       cross_review_prompt="$2"
+      shift 2
+      ;;
+    --extra-rule-file)
+      [[ $# -ge 2 ]] || usage
+      extra_rule_files+=("$2")
       shift 2
       ;;
     --create-labels)
@@ -505,6 +518,13 @@ bootstrap_one_repo() {
     [[ -n "$claude_model" ]] && cr_args+=("--claude-model" "$claude_model")
     [[ -n "$claude_effort" ]] && cr_args+=("--claude-effort" "$claude_effort")
     [[ -n "$gemini_model" ]] && cr_args+=("--gemini-model" "$gemini_model")
+    if ((${#extra_rule_files[@]} > 0)); then
+      local rf
+      for rf in "${extra_rule_files[@]}"; do
+        validate_relpath "--extra-rule-file" "$rf"
+        cr_args+=("--extra-rule-file" "$rf")
+      done
+    fi
     ((create_labels)) && ((!check_only)) && ((!dry_run)) && cr_args+=("--create-labels")
     ((check_only)) && cr_args+=("--check")
     ((dry_run)) && cr_args+=("--dry-run")

@@ -3,7 +3,8 @@
 # Usage:
 #   setup.sh <target-repo> [--base <branch>] [--gemini-runner <label1,label2>]
 #            [--claude-model <model>] [--claude-effort <level>]
-#            [--gemini-model <model>] [--create-labels] [--check] [--dry-run]
+#            [--gemini-model <model>] [--extra-rule-file <relpath>]...
+#            [--create-labels] [--check] [--dry-run]
 #
 # Installs:
 #   <target>/scripts/crossreview.py
@@ -24,6 +25,7 @@ gemini_runner_csv="self-hosted,cross-review"
 claude_model="claude-opus-5-5"
 claude_effort="xhigh"
 gemini_model="gemini-4-neon-xhigh"
+extra_rule_files=()
 create_labels=0
 check=0
 dry_run=0
@@ -54,6 +56,11 @@ while [[ $# -gt 0 ]]; do
     --gemini-model)
       [[ $# -ge 2 ]] || usage
       gemini_model="$2"
+      shift 2
+      ;;
+    --extra-rule-file)
+      [[ $# -ge 2 ]] || usage
+      extra_rule_files+=("$2")
       shift 2
       ;;
     --create-labels)
@@ -130,11 +137,12 @@ for k, v in replacements.items():
 Path(out_path).write_text(text, encoding="utf-8")
 PY
 
-python3 - "$tmp/cross-review.json" "$base" "$gemini_model" <<'PY'
+python3 - "$tmp/cross-review.json" "$base" "$gemini_model" "${extra_rule_files[@]+"${extra_rule_files[@]}"}" <<'PY'
 import json, sys
 from pathlib import Path
 
-out_path, base, g_model = sys.argv[1:]
+out_path, base, g_model = sys.argv[1:4]
+extra_rules = [x for x in sys.argv[4:] if x]
 cfg = {
     "base": base,
     "review_map": {
@@ -143,6 +151,8 @@ cfg = {
     },
     "gemini_model": g_model
 }
+if extra_rules:
+    cfg["extra_rule_files"] = extra_rules
 Path(out_path).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 PY
 
