@@ -29,6 +29,10 @@ added as a reusable setup package.
 - `install.sh` ends by saying that a session reads its skills when it starts, and the README
   says the account skills show up in desktop Code sessions started after the install, not
   in Cowork.
+- `kickoff` and `refactor` are no longer manual-only (`disable-model-invocation`): in a
+  claude.ai project thread the operator's `/kickoff` arrives as a message, and the agent
+  could not load a manual-only skill. Their descriptions still say they run only when asked
+  for by name.
 - Pruned `diagnosing-bugs`, `prototype`, and `handoff` from `third-party-skills/sources.tsv`
   (zero 90-day uses and redundant with `desk:rigor` playbooks), keeping `socratic-tutor`
   and five other pinned third-party skills.
