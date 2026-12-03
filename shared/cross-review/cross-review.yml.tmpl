@@ -108,6 +108,7 @@ jobs:
           sparse-checkout: |
             __SCRIPT_PATH__
             .github/cross-review.json
+            .github/cross-review-prompt.md
           sparse-checkout-cone-mode: false
           path: tool
       - id: review
@@ -118,7 +119,7 @@ jobs:
           PR_NUMBER: ${{ needs.route.outputs.pr_number }}
         run: |
           export PATH="$HOME/.local/bin:$PATH"
-          python3 -I tool/__SCRIPT_PATH__ review-pr "$PR_NUMBER" --checkout pr
+          python3 -I tool/__SCRIPT_PATH__ review-pr "$PR_NUMBER" --checkout pr --config-dir tool
 
   label:
     needs: [route, claude, gemini]

@@ -3,5 +3,6 @@
 *.swp
 .DS_Store
 .claude/settings.local.json
+/local/
 __pycache__/
 *.py[cod]

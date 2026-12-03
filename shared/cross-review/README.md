@@ -45,10 +45,13 @@ Flags:
 | `--claude-model <id>` | `claude-opus-5-5` | Claude reviewer model |
 | `--claude-effort <level>` | `xhigh` | Claude reviewer effort |
 | `--gemini-model <id>` | `gemini-4-neon-xhigh` | Gemini reviewer model (`AGY_MODEL`) |
+| `--extra-rule-file <relpath>` | none (repeatable) | Extra repo rule file(s) listed in `.github/cross-review.json` (e.g. `docs/exact-values.md`) |
 | `--create-labels` | off | Create `cross-reviewed` and `cross-review-failed` via `gh` |
 | `--check` | off | Verify target repo's installed files match current template |
 | `--dry-run` | off | Print what would be written without editing files |
 
 Add an optional `.github/cross-review-prompt.md` in any target repository to append
 project-specific hard-line review checks (for example, financial precision or secret-file
-prohibitions).
+prohibitions). In GitHub Actions, the workflow reads both `.github/cross-review.json` and
+`.github/cross-review-prompt.md` from the trusted base-branch checkout (`--config-dir tool`),
+never from the untrusted PR branch.
