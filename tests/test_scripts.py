@@ -467,6 +467,151 @@ class TestHarnessLintMutations(unittest.TestCase):
                 self.assertIn(expected, r.stdout, f"{label} missing expected error '{expected}': {r.stdout}")
 
 
+class TestBootstrapProject(unittest.TestCase):
+    script = str(ROOT / "shared/bootstrap-project.sh")
+
+    def _init_repo(self, path: Path, branch: str = "development") -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        git(path, "init", "-b", branch)
+        (path / "README.md").write_text("# demo\n", encoding="utf-8")
+        git(path, "add", "README.md")
+        git(path, "commit", "-m", "init")
+
+    def test_dry_run_install_check_drift_and_submodules(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            repo = td / "demo-project"
+            self._init_repo(repo, branch="development")
+            (repo / "AGENTS.md").write_text(
+                "# demo\n\n## Operator contract\n- Locks: paths\n- Author-model: claude\n",
+                encoding="utf-8",
+            )
+            sub = repo / "child-mod"
+            self._init_repo(sub, branch="main")
+            (sub / "AGENTS.md").write_text("# child\n", encoding="utf-8")
+
+            # 1. Dry-run writes nothing
+            r_dry = run(
+                [
+                    "bash",
+                    self.script,
+                    str(repo),
+                    "--scripts-dir",
+                    "tools",
+                    "--gemini-runner",
+                    "self-hosted,demo-review",
+                    "--submodule",
+                    "child-mod:main:scripts",
+                    "--with-submodules",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(r_dry.returncode, 0, r_dry.stdout + r_dry.stderr)
+            self.assertFalse((repo / "tools/doc-budget.sh").exists())
+            self.assertFalse((repo / ".github/workflows/cross-review.yml").exists())
+            self.assertFalse((sub / "scripts/doc-budget.sh").exists())
+
+            # 2. Full install writes root + submodule cleanly and never overwrites AGENTS.md
+            orig_agents = (repo / "AGENTS.md").read_text(encoding="utf-8")
+            r_inst = run(
+                [
+                    "bash",
+                    self.script,
+                    str(repo),
+                    "--scripts-dir",
+                    "tools",
+                    "--gemini-runner",
+                    "self-hosted,demo-review",
+                    "--submodule",
+                    "child-mod:main:scripts",
+                    "--with-submodules",
+                ]
+            )
+            self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
+            self.assertEqual((repo / "AGENTS.md").read_text(encoding="utf-8"), orig_agents)
+            self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8").strip(), "@AGENTS.md")
+            self.assertTrue((repo / ".scratch/.gitignore").is_file())
+            self.assertTrue((repo / "tools/doc-budget.sh").is_file())
+            self.assertTrue((repo / "tools/hub-merge-gate.sh").is_file())
+            self.assertTrue((repo / ".github/workflows/cross-review.yml").is_file())
+            self.assertIn("demo-review", (repo / ".github/workflows/cross-review.yml").read_text(encoding="utf-8"))
+            self.assertTrue((sub / "scripts/doc-budget.sh").is_file())
+            self.assertIn("branches: [main]", (sub / ".github/workflows/cross-review.yml").read_text(encoding="utf-8"))
+
+            # 3. --check passes cleanly
+            r_chk = run(
+                [
+                    "bash",
+                    self.script,
+                    str(repo),
+                    "--scripts-dir",
+                    "tools",
+                    "--gemini-runner",
+                    "self-hosted,demo-review",
+                    "--submodule",
+                    "child-mod:main:scripts",
+                    "--with-submodules",
+                    "--check",
+                ]
+            )
+            self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+
+            # 4. Drift in doc-budget.sh is detected by --check
+            (repo / "tools/doc-budget.sh").write_text("# tampered\n", encoding="utf-8")
+            r_drift = run(
+                [
+                    "bash",
+                    self.script,
+                    str(repo),
+                    "--scripts-dir",
+                    "tools",
+                    "--gemini-runner",
+                    "self-hosted,demo-review",
+                    "--check",
+                ]
+            )
+            self.assertEqual(r_drift.returncode, 1)
+            self.assertIn("differs", r_drift.stdout)
+
+    def test_init_agents_and_path_traversal_and_symlink_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            repo = td / "fresh-repo"
+            self._init_repo(repo, branch="main")
+
+            # Unsafe --scripts-dir rejected
+            r_bad = run(["bash", self.script, str(repo), "--scripts-dir", "../escape"])
+            self.assertEqual(r_bad.returncode, 2)
+
+            # --init-agents scaffolds starter AGENTS.md and CLAUDE.md
+            r_init = run(
+                [
+                    "bash",
+                    self.script,
+                    str(repo),
+                    "--no-cross-review",
+                    "--init-agents",
+                    "--check-cmd",
+                    "make test",
+                ]
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stdout + r_init.stderr)
+            agents_txt = (repo / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("## Operator contract", agents_txt)
+            self.assertIn("make test", agents_txt)
+            self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8").strip(), "@AGENTS.md")
+
+            # Symlink target refused
+            outside = td / "outside.txt"
+            outside.write_text("keep\n", encoding="utf-8")
+            (repo / "scripts/doc-budget.sh").unlink()
+            (repo / "scripts/doc-budget.sh").symlink_to(outside)
+            r_sym = run(["bash", self.script, str(repo), "--no-cross-review"])
+            self.assertEqual(r_sym.returncode, 1)
+            self.assertIn("refuse", r_sym.stderr)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
+
+
 class TestFrontmatterYamlValidation(unittest.TestCase):
     def _load_validator(self):
         import importlib.util

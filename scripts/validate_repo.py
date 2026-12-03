@@ -15,6 +15,7 @@ import glob
 import json
 import os
 import re
+import subprocess
 import sys
 
 from typing import Any
@@ -293,7 +294,7 @@ def check_links_and_refs(desk_skills: set[str], desk_agents: set[str]) -> None:
     md_files = sorted(
         p
         for p in glob.glob("**/*.md", recursive=True)
-        if not p.startswith((".git/", ".scratch/", "evals/"))
+        if not p.startswith((".git/", ".scratch/", "evals/", "local/"))
     )
     for rel in md_files:
         raw = open(rel, encoding="utf-8").read()
@@ -360,6 +361,25 @@ def check_sources_tsv() -> None:
             fail(f"{rel}:{lineno}: commit must be a 40-char lowercase hex SHA, got {commit!r}")
 
 
+def check_no_tracked_local_files() -> None:
+    """Refuse tracked files under local/ so machine-local project scripts can never be pushed."""
+    if not os.path.exists(".git"):
+        return
+    res = subprocess.run(
+        ["git", "ls-files", "--", "local"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return
+    tracked = [line for line in res.stdout.splitlines() if line.strip()]
+    if tracked:
+        fail(
+            f"local/ must stay gitignored and untracked; found tracked file(s): {', '.join(tracked)}"
+        )
+
+
 def main() -> int:
     os.chdir(ROOT)
     errors.clear()
@@ -368,6 +388,7 @@ def main() -> int:
     check_links_and_refs(desk_skills, desk_agents)
     check_doc_parity(desk_skills, account_skills)
     check_sources_tsv()
+    check_no_tracked_local_files()
 
     if errors:
         for e in errors:

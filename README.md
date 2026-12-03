@@ -127,6 +127,13 @@ maps those roles to each harness in one place.
   automated cross-model pull request reviews (Claude ↔ Gemini, one round per ready PR,
   read-only sandboxed execution, diff-line inline comments, stop labels preventing push
   loops, and safe thread resolution).
+- [shared/bootstrap-project.sh](shared/bootstrap-project.sh) and
+  [shared/project-bootstrap.example.sh](shared/project-bootstrap.example.sh): general
+  per-project installer/checker that sets up `.scratch/.gitignore`, `doc-budget.sh`,
+  `hub-merge-gate.sh`, cross-model PR review, and `AGENTS.md` / `CLAUDE.md` checks in any
+  target repository (with optional `--with-submodules`, `--dry-run`, `--check`, and
+  `--verify-github`). Copy the example into the gitignored `local/` directory to keep
+  machine-local per-project scripts out of git.
 - [scripts/check.sh](scripts/check.sh) and [evals/](evals/): the repository's zero-network
   verification gate (syntax, lint, structural validator, 14 unit/adversarial tests,
   deterministic security red-team, plugin manifest validation, and `gitleaks`), plus the
