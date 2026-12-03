@@ -385,7 +385,7 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         }
         state = {"fetches": 0, "agy": [], "posts": []}
 
-        def fake_run(args, stdin=None, cwd=None, timeout=120):
+        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None):
             if args[0] == "agy":
                 add_dir = args[args.index("--add-dir") + 1]
                 prompt = args[args.index("-p") + 1]
@@ -469,6 +469,7 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         self.assertIn("--json-schema", args)
         self.assertIn("TRUSTED BASE PROMPT", agy_call["prompt"])
         self.assertNotIn("UNTRUSTED PR PROMPT", agy_call["prompt"])
+        self.assertIn("write no plan or execution outline", agy_call["prompt"])
         self.assertIn("docs/exact.md", agy_call["context"])
         [(post_path, review)] = state["posts"]
         self.assertEqual(post_path, "repos/acme/demo/pulls/7/reviews")
@@ -538,6 +539,23 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("#7 would be reviewed", out)
         self.assertEqual((state["agy"], state["posts"], gh_text), ([], [], ""))
+
+    def test_empty_success_envelope_reports_denied_tool_and_keeps_diagnostics(self) -> None:
+        raw = json.dumps(
+            {
+                "status": "SUCCESS",
+                "conversation_id": "conv-42",
+                "num_turns": 2,
+                "denied_actions": ["command(git status)"],
+                "response": "",
+            }
+        )
+        with self.assertRaises(cr.ReviewError) as caught:
+            cr.parse_agy_output(raw, stderr="tool call denied in headless mode\n")
+        self.assertIn("empty answer", str(caught.exception))
+        self.assertIn("denied a tool", str(caught.exception))
+        self.assertIn("conv-42", caught.exception.detail)
+        self.assertIn("tool call denied in headless mode", caught.exception.detail)
 
 
 class TestWorkflowTemplateInvariants(unittest.TestCase):

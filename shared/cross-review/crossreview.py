@@ -56,6 +56,7 @@ DEFAULT_GEMINI_MODEL = "gemini-4-neon-xhigh"
 MAX_FINDINGS = 15
 MAX_DIFF_CHARS = 1_500_000
 GEMINI_TIMEOUT_S = 1200
+DETAIL_CHARS = 1500
 
 FINDINGS_SCHEMA = {
     "type": "object",
@@ -422,7 +423,21 @@ def parse_answer(text: str) -> dict:
     return validate_answer(candidates[-1])
 
 
-def parse_agy_output(out: str) -> dict:
+def envelope_detail(result: dict, stderr: str = "") -> str:
+    """What the workflow log keeps of an unusable agy answer (never posted to PR comments)."""
+    shown: dict = {"keys": sorted(result)}
+    for key in ("status", "error", "conversation_id", "num_turns", "duration_seconds", "denied_actions"):
+        if result.get(key) not in (None, "", []):
+            shown[key] = result[key]
+    shown["structured_output"] = type(result.get("structured_output")).__name__
+    response = str(result.get("response") or "")
+    lines = [json.dumps(shown, default=str), f"response ({len(response)} chars): {response[:DETAIL_CHARS]}"]
+    if stderr.strip():
+        lines.append(f"agy stderr: {stderr.strip()[-DETAIL_CHARS:]}")
+    return "\n".join(lines)
+
+
+def parse_agy_output(out: str, stderr: str = "") -> dict:
     """Parse `agy --output-format json` stdout into a validated review answer."""
     result = None
     try:
@@ -442,23 +457,27 @@ def parse_agy_output(out: str) -> dict:
                 result = parsed
                 break
     if result is None:
-        raise ReviewError("agy --output-format json printed no JSON", out[-2000:])
+        tail = f"\nagy stderr: {stderr.strip()[-DETAIL_CHARS:]}" if stderr.strip() else ""
+        raise ReviewError("agy --output-format json printed no JSON", out[-DETAIL_CHARS:] + tail)
+    detail = envelope_detail(result, stderr)
     if result.get("error") or result.get("is_error"):
-        raise ReviewError("agy reported an error", json.dumps(result.get("error") or result)[:2000])
+        raise ReviewError("agy reported an error", detail)
     status = result.get("status")
     if status and status != "SUCCESS":
-        raise ReviewError(f"agy finished with status {status}", json.dumps(result)[:2000])
-    structured = result.get("structured_output")
-    if isinstance(structured, dict):
-        return validate_answer(structured)
+        raise ReviewError(f"agy finished with status {status}", detail)
     try:
-        return parse_answer(str(result.get("response") or ""))
+        structured = result.get("structured_output")
+        if isinstance(structured, dict):
+            return validate_answer(structured)
+        response = str(result.get("response") or "")
+        if not response.strip():
+            denied = bool(result.get("denied_actions")) or "denied" in stderr.lower()
+            raise ReviewError(
+                "Gemini gave an empty answer"
+                + (" (agy denied a tool it asked for in headless mode)" if denied else "")
+            )
+        return parse_answer(response)
     except ReviewError as e:
-        detail = e.detail or (
-            f"status={result.get('status')!r} num_turns={result.get('num_turns')!r} "
-            f"conversation_id={result.get('conversation_id')!r} "
-            f"response={str(result.get('response') or '')[:500]!r}"
-        )
         raise ReviewError(str(e), detail) from None
 
 
@@ -507,10 +526,19 @@ def review_payload(
     return payload
 
 
-def run(args: list[str], stdin: str | None = None, cwd: str | None = None, timeout: int = 120) -> str:
+def run(
+    args: list[str],
+    stdin: str | None = None,
+    cwd: str | None = None,
+    timeout: int = 120,
+    stderr_to: list[str] | None = None,
+) -> str:
+    """stdout of a command that exits 0; its stderr is appended to `stderr_to` if given."""
     out = subprocess.run(args, input=stdin, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
     if out.returncode != 0:
         raise subprocess.CalledProcessError(out.returncode, args[:3], out.stdout, out.stderr)
+    if stderr_to is not None and out.stderr:
+        stderr_to.append(out.stderr)
     return out.stdout
 
 
@@ -625,7 +653,11 @@ def review_prompt(
         f"fail. Skip style and taste. Report at most {MAX_FINDINGS} findings, most severe first. "
         "Each finding names a repo-relative `path` matching the diff and a 1-based `line` in its "
         "new text, best a line the diff adds or shows. With no defect, return an empty findings "
-        f"list.{extra}"
+        "list.\n\n"
+        "This is a review, not a task to plan or carry out: write no plan or execution outline and "
+        "ask for no approval. Use only file-reading and search tools: a terminal command needs an "
+        "approval nobody can give here. Your final answer is the review itself: one JSON object "
+        f"matching the given schema, and nothing else.{extra}"
     )
 
 
@@ -664,15 +696,16 @@ def ask_gemini(
             "--json-schema", schema_json,
             "-p", prompt,
         ]
+        errs: list[str] = []
         try:
-            out = run(cmd, cwd=str(checkout), timeout=GEMINI_TIMEOUT_S + 60)
+            out = run(cmd, cwd=str(checkout), timeout=GEMINI_TIMEOUT_S + 60, stderr_to=errs)
         except FileNotFoundError:
             raise ReviewError("agy CLI is not on PATH") from None
         except subprocess.CalledProcessError as e:
             raise ReviewError(f"agy exited {e.returncode}", (e.stderr or e.stdout or "").strip()) from None
         except subprocess.TimeoutExpired:
             raise ReviewError(f"agy ran past {GEMINI_TIMEOUT_S} s") from None
-    return parse_agy_output(out), model
+    return parse_agy_output(out, "".join(errs)), model
 
 
 def post(
