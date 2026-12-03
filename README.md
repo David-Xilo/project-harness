@@ -64,8 +64,10 @@ one `SKILL.md` per skill, no scripts and no reference files, installed into ever
 on the machine by `./install.sh`. They are skills in your home folder, not skills saved
 to a claude.ai account, so a session sees them only if it started after the install, and
 in the Claude desktop app they show up in Code sessions; Cowork lists only the skills saved
-to the account. Each runs from a project's
-root folder and reads that project's `AGENTS.md` to learn where its plan, its items
+to the account. None of them is manual-only: in a claude.ai project thread the operator's
+`/kickoff` reaches the agent as a message, and only the agent can load the skill, so each
+description says instead that it runs only when the operator asks for it by name. Each
+runs from a project's root folder and reads that project's `AGENTS.md` to learn where its plan, its items
 waiting on the operator (the person the session works for), its decision log, its check
 and its git rules live; it names no project and keeps no files between runs.
 
