@@ -125,16 +125,16 @@ maps those roles to each harness in one place.
 - [shared/harness-lint.sh](shared/harness-lint.sh): enforces model- and harness-agnostic
   skills (no vendor model or tool names outside the adapter layer, no `$ARGUMENTS`, valid
   portable frontmatter, and manual-only disclosure in descriptions).
-- [shared/cross-review/](shared/cross-review/): one-command setup (`setup.sh <repo>`) for
-  automated cross-model pull request reviews (Claude ↔ Gemini, one round per ready PR,
-  read-only sandboxed execution, diff-line inline comments, stop labels preventing push
-  loops, and safe thread resolution).
+- [shared/cross-review/](shared/cross-review/): cross-model pull request reviews (Claude ↔
+  Gemini, one round per ready PR, read-only sandboxed execution, diff-line inline comments,
+  stop labels preventing push loops, and safe thread resolution) — either as a deployable
+  zero-repo-footprint watcher ([watch.py](shared/cross-review/watch.py) with systemd and
+  Docker deploy templates) or as a per-repo GitHub Actions workflow (`setup.sh <repo>`).
 - [shared/bootstrap-project.sh](shared/bootstrap-project.sh) and
   [shared/project-bootstrap.example.sh](shared/project-bootstrap.example.sh): general
-  per-project installer/checker that sets up `.scratch/.gitignore`, `doc-budget.sh`,
-  `hub-merge-gate.sh`, cross-model PR review, and `AGENTS.md` / `CLAUDE.md` checks in any
-  target repository (with optional `--with-submodules`, `--dry-run`, `--check`, and
-  `--verify-github`). Copy the example into the gitignored `local/` directory to keep
+  per-project installer/checker (`--local-only` installs into gitignored `.harness/` via
+  `.git/info/exclude` with zero tracked files; default mode installs guard scripts and
+  GitHub Actions workflow). Copy the example into the gitignored `local/` directory to keep
   machine-local per-project scripts out of git.
 - [scripts/check.sh](scripts/check.sh) and [evals/](evals/): the repository's zero-network
   verification gate (syntax, lint, structural validator, 14 unit/adversarial tests,

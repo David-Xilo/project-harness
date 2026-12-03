@@ -55,3 +55,36 @@ project-specific hard-line review checks (for example, financial precision or se
 prohibitions). In GitHub Actions, the workflow reads both `.github/cross-review.json` and
 `.github/cross-review-prompt.md` from the trusted base-branch checkout (`--config-dir tool`),
 never from the untrusted PR branch.
+
+## Deployable Watcher Mode (Zero Files in Target Repos, Laptop or Cloud Server)
+
+If you manage many repositories or submodules and want **zero workflow files, zero scripts,
+zero self-hosted Actions runners, and zero per-repo OAuth secrets** in your target repos,
+run [watch.py](watch.py) directly from `project-harness` (or in a cloud VM / container):
+
+1. Copy [watch.example.json](watch.example.json) to a gitignored config file (such as
+   `local/watch-repos.json` locally, or `/etc/cross-review/repos.json` on a server) and list
+   every repository and submodule with its base branch, optional `extra_rule_files`, and
+   optional `prompt` / `prompt_file`.
+2. Ensure the stop labels exist once across all configured repositories:
+   ```sh
+   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --ensure-labels
+   ```
+3. Preview or run one tick (makes **1 GitHub Search API request** across all listed repos,
+   shallow-fetches each candidate PR head into an ephemeral directory over HTTPS using `gh`
+   credentials, runs read-only `agy` for Claude PRs or read-only `claude` for Gemini PRs,
+   posts inline diff comments, and applies `cross-reviewed` / `cross-review-failed`):
+   ```sh
+   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --dry-run
+   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --once
+   ```
+4. **Deploy on a laptop (`systemd --user`, zero `sudo`) or Linux server (`systemd --system`):**
+   ```sh
+   ./shared/cross-review/deploy/install-systemd.sh --config /abs/path/to/watch-repos.json --user
+   # Or on a cloud Linux VM:
+   sudo ./shared/cross-review/deploy/install-systemd.sh \
+     --config /etc/cross-review/repos.json --env-file /etc/cross-review/env --system
+   ```
+5. **Deploy in a container:** build [deploy/Dockerfile](deploy/Dockerfile) and run
+   `watch.py --daemon` with `/config/watch-repos.json` mounted and `GH_TOKEN` + reviewer CLI
+   auth provided via environment variables.
