@@ -731,6 +731,170 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
                 mod.yaml = real_yaml
 
 
+class TestEnforceBranchProtection(unittest.TestCase):
+    script = str(ROOT / "shared/cross-review/enforce-branch-protection.sh")
+
+    def _run_with_stub_gh(self, state: dict, args: list[str]) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            state_file = td / "state.json"
+            log_file = td / "writes.jsonl"
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            stub = td / "gh"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"state = json.loads(Path({str(state_file)!r}).read_text())\n"
+                f"log = Path({str(log_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "assert args[0] == 'api', args\n"
+                "endpoint = args[1]\n"
+                "method = 'GET'\n"
+                "if '--method' in args:\n"
+                "    method = args[args.index('--method') + 1]\n"
+                "if method in ('PUT', 'POST'):\n"
+                "    body = json.loads(sys.stdin.read())\n"
+                "    with log.open('a') as f:\n"
+                "        f.write(json.dumps({'method': method, 'endpoint': endpoint, 'body': body}) + '\\n')\n"
+                "    print(json.dumps({'id': 99}))\n"
+                "    sys.exit(0)\n"
+                "resp = state.get(endpoint)\n"
+                "if resp is None:\n"
+                "    print(f'missing stub for {endpoint}', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "if isinstance(resp, dict) and 'rc' in resp:\n"
+                "    if resp.get('stdout'):\n"
+                "        print(resp['stdout'])\n"
+                "    if resp.get('stderr'):\n"
+                "        print(resp['stderr'], file=sys.stderr)\n"
+                "    sys.exit(resp['rc'])\n"
+                "print(json.dumps(resp))\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{td}:{env.get('PATH', '')}"
+            res = run(["bash", self.script, *args], env=env)
+            writes = (
+                [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+                if log_file.is_file()
+                else []
+            )
+            return res, writes
+
+    def test_403_distinguishes_free_plan_from_real_permission_error(self) -> None:
+        state = {
+            "repos/alice/free-priv/rulesets": {
+                "rc": 1,
+                "stdout": '{"message": "Upgrade to GitHub Pro or make this repository public to enable this feature.", "status": "403"}',
+                "stderr": "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)",
+            },
+            "repos/alice/bad-token/rulesets": {
+                "rc": 1,
+                "stdout": '{"message": "Resource not accessible by personal access token", "status": "403"}',
+                "stderr": "gh: Resource not accessible by personal access token (HTTP 403)",
+            },
+        }
+        r_free, _ = self._run_with_stub_gh(state, ["--repo", "alice/free-priv:development", "--check"])
+        self.assertEqual(r_free.returncode, 0, r_free.stdout + r_free.stderr)
+        self.assertIn("skipped_free_private=1", r_free.stdout)
+
+        r_bad, _ = self._run_with_stub_gh(state, ["--repo", "alice/bad-token:development", "--check"])
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("failed=1", r_bad.stdout)
+        self.assertIn("ERROR", r_bad.stderr)
+
+    def test_ref_matching_and_active_enforcement(self) -> None:
+        state = {
+            # Wrong ref despite matching ruleset name -> must FAIL --check
+            "repos/alice/wrong-ref/rulesets": [{"id": 1, "name": "development", "target": "branch"}],
+            "repos/alice/wrong-ref/rulesets/1": {
+                "id": 1,
+                "name": "development",
+                "target": "branch",
+                "enforcement": "active",
+                "conditions": {"ref_name": {"include": ["refs/heads/other"], "exclude": []}},
+                "rules": [{"type": "pull_request", "parameters": {"required_review_thread_resolution": True}}],
+            },
+            # Disabled ruleset -> must FAIL --check
+            "repos/alice/disabled/rulesets": [{"id": 2, "name": "development", "target": "branch"}],
+            "repos/alice/disabled/rulesets/2": {
+                "id": 2,
+                "name": "development",
+                "target": "branch",
+                "enforcement": "disabled",
+                "conditions": {"ref_name": {"include": ["refs/heads/development"], "exclude": []}},
+                "rules": [{"type": "pull_request", "parameters": {"required_review_thread_resolution": True}}],
+            },
+            # ~DEFAULT_BRANCH active ruleset -> must PASS --check
+            "repos/alice/defbranch/rulesets": [{"id": 3, "name": "protect", "target": "branch"}],
+            "repos/alice/defbranch/rulesets/3": {
+                "id": 3,
+                "name": "protect",
+                "target": "branch",
+                "enforcement": "active",
+                "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                "rules": [{"type": "pull_request", "parameters": {"required_review_thread_resolution": True}}],
+            },
+            "repos/alice/defbranch": {"default_branch": "development"},
+            # Glob include + exclude -> excluded branch must FAIL --check
+            "repos/alice/glob/rulesets": [{"id": 4, "name": "all", "target": "branch"}],
+            "repos/alice/glob/rulesets/4": {
+                "id": 4,
+                "name": "all",
+                "target": "branch",
+                "enforcement": "active",
+                "conditions": {"ref_name": {"include": ["refs/heads/*"], "exclude": ["refs/heads/development"]}},
+                "rules": [{"type": "pull_request", "parameters": {"required_review_thread_resolution": True}}],
+            },
+        }
+        r_wrong, _ = self._run_with_stub_gh(state, ["--repo", "alice/wrong-ref:development", "--check"])
+        self.assertEqual(r_wrong.returncode, 1)
+
+        r_dis, _ = self._run_with_stub_gh(state, ["--repo", "alice/disabled:development", "--check"])
+        self.assertEqual(r_dis.returncode, 1)
+        self.assertIn("inactive matching rulesets ignored", r_dis.stdout)
+
+        r_def, _ = self._run_with_stub_gh(state, ["--repo", "alice/defbranch:development", "--check"])
+        self.assertEqual(r_def.returncode, 0, r_def.stdout + r_def.stderr)
+
+        r_glob, _ = self._run_with_stub_gh(state, ["--repo", "alice/glob:development", "--check"])
+        self.assertEqual(r_glob.returncode, 1)
+
+    def test_direct_push_repo_not_locked_without_require_pr_flag(self) -> None:
+        state = {
+            "repos/alice/direct/rulesets": [{"id": 10, "name": "dev", "target": "branch"}],
+            "repos/alice/direct/rulesets/10": {
+                "id": 10,
+                "name": "dev",
+                "target": "branch",
+                "enforcement": "active",
+                "conditions": {"ref_name": {"include": ["refs/heads/development"], "exclude": []}},
+                "rules": [{"type": "deletion"}],
+                "bypass_actors": [],
+            },
+        }
+        # Default run must skip without mutating direct-push repo
+        r_safe, writes_safe = self._run_with_stub_gh(state, ["--repo", "alice/direct:development"])
+        self.assertEqual(r_safe.returncode, 0, r_safe.stdout + r_safe.stderr)
+        self.assertIn("skipped_no_pr=1", r_safe.stdout)
+        self.assertEqual(writes_safe, [])
+
+        # Opt-in --require-pr --bypass-admin --require-status-check updates ruleset preserving deletion
+        r_opt, writes_opt = self._run_with_stub_gh(
+            state,
+            ["--repo", "alice/direct:development", "--require-pr", "--bypass-admin", "--require-status-check"],
+        )
+        self.assertEqual(r_opt.returncode, 0, r_opt.stdout + r_opt.stderr)
+        self.assertEqual(len(writes_opt), 1)
+        body = writes_opt[0]["body"]
+        self.assertEqual(body["enforcement"], "active")
+        rtypes = {r["type"] for r in body["rules"]}
+        self.assertEqual(rtypes, {"deletion", "pull_request", "required_status_checks"})
+        self.assertEqual(body["bypass_actors"], [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}])
+
+
 class TestEvalHarnessOffline(unittest.TestCase):
     def test_triggers_mock_exact_and_zero_false_autoload(self) -> None:
         with tempfile.TemporaryDirectory() as td:
