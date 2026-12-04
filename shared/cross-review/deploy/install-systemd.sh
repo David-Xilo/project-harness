@@ -113,9 +113,11 @@ current_path="$PATH"
 
 user_line=""
 nnp_line=""
+private_tmp_line=""
 if [[ "$scope" == "system" ]]; then
   user_line="User=$run_as"
   nnp_line="NoNewPrivileges=true"
+  private_tmp_line="PrivateTmp=true"
 fi
 env_line=""
 if [[ -n "$env_file" ]]; then
@@ -138,7 +140,7 @@ ExecStart=$python_bin -I $watch_py --daemon --interval $interval --no-thread-syn
 TimeoutStopSec=1500
 Restart=always
 RestartSec=10
-PrivateTmp=true
+${private_tmp_line}
 ${nnp_line}
 
 [Install]
@@ -159,7 +161,7 @@ ${user_line}
 ${env_line}
 Environment="PATH=$current_path"
 ExecStart=$python_bin -I $watch_py --once --no-thread-sync --config $config_abs --work-dir $work_dir
-PrivateTmp=true
+${private_tmp_line}
 ${nnp_line}
 EOF
 )"
@@ -191,7 +193,7 @@ ${user_line}
 ${env_line}
 Environment="PATH=$current_path"
 ExecStart=$python_bin -I $watch_py --sync-thread-status --config $config_abs --work-dir $work_dir
-PrivateTmp=true
+${private_tmp_line}
 ${nnp_line}
 EOF
 )"
