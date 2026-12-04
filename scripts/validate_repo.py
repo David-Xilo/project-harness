@@ -294,7 +294,7 @@ def check_links_and_refs(desk_skills: set[str], desk_agents: set[str]) -> None:
     md_files = sorted(
         p
         for p in glob.glob("**/*.md", recursive=True)
-        if not p.startswith((".git/", ".scratch/", "evals/", "local/"))
+        if not p.startswith((".git/", ".scratch/", ".operator/", "evals/", "local/"))
     )
     for rel in md_files:
         raw = open(rel, encoding="utf-8").read()
@@ -362,11 +362,11 @@ def check_sources_tsv() -> None:
 
 
 def check_no_tracked_local_files() -> None:
-    """Refuse tracked files under local/ so machine-local project scripts can never be pushed."""
+    """Refuse tracked files under local/ or .operator/ so machine-local scripts can never be pushed."""
     if not os.path.exists(".git"):
         return
     res = subprocess.run(
-        ["git", "ls-files", "--", "local"],
+        ["git", "ls-files", "--", "local", ".operator"],
         capture_output=True,
         text=True,
         check=False,
@@ -376,7 +376,7 @@ def check_no_tracked_local_files() -> None:
     tracked = [line for line in res.stdout.splitlines() if line.strip()]
     if tracked:
         fail(
-            f"local/ must stay gitignored and untracked; found tracked file(s): {', '.join(tracked)}"
+            f"local/ and .operator/ must stay gitignored and untracked; found tracked file(s): {', '.join(tracked)}"
         )
 
 

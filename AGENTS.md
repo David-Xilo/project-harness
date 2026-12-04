@@ -16,10 +16,16 @@ guard scripts for coding agents.
   history, or push directly to `main`.
 - **Cross-model PR review:** Include `Author-model: claude` or `Author-model: gemini` on
   its own line in every PR body. Marking a PR ready triggers one read-only review from the
-  other model ([cross-review.yml](.github/workflows/cross-review.yml)) and labels it
-  `cross-reviewed`. Answer every finding once (fix or reply), resolve addressed threads
-  (`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the operator to
-  merge. Only the repository owner removes `cross-reviewed` or `cross-review-failed`.
+  other model (via [cross-review.yml](.github/workflows/cross-review.yml) or the local
+  [watch.py](shared/cross-review/watch.py) service, which can take up to 20 minutes even
+  when GitHub Actions does not run) and labels it `cross-reviewed`. Poll on a timer until
+  `cross-reviewed` or `cross-review-failed` appears, answer every finding once (fix or
+  reply), resolve addressed threads (`python3 -I scripts/crossreview.py resolve-threads <PR>`),
+  and stop for the operator to merge. Only the repository owner removes `cross-reviewed` or
+  `cross-review-failed`.
+- **Operator scripts:** Put multi-command, setup, or `sudo` steps for the operator in
+  gitignored `.operator/YYYY-MM-DD-<slug>.sh` at the main checkout root (splitting root
+  commands into `-sudo.sh`); commit reusable project tools in `scripts/` or `shared/`.
 - **Scratch files:** Put throwaway scripts, logs, and fixtures in `.scratch/<task>/` at
   the repository root; delete `.scratch/<task>/` once work is pushed.
 - **Protected paths (never auto-merge):** `AGENTS.md`, `.github/`, `scripts/check.sh`,

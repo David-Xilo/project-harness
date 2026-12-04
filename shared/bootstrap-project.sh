@@ -329,10 +329,11 @@ ensure_git_exclude_entries() {
 }
 
 
-ensure_scratch_gitignore() {
-  local repo="$1"
-  local dest="$repo/.scratch/.gitignore"
-  if [[ -L "$repo/.scratch" || -L "$dest" ]]; then
+ensure_ignored_dir() {
+  local repo="$1" rel_dir="$2"
+  local dir="$repo/$rel_dir"
+  local dest="$dir/.gitignore"
+  if [[ -L "$dir" || -L "$dest" ]]; then
     echo "refuse   $dest (symlink)" >&2
     failed=1
     return
@@ -354,7 +355,7 @@ ensure_scratch_gitignore() {
     fi
     return
   fi
-  mkdir -p "$repo/.scratch"
+  mkdir -p "$dir"
   printf '*\n' >"$dest"
   echo "wrote    $dest"
 }
@@ -385,6 +386,7 @@ Shared working rules: \`$working_rules_path\`.
 - **Parallelism & queue caps:** Keep written paths disjoint across parallel streams and list written paths on a \`Locks:\` line in each PR body; pause new waves when 3 or more open PRs wait on the operator.
 - **Git & PR rules:** Branch from \`$base\`, open pull requests against \`$base\`, write plain commit subjects with no \`Co-Authored-By:\` or session attribution trailers, and never force-push or rewrite published history.
 - **Cross-model PR review:** Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in every PR body. Answer every review finding once, resolve addressed threads (\`python3 -I scripts/crossreview.py resolve-threads <PR>\`), and stop for the operator to merge.
+- **Operator scripts:** Put multi-command, setup, or \`sudo\` steps for the operator in gitignored \`.operator/YYYY-MM-DD-<slug>.sh\` at the main checkout root (or the superproject's main checkout for a submodule, splitting root commands into \`-sudo.sh\`); commit reusable project tools in \`$sdir/\`.
 - **Scratch files:** Put throwaway scripts, logs, and fixtures in \`.scratch/<task>/\` at the repository root and delete them once work is pushed.
 EOF
         echo "wrote    $agents_file (starter contract — review and customize)"
@@ -522,7 +524,7 @@ else:
 }
 
 bootstrap_one_repo() {
-  local repo_arg="$1" explicit_base="$2" sdir="$3"
+  local repo_arg="$1" explicit_base="$2" sdir="$3" is_sub="${4:-0}"
   if [[ ! -d "$repo_arg" ]]; then
     echo "error: repository directory does not exist: $repo_arg" >&2
     failed=1
@@ -535,18 +537,28 @@ bootstrap_one_repo() {
     failed=1
     return
   fi
+  if [[ -n "$(git -C "$repo" rev-parse --show-superproject-working-tree 2>/dev/null || true)" ]]; then
+    is_sub=1
+  fi
 
   local base effective_sdir="$sdir"
   base="$(detect_base_branch "$repo" "$explicit_base")"
   if ((local_only)); then
     effective_sdir=".harness/scripts"
     echo "==> $repo (base: $base, mode: local-only -> $effective_sdir)"
-    ensure_git_exclude_entries "$repo" "/.harness/" "/.scratch/"
+    if ((is_sub)); then
+      ensure_git_exclude_entries "$repo" "/.harness/" "/.scratch/"
+    else
+      ensure_git_exclude_entries "$repo" "/.harness/" "/.scratch/" "/.operator/"
+    fi
   else
     echo "==> $repo (base: $base, scripts: $effective_sdir)"
   fi
 
-  ensure_scratch_gitignore "$repo"
+  ensure_ignored_dir "$repo" ".scratch"
+  if ((!is_sub)); then
+    ensure_ignored_dir "$repo" ".operator"
+  fi
 
   if ((enable_doc_budget)); then
     sync_file "$harness_root/shared/doc-budget.sh" "$repo/$effective_sdir/doc-budget.sh" 0755
@@ -642,7 +654,7 @@ if ((${#submodules[@]} > 0)); then
       fi
       validate_relpath "--submodule" "$sm_rel"
       validate_relpath "--submodule scripts dir" "$sm_sdir"
-      bootstrap_one_repo "$root_abs/$sm_rel" "$sm_base" "$sm_sdir"
+      bootstrap_one_repo "$root_abs/$sm_rel" "$sm_base" "$sm_sdir" 1
     done
   else
     echo "note     ${#submodules[@]} submodule(s) configured; pass --with-submodules to include them"

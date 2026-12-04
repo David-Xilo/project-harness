@@ -133,9 +133,10 @@ maps those roles to each harness in one place.
 - [shared/bootstrap-project.sh](shared/bootstrap-project.sh) and
   [shared/project-bootstrap.example.sh](shared/project-bootstrap.example.sh): general
   per-project installer/checker (`--local-only` installs into gitignored `.harness/` via
-  `.git/info/exclude` with zero tracked files; default mode installs guard scripts and
-  GitHub Actions workflow). Copy the example into the gitignored `local/` directory to keep
-  machine-local per-project scripts out of git.
+  `.git/info/exclude` with zero tracked files, alongside gitignored `.operator/` and
+  `.scratch/`; default mode installs guard scripts and GitHub Actions workflow). Copy the
+  example into the gitignored `local/` directory to keep machine-local per-project scripts
+  out of git.
 - [scripts/check.sh](scripts/check.sh) and [evals/](evals/): the repository's zero-network
   verification gate (syntax, lint, structural validator, 14 unit/adversarial tests,
   deterministic security red-team, plugin manifest validation, and `gitleaks`), plus the
