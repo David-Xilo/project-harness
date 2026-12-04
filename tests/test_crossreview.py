@@ -756,7 +756,9 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             def fake_gh(*args, **kwargs):
                 path = args[0]
                 if path.startswith("search/issues?"):
-                    return json.dumps(search_resp)
+                    if "-label%3Across-reviewed" in path:
+                        return json.dumps(search_resp)
+                    return json.dumps({"items": []})
                 if path == "repos/alice/app/pulls/10":
                     return json.dumps(live_pr)
                 raise AssertionError(f"unexpected gh call: {args}")
@@ -767,6 +769,50 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             self.assertEqual(summary["candidates"], 1)
             self.assertEqual(summary["reviewed"], 1)
             self.assertEqual(summary["results"][0]["reviewer"], "gemini")
+
+            # Thread status syncing posts failure on unresolved, skips duplicate via cache,
+            # and flips to success once all threads are resolved.
+            status_posts = []
+            thread_state = {
+                "nodes": [
+                    {"id": "T1", "isResolved": False, "path": "a.py", "line": 3, "comments": {"totalCount": 1, "nodes": [{"author": {"login": "alice"}}]}},
+                    {"id": "T2", "isResolved": True, "path": "b.py", "line": 4, "comments": {"totalCount": 2, "nodes": [{"author": {"login": "alice"}}, {"author": {"login": "alice"}}]}},
+                ]
+            }
+
+            def fake_status_gh(*args, **kwargs):
+                path = args[0]
+                if path.startswith("search/issues?"):
+                    return json.dumps({"items": [{"number": 10, "repository_url": "https://api.github.com/repos/alice/app"}]})
+                if path == "graphql":
+                    return json.dumps({
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "headRefOid": "b" * 40,
+                                    "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": thread_state["nodes"]},
+                                }
+                            }
+                        }
+                    })
+                if path == f"repos/alice/app/statuses/{'b' * 40}":
+                    status_posts.append(args)
+                    return "{}"
+                raise AssertionError(f"unexpected gh call: {args}")
+
+            work_dir = root / "work-status"
+            with mock.patch.object(watch.cr, "gh", side_effect=fake_status_gh), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(watch.sync_open_pr_thread_statuses(cfg, work_dir), 1)
+                # Second call with unchanged state hits cache -> 0 new posts
+                self.assertEqual(watch.sync_open_pr_thread_statuses(cfg, work_dir), 0)
+                # Resolve T1 -> flips to success
+                thread_state["nodes"][0]["isResolved"] = True
+                self.assertEqual(watch.sync_open_pr_thread_statuses(cfg, work_dir), 1)
+            self.assertEqual(len(status_posts), 2)
+            self.assertIn("state=failure", status_posts[0])
+            self.assertIn("description=1 unresolved review thread", status_posts[0])
+            self.assertIn("state=success", status_posts[1])
+            self.assertIn("description=All review threads resolved", status_posts[1])
 
             # Systemd installer dry-run renders clean unit & timer
             r_sd = subprocess.run(

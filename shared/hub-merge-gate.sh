@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Deterministic eligibility and safety gate for autonomous Hub merges.
-# Checks PR metadata, protected paths, diff size, operator-action markers, and
-# (when --repo-dir is given) git ancestry and clean worktree HEAD before any
-# check script runs or gh pr merge is invoked.
+# Checks PR metadata, unresolved review threads, protected paths, diff size,
+# operator-action markers, and (when --repo-dir is given) git ancestry and clean
+# worktree HEAD before any check script runs or gh pr merge is invoked.
 #
 # Usage:
 #   hub-merge-gate.sh [--pr-json <file>] [--repo-dir <dir>] [--base <branch>]
@@ -80,6 +80,31 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+live_unresolved_checked=0
+live_unresolved_count=0
+live_unresolved_error=0
+
+query_live_unresolved_threads() {
+  local nwo owner name raw
+  if [[ -n "$repo_dir" ]]; then
+    nwo="$(cd "$repo_dir" && gh repo view --json nameWithOwner --jq '.nameWithOwner')" || return 1
+  else
+    nwo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner')" || return 1
+  fi
+  [[ "$nwo" == */* ]] || return 1
+  owner="${nwo%%/*}"
+  name="${nwo#*/}"
+  raw="$(
+    gh api graphql --paginate \
+      -f owner="$owner" \
+      -f name="$name" \
+      -F number="$pr_number" \
+      -f query='query($owner:String!,$name:String!,$number:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor}nodes{isResolved}}}}}' \
+      --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length'
+  )" || return 1
+  printf '%s\n' "$raw" | awk '{s += $1} END {print s + 0}'
+}
+
 if [[ -n "$pr_json" ]]; then
   [[ -f "$pr_json" ]] || { echo "error: missing --pr-json file: $pr_json" >&2; exit 2; }
   payload="$(cat "$pr_json")"
@@ -96,6 +121,10 @@ else
     if [[ -z "$base_branch" ]]; then
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
+  fi
+  live_unresolved_checked=1
+  if ! live_unresolved_count="$(query_live_unresolved_threads 2>/dev/null)"; then
+    live_unresolved_error=1
   fi
 fi
 
@@ -169,6 +198,28 @@ done < <(printf '%s' "$payload" | jq -r '(.files // [])[] | if type == "string" 
 
 if ((file_count == 0)); then
   reject "PR lists zero changed files"
+fi
+
+# Reject PRs with unresolved review comments (live GraphQL check or offline payload fields).
+if ((live_unresolved_checked)); then
+  if ((live_unresolved_error)); then
+    reject "could not verify unresolved review threads via GitHub GraphQL"
+  elif ((live_unresolved_count > 0)); then
+    reject "PR has $live_unresolved_count unresolved review thread(s)"
+  fi
+else
+  unresolved_threads="$(printf '%s' "$payload" | jq -r '
+    if (.unresolvedReviewThreads | type) == "number" then
+      .unresolvedReviewThreads
+    elif (.reviewThreads | type) == "array" then
+      [.reviewThreads[] | select(.isResolved == false)] | length
+    else
+      0
+    end
+  ')"
+  if ((unresolved_threads > 0)); then
+    reject "PR has $unresolved_threads unresolved review thread(s)"
+  fi
 fi
 
 # Reject PR bodies that explicitly leave work or unrun checks to the operator.

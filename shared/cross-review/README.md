@@ -88,3 +88,18 @@ run [watch.py](watch.py) directly from `project-harness` (or in a cloud VM / con
 5. **Deploy in a container:** build [deploy/Dockerfile](deploy/Dockerfile) and run
    `watch.py --daemon` with `/config/watch-repos.json` mounted and `GH_TOKEN` + reviewer CLI
    auth provided via environment variables.
+
+## Blocking Merges with Unresolved Review Threads
+
+- **Commit status on all repos (public & private, free):** `watch.py` and `resolve-threads`
+  maintain a `cross-review/threads` GitHub commit status (`failure` while any review thread
+  is unresolved, automatically flipping to `success` once all threads are resolved).
+- **Agent/hub merge gate (`shared/hub-merge-gate.sh`):** queries live GraphQL `reviewThreads`
+  (or offline `unresolvedReviewThreads` / `reviewThreads` in `--pr-json`) and rejects any PR
+  with unresolved comments.
+- **Native GitHub Rulesets (`enforce-branch-protection.sh`):** enables
+  `required_review_thread_resolution: true` (preserving existing rules) on every eligible
+  repository (public repos on GitHub Free, and all private repos on GitHub Pro):
+  ```sh
+  ./shared/cross-review/enforce-branch-protection.sh --config local/watch-repos.json
+  ```

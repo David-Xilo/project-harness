@@ -381,6 +381,23 @@ class TestHubMergeGate(unittest.TestCase):
         self.assertEqual(r_op.returncode, 1)
         self.assertIn("unrun checks", r_op.stdout)
 
+        p_unres_num = self._valid_payload()
+        p_unres_num["unresolvedReviewThreads"] = 2
+        r_unres_num = self._run_gate(p_unres_num, ["--skip-git"])
+        self.assertEqual(r_unres_num.returncode, 1)
+        self.assertIn("2 unresolved review thread", r_unres_num.stdout)
+
+        p_unres_arr = self._valid_payload()
+        p_unres_arr["reviewThreads"] = [{"isResolved": True}, {"isResolved": False}]
+        r_unres_arr = self._run_gate(p_unres_arr, ["--skip-git"])
+        self.assertEqual(r_unres_arr.returncode, 1)
+        self.assertIn("1 unresolved review thread", r_unres_arr.stdout)
+
+        p_res_arr = self._valid_payload()
+        p_res_arr["reviewThreads"] = [{"isResolved": True}]
+        r_res_arr = self._run_gate(p_res_arr, ["--skip-git"])
+        self.assertEqual(r_res_arr.returncode, 0, r_res_arr.stdout)
+
     def test_git_worktree_ancestry_and_dirty_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)

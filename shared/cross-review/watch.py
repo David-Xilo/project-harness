@@ -210,6 +210,93 @@ def discover_candidate_prs(
     return candidates
 
 
+def discover_reviewed_open_prs(
+    cfg: WatchConfig, *, only_repo: str | None = None
+) -> list[tuple[RepoTarget, int]]:
+    """Find open `cross-reviewed` PRs by `cfg.owner` across configured repos in 1 query."""
+    by_slug = cfg.by_slug()
+    if only_repo:
+        target = by_slug.get(only_repo.lower())
+        if target is None:
+            raise ValueError(f"--repo {only_repo!r} is not listed in config")
+        by_slug = {only_repo.lower(): target}
+        query = f"is:pr is:open repo:{target.repo} author:{cfg.owner} label:{cr.LABEL}"
+    else:
+        query = f"is:pr is:open author:{cfg.owner} label:{cr.LABEL}"
+
+    encoded = urllib.parse.quote(query, safe="")
+    raw = cr.gh(f"search/issues?q={encoded}&sort=updated&order=desc&per_page=100")
+    data = json.loads(raw)
+    found: list[tuple[RepoTarget, int]] = []
+    for item in data.get("items") or []:
+        slug = _slug_from_repository_url(str(item.get("repository_url") or ""))
+        target = by_slug.get(slug.lower())
+        if target is None:
+            continue
+        number = item.get("number")
+        if isinstance(number, int) and number > 0:
+            found.append((target, number))
+    return found
+
+
+def _load_thread_cache(work_dir: Path) -> dict[str, list[str]]:
+    path = work_dir / "thread-status-cache.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_thread_cache(work_dir: Path, cache: dict[str, list[str]]) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    # Keep bounded to the most recent 500 keys.
+    if len(cache) > 500:
+        keys = list(cache.keys())[-500:]
+        cache = {k: cache[k] for k in keys}
+    tmp = work_dir / "thread-status-cache.json.tmp"
+    dst = work_dir / "thread-status-cache.json"
+    tmp.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(dst)
+
+
+def sync_open_pr_thread_statuses(
+    cfg: WatchConfig,
+    work_dir: Path,
+    *,
+    only_repo: str | None = None,
+    dry_run: bool = False,
+) -> int:
+    """Sync `cross-review/threads` commit status for all open `cross-reviewed` PRs."""
+    prs = discover_reviewed_open_prs(cfg, only_repo=only_repo)
+    if not prs:
+        return 0
+    cache = _load_thread_cache(work_dir)
+    updated = 0
+    for target, pr_num in prs:
+        try:
+            state, desc, unresolved, changed = cr.sync_thread_status(
+                pr_num,
+                repo_slug=target.repo,
+                cache=cache,
+                dry_run=dry_run,
+            )
+            if changed:
+                prefix = "would set" if dry_run else "set"
+                log(
+                    f"{target.repo}#{pr_num}: {prefix} {cr.THREAD_STATUS_CONTEXT}={state} "
+                    f"({desc}; unresolved={unresolved})"
+                )
+                updated += 1
+        except Exception as exc:  # noqa: BLE001
+            log(f"{target.repo}#{pr_num}: thread status sync error: {exc}", err=True)
+    if updated and not dry_run:
+        _save_thread_cache(work_dir, cache)
+    return updated
+
+
 def clone_pr_head(repo_slug: str, pr_number: int, dest: Path) -> None:
     """Shallow-fetch only `refs/pull/<pr_number>/head` over HTTPS using `gh` credentials."""
     dest.mkdir(parents=True, exist_ok=True)
@@ -283,6 +370,9 @@ def run_tick(
     summary["candidates"] = len(candidates)
     if not candidates:
         log(f"tick: 0 unreviewed ready PRs across {len(cfg.repos)} configured repo(s)")
+        summary["thread_statuses_updated"] = sync_open_pr_thread_statuses(
+            cfg, work_dir, only_repo=only_repo, dry_run=dry_run
+        )
         summary["duration_s"] = round(time.monotonic() - started, 2)
         if not dry_run:
             _write_status(work_dir, summary)
@@ -384,6 +474,9 @@ def run_tick(
         finally:
             shutil.rmtree(tmp_checkout, ignore_errors=True)
 
+    summary["thread_statuses_updated"] = sync_open_pr_thread_statuses(
+        cfg, work_dir, only_repo=only_repo, dry_run=dry_run
+    )
     summary["duration_s"] = round(time.monotonic() - started, 2)
     if not dry_run:
         _write_status(work_dir, summary)
@@ -418,6 +511,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--ensure-labels",
         action="store_true",
         help="Create cross-reviewed and cross-review-failed labels on all configured repos",
+    )
+    mode.add_argument(
+        "--sync-thread-status",
+        action="store_true",
+        help="Only sync cross-review/threads commit statuses on open cross-reviewed PRs",
     )
     p.add_argument(
         "--interval",
@@ -468,6 +566,14 @@ def main(argv: list[str]) -> int:
 
     work_dir = Path(args.work_dir) if args.work_dir else default_work_dir()
     only_repo = args.repo.strip() or None
+
+    if args.sync_thread_status:
+        try:
+            with watcher_lock(work_dir):
+                sync_open_pr_thread_statuses(cfg, work_dir, only_repo=only_repo, dry_run=args.dry_run)
+        except cr.LockBusyError:
+            log("sync skipped: another watcher tick is still running")
+        return 0
 
     if args.daemon:
         if args.interval < 10:
