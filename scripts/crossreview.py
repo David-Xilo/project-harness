@@ -100,11 +100,26 @@ AGY_READONLY_SETTINGS = {
 }
 
 BOT_REVIEWERS = frozenset({"github-actions", "github-actions[bot]", "claude", "claude[bot]"})
+THREAD_STATUS_CONTEXT = "cross-review/threads"
 
 _THREADS_QUERY = """
-query($owner: String!, $name: String!, $number: Int!, $after: String) {
+query($owner: String!, $name: String!, $number: Int!, $statusContext: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      headRefOid
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            status {
+              context(name: $statusContext) {
+                state
+                description
+              }
+            }
+          }
+        }
+      }
       reviewThreads(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -1151,6 +1166,13 @@ def review_pr(
             post(number, payload, fallback, live_sha=live["head"]["sha"], repo_slug=rslug)
             if apply_labels:
                 apply_stop_label(number, repo_slug=rslug, success=True)
+                try:
+                    sync_thread_status(number, repo_slug=rslug)
+                except Exception as st_err:  # noqa: BLE001
+                    print(
+                        f"#{number}: failed to sync {THREAD_STATUS_CONTEXT} status: {st_err!r}",
+                        file=sys.stderr,
+                    )
             _write_output("outcome", "reviewed")
             print(f"#{number}: reviewed with {model}, {len(answer['findings'])} findings")
             return 0
@@ -1204,24 +1226,105 @@ def thread_has_reply(thread: dict) -> bool:
     return True
 
 
-def review_threads(number: int, *, repo_slug: str | None = None) -> list[dict]:
+def review_threads_state(
+    number: int, *, repo_slug: str | None = None
+) -> tuple[list[dict], str, tuple[str, str] | None]:
     owner, name = (repo_slug or repo()).split("/", 1)
     threads: list[dict] = []
+    head_sha = ""
+    live_status: tuple[str, str] | None = None
     cursor: str | None = None
     while True:
-        args = ["-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"]
+        args = [
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"name={name}",
+            "-F",
+            f"number={number}",
+            "-f",
+            f"statusContext={THREAD_STATUS_CONTEXT}",
+        ]
         if cursor is not None:
             args += ["-f", f"after={cursor}"]
         data = _graphql(_THREADS_QUERY, *args)
         pr_node = (data.get("repository") or {}).get("pullRequest")
         if pr_node is None:
             raise RuntimeError(f"pull request #{number} not found in {owner}/{name}")
+        if not head_sha and pr_node.get("headRefOid"):
+            head_sha = str(pr_node["headRefOid"])
+        if live_status is None:
+            commit_nodes = (pr_node.get("commits") or {}).get("nodes") or []
+            if commit_nodes:
+                commit = (commit_nodes[0] or {}).get("commit") or {}
+                commit_oid = str(commit.get("oid") or "")
+                if not commit_oid or not head_sha or commit_oid == head_sha:
+                    ctx = (commit.get("status") or {}).get("context")
+                    if isinstance(ctx, dict) and ctx.get("state"):
+                        live_status = (str(ctx["state"]).lower(), str(ctx.get("description") or ""))
         conn = pr_node["reviewThreads"]
         threads.extend(conn.get("nodes") or [])
         page_info = conn.get("pageInfo") or {}
         if not page_info.get("hasNextPage"):
-            return threads
+            return threads, head_sha, live_status
         cursor = page_info.get("endCursor")
+
+
+def review_threads_and_head(number: int, *, repo_slug: str | None = None) -> tuple[list[dict], str]:
+    threads, head_sha, _ = review_threads_state(number, repo_slug=repo_slug)
+    return threads, head_sha
+
+
+def review_threads(number: int, *, repo_slug: str | None = None) -> list[dict]:
+    threads, _, _ = review_threads_state(number, repo_slug=repo_slug)
+    return threads
+
+
+def post_thread_status(repo_slug: str, sha: str, unresolved: int) -> tuple[str, str]:
+    """Post `cross-review/threads` commit status (works on both public and private GitHub repos)."""
+    if unresolved > 0:
+        state = "failure"
+        desc = f"{unresolved} unresolved review thread{'s' if unresolved != 1 else ''}"
+    else:
+        state = "success"
+        desc = "All review threads resolved"
+    gh(
+        f"repos/{repo_slug}/statuses/{sha}",
+        "--method",
+        "POST",
+        "-f",
+        f"state={state}",
+        "-f",
+        f"context={THREAD_STATUS_CONTEXT}",
+        "-f",
+        f"description={desc}",
+    )
+    return state, desc
+
+
+def sync_thread_status(
+    number: int,
+    *,
+    repo_slug: str | None = None,
+    dry_run: bool = False,
+) -> tuple[str, str, int, bool]:
+    """Sync `cross-review/threads` status for PR `number` against live GitHub thread & status state."""
+    rslug = repo_slug or repo()
+    threads, head_sha, live_status = review_threads_state(number, repo_slug=rslug)
+    unresolved = sum(1 for t in threads if not t.get("isResolved"))
+    if not head_sha:
+        return "skipped", "", unresolved, False
+    state = "failure" if unresolved > 0 else "success"
+    desc = (
+        f"{unresolved} unresolved review thread{'s' if unresolved != 1 else ''}"
+        if unresolved > 0
+        else "All review threads resolved"
+    )
+    if live_status == (state, desc):
+        return state, desc, unresolved, False
+    if not dry_run:
+        post_thread_status(rslug, head_sha, unresolved)
+    return state, desc, unresolved, True
 
 
 def _thread_where(thread: dict) -> str:
@@ -1238,7 +1341,8 @@ def resolve_threads(
     repo_slug: str | None = None,
 ) -> int:
     """Resolve addressed PR review threads on GitHub (never resolves unanswered comments)."""
-    threads = review_threads(number, repo_slug=repo_slug)
+    rslug = repo_slug or repo()
+    threads, head_sha, live_status = review_threads_state(number, repo_slug=rslug)
     by_id = {t["id"]: t for t in threads}
     if thread_ids:
         requested = list(dict.fromkeys(thread_ids))
@@ -1274,6 +1378,25 @@ def resolve_threads(
             return 1
         print(f"#{number}: resolved {tid} ({where})")
         resolved += 1
+    if not dry_run and head_sha:
+        try:
+            if resolved:
+                sync_thread_status(number, repo_slug=rslug)
+            else:
+                unresolved = sum(1 for t in threads if not t.get("isResolved"))
+                expected_state = "failure" if unresolved > 0 else "success"
+                expected_desc = (
+                    f"{unresolved} unresolved review thread{'s' if unresolved != 1 else ''}"
+                    if unresolved > 0
+                    else "All review threads resolved"
+                )
+                if live_status != (expected_state, expected_desc):
+                    post_thread_status(rslug, head_sha, unresolved)
+        except Exception as st_err:  # noqa: BLE001
+            print(
+                f"#{number}: failed to update {THREAD_STATUS_CONTEXT} status: {st_err!r}",
+                file=sys.stderr,
+            )
     if not selected:
         print(f"#{number}: no unresolved review threads")
     elif not resolved and not thread_ids:

@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -48,6 +49,7 @@ def _load_crossreview():
 cr = _load_crossreview()
 
 DEFAULT_INTERVAL_S = 60
+DEFAULT_THREAD_SYNC_INTERVAL_S = 30
 DEFAULT_MAX_REVIEWS_PER_TICK = 4
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -210,6 +212,65 @@ def discover_candidate_prs(
     return candidates
 
 
+def discover_reviewed_open_prs(
+    cfg: WatchConfig, *, only_repo: str | None = None
+) -> list[tuple[RepoTarget, int]]:
+    """Find open `cross-reviewed` PRs by `cfg.owner` across configured repos in 1 query."""
+    by_slug = cfg.by_slug()
+    if only_repo:
+        target = by_slug.get(only_repo.lower())
+        if target is None:
+            raise ValueError(f"--repo {only_repo!r} is not listed in config")
+        by_slug = {only_repo.lower(): target}
+        query = f"is:pr is:open repo:{target.repo} author:{cfg.owner} label:{cr.LABEL}"
+    else:
+        query = f"is:pr is:open author:{cfg.owner} label:{cr.LABEL}"
+
+    encoded = urllib.parse.quote(query, safe="")
+    raw = cr.gh(f"search/issues?q={encoded}&sort=updated&order=desc&per_page=100")
+    data = json.loads(raw)
+    found: list[tuple[RepoTarget, int]] = []
+    for item in data.get("items") or []:
+        slug = _slug_from_repository_url(str(item.get("repository_url") or ""))
+        target = by_slug.get(slug.lower())
+        if target is None:
+            continue
+        number = item.get("number")
+        if isinstance(number, int) and number > 0:
+            found.append((target, number))
+    return found
+
+
+def sync_open_pr_thread_statuses(
+    cfg: WatchConfig,
+    *,
+    only_repo: str | None = None,
+    dry_run: bool = False,
+) -> int:
+    """Sync `cross-review/threads` commit status for all open `cross-reviewed` PRs."""
+    prs = discover_reviewed_open_prs(cfg, only_repo=only_repo)
+    if not prs:
+        return 0
+    updated = 0
+    for target, pr_num in prs:
+        try:
+            state, desc, unresolved, changed = cr.sync_thread_status(
+                pr_num,
+                repo_slug=target.repo,
+                dry_run=dry_run,
+            )
+            if changed:
+                prefix = "would set" if dry_run else "set"
+                log(
+                    f"{target.repo}#{pr_num}: {prefix} {cr.THREAD_STATUS_CONTEXT}={state} "
+                    f"({desc}; unresolved={unresolved})"
+                )
+                updated += 1
+        except Exception as exc:  # noqa: BLE001
+            log(f"{target.repo}#{pr_num}: thread status sync error: {exc}", err=True)
+    return updated
+
+
 def clone_pr_head(repo_slug: str, pr_number: int, dest: Path) -> None:
     """Shallow-fetch only `refs/pull/<pr_number>/head` over HTTPS using `gh` credentials."""
     dest.mkdir(parents=True, exist_ok=True)
@@ -239,14 +300,14 @@ def clone_pr_head(repo_slug: str, pr_number: int, dest: Path) -> None:
 
 
 @contextlib.contextmanager
-def watcher_lock(work_dir: Path):
+def watcher_lock(work_dir: Path, lock_name: str = "watch.lock"):
     work_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = work_dir / "watch.lock"
+    lock_path = work_dir / lock_name
     with open(lock_path, "w", encoding="utf-8") as f:
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise cr.LockBusyError("another cross-review watch tick is already running") from None
+            raise cr.LockBusyError(f"another process holds {lock_name}") from None
         try:
             yield
         finally:
@@ -267,6 +328,7 @@ def run_tick(
     *,
     only_repo: str | None = None,
     dry_run: bool = False,
+    sync_threads: bool = True,
 ) -> dict[str, Any]:
     """Run one discovery + review tick. Returns structured summary dict."""
     started = time.monotonic()
@@ -276,114 +338,128 @@ def run_tick(
         "reviewed": 0,
         "skipped": 0,
         "failed": 0,
+        "thread_statuses_updated": 0,
         "dry_run": dry_run,
         "results": [],
     }
+
+    def _run_thread_sync() -> int:
+        try:
+            with watcher_lock(work_dir, "thread-sync.lock"):
+                return sync_open_pr_thread_statuses(cfg, only_repo=only_repo, dry_run=dry_run)
+        except cr.LockBusyError:
+            log("tick: skipped thread status sync (another sync holds thread-sync.lock)")
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            log(f"tick: thread status sync error: {exc}", err=True)
+            summary["thread_status_sync_error"] = str(exc)
+            return 0
+
     candidates = discover_candidate_prs(cfg, only_repo=only_repo)
     summary["candidates"] = len(candidates)
     if not candidates:
         log(f"tick: 0 unreviewed ready PRs across {len(cfg.repos)} configured repo(s)")
-        summary["duration_s"] = round(time.monotonic() - started, 2)
-        if not dry_run:
-            _write_status(work_dir, summary)
-        return summary
+    else:
+        if sync_threads:
+            summary["thread_statuses_updated"] += _run_thread_sync()
+        locks_dir = work_dir / "locks"
+        checkouts_dir = work_dir / "checkouts"
+        checkouts_dir.mkdir(parents=True, exist_ok=True)
 
-    locks_dir = work_dir / "locks"
-    checkouts_dir = work_dir / "checkouts"
-    checkouts_dir.mkdir(parents=True, exist_ok=True)
+        reviewed_this_tick = 0
+        for target, pr_num in candidates:
+            if reviewed_this_tick >= cfg.max_reviews_per_tick:
+                log(f"tick: reached max_reviews_per_tick={cfg.max_reviews_per_tick}; deferring remaining PRs")
+                break
 
-    reviewed_this_tick = 0
-    for target, pr_num in candidates:
-        if reviewed_this_tick >= cfg.max_reviews_per_tick:
-            log(f"tick: reached max_reviews_per_tick={cfg.max_reviews_per_tick}; deferring remaining PRs")
-            break
+            # Quick live pre-route before paying clone cost (handles base-branch mismatch,
+            # missing Author-model, or labels applied since Search index updated).
+            try:
+                live_pr = json.loads(cr.fetch(f"repos/{target.repo}/pulls/{pr_num}"))
+            except Exception as exc:  # noqa: BLE001
+                log(f"{target.repo}#{pr_num}: failed to fetch live PR: {exc}", err=True)
+                summary["failed"] += 1
+                summary["results"].append({"repo": target.repo, "pr": pr_num, "status": "fetch_error"})
+                continue
 
-        # Quick live pre-route before paying clone cost (handles base-branch mismatch,
-        # missing Author-model, or labels applied since Search index updated).
-        try:
-            live_pr = json.loads(cr.fetch(f"repos/{target.repo}/pulls/{pr_num}"))
-        except Exception as exc:  # noqa: BLE001
-            log(f"{target.repo}#{pr_num}: failed to fetch live PR: {exc}", err=True)
-            summary["failed"] += 1
-            summary["results"].append({"repo": target.repo, "pr": pr_num, "status": "fetch_error"})
-            continue
-
-        reviewer, reason = cr.route(
-            live_pr,
-            base=target.base,
-            review_map=target.review_map,
-            allow_failed=False,
-            expected_owner=cfg.owner,
-        )
-        if reviewer not in ("gemini", "claude"):
-            log(f"{target.repo}#{pr_num}: skip ({reason})")
-            summary["skipped"] += 1
-            summary["results"].append(
-                {"repo": target.repo, "pr": pr_num, "status": "skipped", "reason": reason}
-            )
-            continue
-
-        if dry_run:
-            model_name = (
-                cr.selected_claude_model(override=target.claude_model)
-                if reviewer == "claude"
-                else cr.selected_gemini_model(override=target.gemini_model)
-            )
-            log(f"{target.repo}#{pr_num}: would review via {reviewer} ({model_name}; {reason})")
-            summary["reviewed"] += 1
-            summary["results"].append(
-                {"repo": target.repo, "pr": pr_num, "status": "would_review", "reviewer": reviewer}
-            )
-            reviewed_this_tick += 1
-            continue
-
-        pr_start = time.monotonic()
-        safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", target.repo)
-        tmp_checkout = Path(
-            tempfile.mkdtemp(prefix=f"{safe_slug}-pr-{pr_num}-", dir=str(checkouts_dir))
-        )
-        try:
-            log(f"{target.repo}#{pr_num}: cloning PR head for {reviewer} review ({reason})")
-            clone_pr_head(target.repo, pr_num, tmp_checkout)
-            code = cr.review_pr(
-                pr_num,
-                tmp_checkout,
+            reviewer, reason = cr.route(
+                live_pr,
                 base=target.base,
-                config_dir=tmp_checkout,
-                dry_run=False,
-                reviewer_mode="auto",
-                repo_slug=target.repo,
+                review_map=target.review_map,
+                allow_failed=False,
                 expected_owner=cfg.owner,
-                apply_labels=True,
-                extra_rule_files=list(target.extra_rule_files),
-                extra_prompt_text=target.prompt_text,
-                claude_model=target.claude_model,
-                claude_effort=target.claude_effort,
-                gemini_model=target.gemini_model,
-                review_map_override=target.review_map,
-                lock_dir=locks_dir,
             )
-            elapsed = round(time.monotonic() - pr_start, 1)
-            if code == 0:
-                log(f"{target.repo}#{pr_num}: done via {reviewer} in {elapsed}s")
+            if reviewer not in ("gemini", "claude"):
+                log(f"{target.repo}#{pr_num}: skip ({reason})")
+                summary["skipped"] += 1
+                summary["results"].append(
+                    {"repo": target.repo, "pr": pr_num, "status": "skipped", "reason": reason}
+                )
+                continue
+
+            if dry_run:
+                model_name = (
+                    cr.selected_claude_model(override=target.claude_model)
+                    if reviewer == "claude"
+                    else cr.selected_gemini_model(override=target.gemini_model)
+                )
+                log(f"{target.repo}#{pr_num}: would review via {reviewer} ({model_name}; {reason})")
                 summary["reviewed"] += 1
                 summary["results"].append(
-                    {"repo": target.repo, "pr": pr_num, "status": "reviewed", "reviewer": reviewer, "duration_s": elapsed}
+                    {"repo": target.repo, "pr": pr_num, "status": "would_review", "reviewer": reviewer}
                 )
-            else:
-                log(f"{target.repo}#{pr_num}: review failed via {reviewer} in {elapsed}s", err=True)
-                summary["failed"] += 1
-                summary["results"].append(
-                    {"repo": target.repo, "pr": pr_num, "status": "failed", "reviewer": reviewer, "duration_s": elapsed}
-                )
-            reviewed_this_tick += 1
-        except Exception as exc:  # noqa: BLE001
-            log(f"{target.repo}#{pr_num}: clone/review error: {exc}", err=True)
-            summary["failed"] += 1
-            summary["results"].append({"repo": target.repo, "pr": pr_num, "status": "error"})
-        finally:
-            shutil.rmtree(tmp_checkout, ignore_errors=True)
+                reviewed_this_tick += 1
+                continue
 
+            pr_start = time.monotonic()
+            safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", target.repo)
+            tmp_checkout = Path(
+                tempfile.mkdtemp(prefix=f"{safe_slug}-pr-{pr_num}-", dir=str(checkouts_dir))
+            )
+            try:
+                log(f"{target.repo}#{pr_num}: cloning PR head for {reviewer} review ({reason})")
+                clone_pr_head(target.repo, pr_num, tmp_checkout)
+                code = cr.review_pr(
+                    pr_num,
+                    tmp_checkout,
+                    base=target.base,
+                    config_dir=tmp_checkout,
+                    dry_run=False,
+                    reviewer_mode="auto",
+                    repo_slug=target.repo,
+                    expected_owner=cfg.owner,
+                    apply_labels=True,
+                    extra_rule_files=list(target.extra_rule_files),
+                    extra_prompt_text=target.prompt_text,
+                    claude_model=target.claude_model,
+                    claude_effort=target.claude_effort,
+                    gemini_model=target.gemini_model,
+                    review_map_override=target.review_map,
+                    lock_dir=locks_dir,
+                )
+                elapsed = round(time.monotonic() - pr_start, 1)
+                if code == 0:
+                    log(f"{target.repo}#{pr_num}: done via {reviewer} in {elapsed}s")
+                    summary["reviewed"] += 1
+                    summary["results"].append(
+                        {"repo": target.repo, "pr": pr_num, "status": "reviewed", "reviewer": reviewer, "duration_s": elapsed}
+                    )
+                else:
+                    log(f"{target.repo}#{pr_num}: review failed via {reviewer} in {elapsed}s", err=True)
+                    summary["failed"] += 1
+                    summary["results"].append(
+                        {"repo": target.repo, "pr": pr_num, "status": "failed", "reviewer": reviewer, "duration_s": elapsed}
+                    )
+                reviewed_this_tick += 1
+            except Exception as exc:  # noqa: BLE001
+                log(f"{target.repo}#{pr_num}: clone/review error: {exc}", err=True)
+                summary["failed"] += 1
+                summary["results"].append({"repo": target.repo, "pr": pr_num, "status": "error"})
+            finally:
+                shutil.rmtree(tmp_checkout, ignore_errors=True)
+
+    if sync_threads:
+        summary["thread_statuses_updated"] += _run_thread_sync()
     summary["duration_s"] = round(time.monotonic() - started, 2)
     if not dry_run:
         _write_status(work_dir, summary)
@@ -419,11 +495,29 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Create cross-reviewed and cross-review-failed labels on all configured repos",
     )
+    mode.add_argument(
+        "--sync-thread-status",
+        action="store_true",
+        help="Only sync cross-review/threads commit statuses on open cross-reviewed PRs",
+    )
     p.add_argument(
         "--interval",
         type=int,
         default=int(os.environ.get("CROSS_REVIEW_INTERVAL", str(DEFAULT_INTERVAL_S))),
-        help=f"Seconds between ticks in --daemon mode (default {DEFAULT_INTERVAL_S})",
+        help=f"Seconds between review ticks in --daemon mode (default {DEFAULT_INTERVAL_S})",
+    )
+    p.add_argument(
+        "--thread-sync-interval",
+        type=int,
+        default=int(
+            os.environ.get("CROSS_REVIEW_THREAD_SYNC_INTERVAL", str(DEFAULT_THREAD_SYNC_INTERVAL_S))
+        ),
+        help=f"Seconds between background thread-status syncs in --daemon mode (default {DEFAULT_THREAD_SYNC_INTERVAL_S})",
+    )
+    p.add_argument(
+        "--no-thread-sync",
+        action="store_true",
+        help="Skip thread-status syncing during --once/--daemon ticks (use when a separate --sync-thread-status timer runs)",
     )
     p.add_argument("--repo", default="", help="Restrict this run to one configured owner/repo")
     p.add_argument("--dry-run", action="store_true", help="Discover and route PRs without cloning or posting")
@@ -469,37 +563,82 @@ def main(argv: list[str]) -> int:
     work_dir = Path(args.work_dir) if args.work_dir else default_work_dir()
     only_repo = args.repo.strip() or None
 
+    if args.sync_thread_status:
+        try:
+            with watcher_lock(work_dir, "thread-sync.lock"):
+                sync_open_pr_thread_statuses(cfg, only_repo=only_repo, dry_run=args.dry_run)
+        except cr.LockBusyError:
+            log("sync skipped: another thread-status sync is already running")
+        return 0
+
     if args.daemon:
         if args.interval < 10:
             print("error: --interval must be >= 10 seconds", file=sys.stderr)
             return 2
-        stop = {"flag": False}
+        if not args.no_thread_sync and args.thread_sync_interval < 10:
+            print("error: --thread-sync-interval must be >= 10 seconds", file=sys.stderr)
+            return 2
+        stop_event = threading.Event()
 
         def _handle_stop(signum, _frame):
             log(f"received signal {signum}; shutting down after current tick")
-            stop["flag"] = True
+            stop_event.set()
 
         signal.signal(signal.SIGTERM, _handle_stop)
         signal.signal(signal.SIGINT, _handle_stop)
-        log(f"watcher daemon starting: {len(cfg.repos)} repo(s), interval={args.interval}s, work_dir={work_dir}")
-        while not stop["flag"]:
+
+        sync_thread: threading.Thread | None = None
+        if not args.no_thread_sync:
+
+            def _thread_sync_loop() -> None:
+                while not stop_event.is_set():
+                    try:
+                        with watcher_lock(work_dir, "thread-sync.lock"):
+                            sync_open_pr_thread_statuses(cfg, only_repo=only_repo, dry_run=args.dry_run)
+                    except cr.LockBusyError:
+                        log("sync skipped: another thread-status sync holds thread-sync.lock")
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"background thread status sync error: {exc}", err=True)
+                    stop_event.wait(args.thread_sync_interval)
+
+            sync_thread = threading.Thread(
+                target=_thread_sync_loop, name="cross-review-thread-sync", daemon=True
+            )
+            sync_thread.start()
+
+        log(
+            f"watcher daemon starting: {len(cfg.repos)} repo(s), interval={args.interval}s, "
+            f"thread_sync={'off' if args.no_thread_sync else f'{args.thread_sync_interval}s'}, work_dir={work_dir}"
+        )
+        while not stop_event.is_set():
             try:
-                with watcher_lock(work_dir):
-                    run_tick(cfg, work_dir, only_repo=only_repo, dry_run=args.dry_run)
+                with watcher_lock(work_dir, "watch.lock"):
+                    run_tick(
+                        cfg,
+                        work_dir,
+                        only_repo=only_repo,
+                        dry_run=args.dry_run,
+                        sync_threads=False,
+                    )
             except cr.LockBusyError:
                 log("tick skipped: another watcher instance holds watch.lock")
             except Exception as exc:  # noqa: BLE001
                 log(f"tick error: {exc}", err=True)
-            slept = 0
-            while not stop["flag"] and slept < args.interval:
-                time.sleep(min(1, args.interval - slept))
-                slept += 1
+            stop_event.wait(args.interval)
+        if sync_thread is not None:
+            sync_thread.join(timeout=5)
         log("watcher daemon stopped cleanly")
         return 0
 
     try:
-        with watcher_lock(work_dir):
-            run_tick(cfg, work_dir, only_repo=only_repo, dry_run=args.dry_run)
+        with watcher_lock(work_dir, "watch.lock"):
+            run_tick(
+                cfg,
+                work_dir,
+                only_repo=only_repo,
+                dry_run=args.dry_run,
+                sync_threads=not args.no_thread_sync,
+            )
     except cr.LockBusyError:
         log("tick skipped: another watcher tick is still running")
     return 0

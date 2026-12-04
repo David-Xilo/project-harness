@@ -704,6 +704,100 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
         other_pr = dict(gemini_pr, user={"login": "stranger"})
         self.assertEqual(cr.route(other_pr, expected_owner="alice")[0], "none")
 
+    def test_review_pr_syncs_live_thread_status_after_fallback_and_zero_findings(self) -> None:
+        diff = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1,1 +1,2 @@\n a = 1\n+b = 2\n"
+        gemini_pr = {
+            "number": 21,
+            "title": "Gemini PR",
+            "body": "Author-model: gemini",
+            "draft": False,
+            "state": "open",
+            "user": {"login": "alice"},
+            "base": {"ref": "development", "repo": {"full_name": "alice/app"}},
+            "head": {"sha": "c" * 40, "repo": {"full_name": "alice/app"}},
+            "labels": [],
+        }
+
+        def run_case(*, model_findings: list[dict], reject_inline: bool, live_threads: list[dict]) -> list[tuple]:
+            status_posts: list[tuple] = []
+
+            def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None):
+                if args[0] == "claude":
+                    return json.dumps({
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": False,
+                        "structured_output": {"summary": "Done.", "findings": model_findings},
+                    })
+                if "graphql" in args:
+                    return json.dumps({
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "headRefOid": "c" * 40,
+                                    "commits": {"nodes": [{"commit": {"oid": "c" * 40, "status": None}}]},
+                                    "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": live_threads},
+                                }
+                            }
+                        }
+                    })
+                path = next(a for a in args[2:] if a.startswith("repos/"))
+                if path.endswith(f"/statuses/{'c' * 40}"):
+                    status_posts.append(tuple(args))
+                    return "{}"
+                if path.endswith("/labels") or ("--method" in args and "DELETE" in args):
+                    return "{}"
+                if "--method" in args and path.endswith("/reviews"):
+                    body = json.loads(stdin)
+                    if reject_inline and body.get("comments"):
+                        raise subprocess.CalledProcessError(1, args, "", "gh: HTTP 422 Unprocessable Entity")
+                    return "{}"
+                if "Accept: application/vnd.github.diff" in args:
+                    return diff
+                if path.endswith("/files?per_page=100&page=1"):
+                    return json.dumps([{"filename": "x.py", "status": "modified", "additions": 1, "deletions": 0}])
+                if "/reviews?" in path or "/events?" in path:
+                    return "[]"
+                if path == "repos/alice/app/pulls/21":
+                    return json.dumps(gemini_pr)
+                raise AssertionError(f"unexpected call: {args}")
+
+            with tempfile.TemporaryDirectory() as td:
+                checkout = Path(td)
+                (checkout / "AGENTS.md").write_text("rules\n", encoding="utf-8")
+                with mock.patch.object(cr, "run", fake_run), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = cr.review_pr(
+                        21,
+                        checkout,
+                        base="development",
+                        reviewer_mode="auto",
+                        repo_slug="alice/app",
+                        expected_owner="alice",
+                        apply_labels=True,
+                    )
+                self.assertEqual(code, 0)
+            return status_posts
+
+        # (a) Inline post fails 422 -> fallback creates 0 threads -> live sync posts success (not failure)
+        posts_a = run_case(
+            model_findings=[{"path": "x.py", "line": 2, "severity": "low", "body": "minor"}],
+            reject_inline=True,
+            live_threads=[],
+        )
+        self.assertEqual(len(posts_a), 1)
+        self.assertIn("state=success", posts_a[0])
+
+        # (b) Model returns 0 findings while an earlier human thread is unresolved -> live sync posts failure
+        posts_b = run_case(
+            model_findings=[],
+            reject_inline=False,
+            live_threads=[{"id": "T_HUMAN", "isResolved": False, "path": "x.py", "line": 1, "comments": {"totalCount": 1, "nodes": []}}],
+        )
+        self.assertEqual(len(posts_b), 1)
+        self.assertIn("state=failure", posts_b[0])
+        self.assertIn("description=1 unresolved review thread", posts_b[0])
+
     def test_watch_config_discovery_dry_run_and_systemd_installer(self) -> None:
         watch = self._load_watch()
         with tempfile.TemporaryDirectory() as td:
@@ -756,7 +850,9 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             def fake_gh(*args, **kwargs):
                 path = args[0]
                 if path.startswith("search/issues?"):
-                    return json.dumps(search_resp)
+                    if "-label%3Across-reviewed" in path:
+                        return json.dumps(search_resp)
+                    return json.dumps({"items": []})
                 if path == "repos/alice/app/pulls/10":
                     return json.dumps(live_pr)
                 raise AssertionError(f"unexpected gh call: {args}")
@@ -768,7 +864,118 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             self.assertEqual(summary["reviewed"], 1)
             self.assertEqual(summary["results"][0]["reviewer"], "gemini")
 
-            # Systemd installer dry-run renders clean unit & timer
+            # Thread status syncing compares directly against GitHub's live commit status
+            # (immune to out-of-band resolve-threads / review-pr posts; zero local cache drift).
+            status_posts = []
+            live_ctx = {"state": None, "description": None}
+            thread_state = {
+                "nodes": [
+                    {"id": "T1", "isResolved": False, "path": "a.py", "line": 3, "comments": {"totalCount": 1, "nodes": [{"author": {"login": "alice"}}]}},
+                    {"id": "T2", "isResolved": True, "path": "b.py", "line": 4, "comments": {"totalCount": 2, "nodes": [{"author": {"login": "alice"}}, {"author": {"login": "alice"}}]}},
+                ]
+            }
+
+            def fake_status_gh(*args, **kwargs):
+                path = args[0]
+                if path.startswith("search/issues?"):
+                    return json.dumps({"items": [{"number": 10, "repository_url": "https://api.github.com/repos/alice/app"}]})
+                if path == "graphql":
+                    ctx_node = (
+                        {"state": live_ctx["state"], "description": live_ctx["description"]}
+                        if live_ctx["state"] is not None
+                        else None
+                    )
+                    return json.dumps({
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "headRefOid": "b" * 40,
+                                    "commits": {
+                                        "nodes": [
+                                            {
+                                                "commit": {
+                                                    "oid": "b" * 40,
+                                                    "status": {"context": ctx_node},
+                                                }
+                                            }
+                                        ]
+                                    },
+                                    "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": thread_state["nodes"]},
+                                }
+                            }
+                        }
+                    })
+                if path == f"repos/alice/app/statuses/{'b' * 40}":
+                    status_posts.append(args)
+                    st = next(a.split("=", 1)[1] for a in args if a.startswith("state="))
+                    ds = next(a.split("=", 1)[1] for a in args if a.startswith("description="))
+                    live_ctx["state"] = st.upper()
+                    live_ctx["description"] = ds
+                    return "{}"
+                raise AssertionError(f"unexpected gh call: {args}")
+
+            with mock.patch.object(watch.cr, "gh", side_effect=fake_status_gh), contextlib.redirect_stdout(io.StringIO()):
+                # 1. Missing live status + 1 unresolved thread -> posts failure
+                self.assertEqual(watch.sync_open_pr_thread_statuses(cfg), 1)
+                # 2. Unchanged live status -> 0 new posts
+                self.assertEqual(watch.sync_open_pr_thread_statuses(cfg), 0)
+                # 3. External resolve-threads flips live status to SUCCESS, then a new comment arrives
+                # on the same SHA (count back to 1) -> watcher MUST re-post failure (no stale cache skip)
+                live_ctx["state"] = "SUCCESS"
+                live_ctx["description"] = "All review threads resolved"
+                self.assertEqual(watch.sync_open_pr_thread_statuses(cfg), 1)
+                # 4. Resolve T1 -> flips to success
+                thread_state["nodes"][0]["isResolved"] = True
+                self.assertEqual(watch.sync_open_pr_thread_statuses(cfg), 1)
+            self.assertEqual(len(status_posts), 3)
+            self.assertIn("state=failure", status_posts[0])
+            self.assertIn("description=1 unresolved review thread", status_posts[0])
+            self.assertIn("state=failure", status_posts[1])
+            self.assertIn("state=success", status_posts[2])
+            self.assertIn("description=All review threads resolved", status_posts[2])
+
+            # Sync error inside run_tick is caught, logged, and still writes status.json
+            def failing_sync_gh(*args, **kwargs):
+                path = args[0]
+                if path.startswith("search/issues?") and "-label%3Across-reviewed" in path:
+                    return json.dumps({"items": []})
+                if path.startswith("search/issues?"):
+                    raise RuntimeError("HTTP 502 Search API error")
+                raise AssertionError(f"unexpected gh call: {args}")
+
+            tick_work = root / "work-tick-err"
+            err_buf = io.StringIO()
+            with mock.patch.object(watch.cr, "gh", side_effect=failing_sync_gh), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+                tick_summary = watch.run_tick(cfg, tick_work, dry_run=False)
+            self.assertEqual(tick_summary["thread_statuses_updated"], 0)
+            self.assertIn("HTTP 502", tick_summary["thread_status_sync_error"])
+            self.assertTrue((tick_work / "status.json").is_file())
+            self.assertIn("thread status sync error", err_buf.getvalue())
+
+            # Holding watch.lock (e.g., during a long LLM review) must NOT block --sync-thread-status
+            lock_work = root / "work-lock-split"
+            status_posts.clear()
+            live_ctx["state"] = "FAILURE"
+            live_ctx["description"] = "1 unresolved review thread"
+            with watch.watcher_lock(lock_work, "watch.lock"):
+                with mock.patch.object(watch.cr, "gh", side_effect=fake_status_gh), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    rc_sync = watch.main(
+                        [
+                            "watch.py",
+                            "--config",
+                            str(cfg_path),
+                            "--work-dir",
+                            str(lock_work),
+                            "--sync-thread-status",
+                        ]
+                    )
+            self.assertEqual(rc_sync, 0)
+            self.assertEqual(len(status_posts), 1)
+            self.assertIn("state=success", status_posts[0])
+
+            # Systemd installer dry-run renders both watch (60s) and independent threads (30s) units
             r_sd = subprocess.run(
                 [
                     "bash",
@@ -782,6 +989,9 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             )
             self.assertEqual(r_sd.returncode, 0, r_sd.stdout + r_sd.stderr)
             self.assertIn("OnUnitActiveSec=60s", r_sd.stdout)
+            self.assertIn("--once --no-thread-sync", r_sd.stdout)
+            self.assertIn("OnUnitActiveSec=30s", r_sd.stdout)
+            self.assertIn("--sync-thread-status", r_sd.stdout)
             self.assertIn("NoNewPrivileges=true", r_sd.stdout)
 
 
