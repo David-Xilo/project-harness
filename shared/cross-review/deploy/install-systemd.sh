@@ -135,6 +135,7 @@ ${user_line}
 ${env_line}
 Environment="PATH=$current_path"
 ExecStart=$python_bin -I $watch_py --daemon --interval $interval --no-thread-sync --config $config_abs --work-dir $work_dir
+TimeoutStopSec=1500
 Restart=always
 RestartSec=10
 PrivateTmp=true

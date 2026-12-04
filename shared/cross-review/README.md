@@ -82,22 +82,35 @@ In GitHub Actions, `.github/workflows/cross-review.yml` reads `.github/cross-rev
 and optional `.github/cross-review-prompt.md` from the trusted base-branch checkout
 (`--config-dir tool`), never from the untrusted PR branch.
 
-## Blocking merges with unresolved review threads or failure labels
+## Blocking merges before review, with unresolved threads, or on failure labels
 
-Three layers enforce merge safety:
+Three layers enforce merge safety from the instant a PR opens while keeping manual operator
+override available at any time:
 
-- **Native GitHub server-side blocking (`enforce-branch-protection.sh`):** enforces
-  `required_review_thread_resolution: true` via active Repository Rulesets on public repos
-  (GitHub Free) and private repos (GitHub Pro/Team/Enterprise):
+- **Native GitHub server-side blocking with Admin bypass (`enforce-branch-protection.sh`):**
+  enforces both `required_review_thread_resolution: true` and required status check
+  `cross-review/threads` via active Repository Rulesets on public repos (GitHub Free) and
+  private repos (GitHub Pro/Team/Enterprise), with `RepositoryRole` 5 (`Repository Admin`)
+  configured in `bypass_actors` when `--bypass-admin` is passed. Because `cross-review/threads`
+  is required, **a brand-new PR is blocked from merging from second zero** (`Expected` at
+  creation, `pending: Waiting for cross-model review` within 30s, `failure` while threads
+  are unresolved or on stop-failure labels, and `success` only once `cross-reviewed` is
+  present and zero unresolved threads remain), while the repository owner can always check
+  "Merge without waiting for requirements to be met (bypass branch protections)" in the
+  GitHub UI or pass `gh pr merge <PR> --admin`:
   ```sh
-  ./shared/cross-review/enforce-branch-protection.sh --config local/watch-repos.json --check
-  ./shared/cross-review/enforce-branch-protection.sh --config local/watch-repos.json --require-pr
+  ./shared/cross-review/enforce-branch-protection.sh --config local/watch-repos.json --require-status-check --bypass-admin --check
+  ./shared/cross-review/enforce-branch-protection.sh --config local/watch-repos.json --require-pr --require-status-check --bypass-admin
   ```
 - **Agent and hub merge gate (`shared/hub-merge-gate.sh`):** blocks autonomous merges on
-  all repos (public and GitHub Free private) whenever unresolved review threads exist or
-  either failure stop label (`cross-review-failed`, `cross-remediation-failed`) is present.
-- **PR UI status indicator (`cross-review/threads` commit status):** maintained by
-  `watch.py`, `review-pr`, `remediate-pr`, and `resolve-threads` across all repositories.
+  all repos (public and GitHub Free private) until both `cross-reviewed` and
+  `cross-remediated` are present (whenever `Author-model:` or `--require-cross-review` is
+  set, unless the operator explicitly passes `--allow-unreviewed`), and rejects any PR with
+  unresolved review threads or `cross-review-failed` / `cross-remediation-failed`.
+- **PR UI status indicator (`cross-review/threads` commit status):** maintained every 30s by
+  `watch.py --sync-thread-status` (plus `route-pr`, `review-pr`, `remediate-pr`, and
+  `resolve-threads`) across all open ready PRs, including unreviewed PRs (`pending: Waiting
+  for cross-model review`).
 
 ---
 
@@ -151,10 +164,14 @@ is a pure total function returning `ReviewAction`, `FastFinishRemediationAction`
 
 Execution hides three hazards behind `remediate_pr` (`per encode-lessons-in-structure`):
 1. **Public-repo prompt-injection and credential isolation:** `TrustedThread` drops
-   third-party comments and prevents stranger reply-spoofing on public repositories, while
-   `scrub_agent_env()` runs `agy` and `claude` with `GH_CONFIG_DIR=/nonexistent`,
-   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_SSH_COMMAND=false`, and stripped GitHub/SSH tokens
-   so only the deterministic Python harness can push commits or post GraphQL mutations.
+   third-party comments and prevents stranger reply-spoofing on public repositories. Stage
+   2 runs author CLIs (`agy --sandbox` and `claude` wrapped in Linux `bwrap` mount
+   namespaces when available to mask `~/.config/gh`, `~/.ssh`, `~/.gnupg`, `~/.netrc`,
+   `~/.git-credentials`, and `.git/hooks` + `.git/config`) alongside `scrub_agent_env()`
+   across agent, bootstrap, `npm ci`, and repository check subprocesses, verifies `.git`
+   control-file SHA-256 digests, folds any agent commits back to `head_sha` before
+   unconditionally rejecting control-plane path edits, and invokes post-agent `git` with
+   `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
 2. **Non-destructive worktree and cache hydration:** `prepare_remediation_workspace`
    creates an ephemeral detached `git worktree` (preserving full-clone object stores by
    checking `--is-shallow-repository` before passing `--depth=1`), checks base-tip ancestry

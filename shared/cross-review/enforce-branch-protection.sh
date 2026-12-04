@@ -213,6 +213,13 @@ def has_required_thread_status(rules: list[dict]) -> bool:
     return False
 
 
+def has_admin_bypass(bypass_actors: list[dict]) -> bool:
+    return any(
+        a.get("actor_type") == "RepositoryRole" and a.get("actor_id") == 5
+        for a in bypass_actors
+    )
+
+
 def merge_rules(existing_rules: list[dict], *, add_status_check: bool) -> list[dict]:
     out: list[dict] = []
     found_pr = False
@@ -330,9 +337,13 @@ for slug, base in targets:
     already_status = (not require_status_check) or any(
         has_required_thread_status(d.get("rules") or []) for d in active_matches
     )
-    if already_threads and already_status:
+    already_bypass = (not bypass_admin) or any(
+        has_admin_bypass(d.get("bypass_actors") or []) for d in active_matches
+    )
+    if already_threads and already_status and already_bypass:
         extra = f" + required check {THREAD_STATUS_CONTEXT}" if require_status_check else ""
-        print(f"ok       {slug} ({base}): active ruleset enforces required_review_thread_resolution{extra}")
+        byp = " + admin bypass" if bypass_admin else ""
+        print(f"ok       {slug} ({base}): active ruleset enforces required_review_thread_resolution{extra}{byp}")
         enforced += 1
         continue
 
@@ -342,6 +353,8 @@ for slug, base in targets:
             missing_parts.append("required_review_thread_resolution")
         if not already_status:
             missing_parts.append(f"required check {THREAD_STATUS_CONTEXT}")
+        if not already_bypass:
+            missing_parts.append("admin bypass actor")
         note = ""
         if inactive_matches:
             states = ", ".join(f"#{d['id']}={d.get('enforcement')}" for d in inactive_matches)

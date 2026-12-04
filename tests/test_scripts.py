@@ -406,6 +406,26 @@ class TestHubMergeGate(unittest.TestCase):
             self.assertEqual(r_lbl.returncode, 1, f"expected reject for {bad_label}")
             self.assertIn(f"carries failure stop label: {bad_label}", r_lbl.stdout)
 
+        # Unreviewed PR with Author-model must be blocked until cross-reviewed + cross-remediated
+        p_unrev = self._valid_payload()
+        p_unrev["body"] = "Author-model: claude\n\nImplements row R4."
+        p_unrev["labels"] = []
+        r_unrev = self._run_gate(p_unrev, ["--skip-git"])
+        self.assertEqual(r_unrev.returncode, 1)
+        self.assertIn("missing 'cross-reviewed' label", r_unrev.stdout)
+
+        # Reviewed PR still awaiting Stage 2 cross-remediated must also be blocked
+        p_in_rem = self._valid_payload()
+        p_in_rem["body"] = "Author-model: claude\n\nImplements row R4."
+        p_in_rem["labels"] = [{"name": "cross-reviewed"}]
+        r_in_rem = self._run_gate(p_in_rem, ["--skip-git"])
+        self.assertEqual(r_in_rem.returncode, 1)
+        self.assertIn("missing 'cross-remediated' label", r_in_rem.stdout)
+
+        # Explicit operator override (--allow-unreviewed) permits manual bypass when clean
+        r_override = self._run_gate(p_unrev, ["--skip-git", "--allow-unreviewed"])
+        self.assertEqual(r_override.returncode, 0, r_override.stdout + r_override.stderr)
+
     def test_git_worktree_ancestry_and_dirty_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)

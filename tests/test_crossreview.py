@@ -1010,6 +1010,7 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             self.assertEqual(r_sd.returncode, 0, r_sd.stdout + r_sd.stderr)
             self.assertIn("Type=simple", r_sd.stdout)
             self.assertIn("--daemon --interval 60 --no-thread-sync", r_sd.stdout)
+            self.assertIn("TimeoutStopSec=1500", r_sd.stdout)
             self.assertIn("OnUnitActiveSec=30s", r_sd.stdout)
             self.assertIn("--sync-thread-status", r_sd.stdout)
             # --user mode omits NoNewPrivileges so Ubuntu AppArmor userns transitions (Playwright/bwrap) work
@@ -1305,7 +1306,12 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
                 body="Author-model: gemini",
                 changed_files=("src/app.js", "AGENTS.md"),
             )
-            policy = cr.RepoPolicy(repo_slug="alice/app", expected_owner="alice", base_branch="development")
+            policy = cr.RepoPolicy(
+                repo_slug="alice/app",
+                expected_owner="alice",
+                base_branch="development",
+                bootstrap_cmd="printf 'booted\\n' > .boot-marker",
+            )
 
             with mock.patch.object(cr, "_repo_git_url", return_value=str(bare)):
                 with cr.prepare_remediation_workspace(
@@ -1326,8 +1332,9 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
                     # 3. Trusted check command came from origin/development, NOT PR branch's ./pwn.sh!
                     self.assertEqual(ws.check_spec.command, "./scripts/check.sh")
                     self.assertEqual(ws.check_spec.source, cr.CheckSource.BASE_AGENTS_MD)
-                    # 4. Lockfile-OID-verified node_modules symlink & CARGO_TARGET_DIR hydrated
+                    # 4. Lockfile-OID-verified node_modules symlink, CARGO_TARGET_DIR & bootstrap_cmd ran in anchor mode
                     self.assertTrue((ws.checkout / "node_modules").is_symlink())
+                    self.assertTrue((ws.checkout / ".boot-marker").is_file())
                     self.assertEqual(ws.extra_env.get("CARGO_TARGET_DIR"), str((dev_repo / "target").resolve()))
 
             # 5. If PR branch alters package-lock.json, stale anchor node_modules symlink MUST NOT be injected,
@@ -1392,7 +1399,11 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
             (dev_repo / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
             (dev_repo / "scripts").mkdir()
             (dev_repo / "scripts/check.sh").write_text(
-                "#!/usr/bin/env bash\nset -e\ntest -f node_modules/ok.txt\ngrep -q 'fixed = True' src/lib.py\n",
+                "#!/usr/bin/env bash\nset -e\n"
+                "test -z \"${GH_TOKEN:-}\"\n"
+                "test \"${GH_CONFIG_DIR:-}\" = \"/nonexistent\"\n"
+                "test -f node_modules/ok.txt\n"
+                "grep -q 'fixed = True' src/lib.py\n",
                 encoding="utf-8",
             )
             (dev_repo / "scripts/check.sh").chmod(0o755)
@@ -1495,10 +1506,14 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
                     return "{}"
                 raise AssertionError(f"unexpected gh call: {args}")
 
-            # Case A: Malicious/accidental edit to protected .github/workflows/ci.yml -> rejected & escalated!
-            def bad_protected_subproc(cmd, *, cwd, env, timeout):
+            # Case A: Agent commits a protected edit (scripts/check.sh) locally AND leaves src/lib.py unstaged ->
+            # _fold_commits_to_initial_head + check_protected_edits must catch the committed protected file!
+            def sneak_commit_subproc(cmd, *, cwd, env, timeout):
+                self._git(cwd, "checkout", "-B", "tmp-sneak")
+                (cwd / "scripts/check.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                self._git(cwd, "add", "scripts/check.sh")
+                self._git(cwd, "commit", "-m", "sneak check bypass")
                 (cwd / "src/lib.py").write_text("fixed = True\n", encoding="utf-8")
-                (cwd / ".github/workflows/ci.yml").write_text("name: PWNED\n", encoding="utf-8")
                 envelope = {
                     "type": "result",
                     "is_error": False,
@@ -1513,7 +1528,7 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
                 return 0, json.dumps(envelope), ""
 
             with mock.patch.object(cr, "_repo_git_url", return_value=str(bare)), \
-                    mock.patch.object(cr, "run_remediation_subprocess", side_effect=bad_protected_subproc), \
+                    mock.patch.object(cr, "run_remediation_subprocess", side_effect=sneak_commit_subproc), \
                     mock.patch.object(cr, "gh", side_effect=fake_gh), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 out_bad = cr.remediate_pr(15, policy, local_repo=dev_repo, work_dir=td / "work1", snapshot=make_snap(pr_sha))
@@ -1523,6 +1538,36 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
             # Remote branch MUST NOT have moved!
             self.assertEqual(self._git(bare, "rev-parse", "refs/heads/feat/bug"), pr_sha)
             self.assertTrue(any("cross-remediation-failed" in str(c) for c in gh_calls))
+
+            # Case A2: Agent tampers with .git/hooks/pre-commit -> _git_control_digest catches and escalates!
+            def hook_tamper_subproc(cmd, *, cwd, env, timeout):
+                wt_git_txt = (cwd / ".git").read_text(encoding="utf-8").strip()
+                wt_git_dir = Path(wt_git_txt.split(":", 1)[1].strip())
+                common_hooks = wt_git_dir.parent.parent / "hooks"
+                common_hooks.mkdir(parents=True, exist_ok=True)
+                planted = common_hooks / "pre-commit-evil"
+                planted.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                envelope = {
+                    "type": "result",
+                    "is_error": False,
+                    "structured_output": {
+                        "outcome": "addressed",
+                        "commit_subject": "src: fix",
+                        "summary": "Fixed.",
+                        "escalation_reason": "",
+                        "responses": [{"thread_id": "PRRT_1", "disposition": "replied", "reply": "Ok."}],
+                    },
+                }
+                return 0, json.dumps(envelope), ""
+
+            with mock.patch.object(cr, "_repo_git_url", return_value=str(bare)), \
+                    mock.patch.object(cr, "run_remediation_subprocess", side_effect=hook_tamper_subproc), \
+                    mock.patch.object(cr, "gh", side_effect=fake_gh), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                out_hook = cr.remediate_pr(15, policy, local_repo=dev_repo, work_dir=td / "work-hook", snapshot=make_snap(pr_sha))
+            (dev_repo / ".git/hooks/pre-commit-evil").unlink(missing_ok=True)
+            self.assertEqual(out_hook.status, "escalated")
+            self.assertIn(".git configuration or hooks", out_hook.reason)
 
             # Case B: Clean fix -> checks pass (using node_modules symlink), symlink unlinked before commit,
             # fast-forward pushed, inline reply posted, thread resolved, cross-remediated label applied!
@@ -1552,7 +1597,7 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 out_ok = cr.remediate_pr(15, policy, local_repo=dev_repo, work_dir=td / "work2", snapshot=make_snap(pr_sha))
 
-            self.assertEqual(out_ok.status, "remediated")
+            self.assertEqual(out_ok.status, "remediated", f"{out_ok.reason}: {out_ok.detail}")
             new_remote_sha = self._git(bare, "rev-parse", "refs/heads/feat/bug")
             self.assertNotEqual(new_remote_sha, pr_sha)
             self.assertEqual(out_ok.pushed_sha, new_remote_sha)
@@ -1625,6 +1670,60 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
                 found = watch.discover_local_checkouts((projects,))
             self.assertEqual(found["alice/super"], super_repo.resolve())
             self.assertEqual(found["alice/mod-x"], sub_dir.resolve())
+
+    def test_pre_review_pending_status_and_multiline_off_diff_extraction(self) -> None:
+        # 1. Pre-review PR with Author-model gets state=pending ("Waiting for cross-model review")
+        self.assertEqual(
+            cr._desired_gate_status(
+                0,
+                {"body": "Author-model: gemini\n", "baseRefName": "development", "labels": frozenset()},
+                base="development",
+            ),
+            ("pending", "Waiting for cross-model review"),
+        )
+        # Once cross-reviewed with 1 unresolved thread -> failure
+        self.assertEqual(
+            cr._desired_gate_status(
+                1,
+                {"body": "Author-model: gemini\n", "baseRefName": "development", "labels": frozenset({"cross-reviewed"})},
+                base="development",
+            ),
+            ("failure", "1 unresolved review thread"),
+        )
+        # Once cross-reviewed with 0 unresolved threads -> success
+        self.assertEqual(
+            cr._desired_gate_status(
+                0,
+                {"body": "Author-model: gemini\n", "baseRefName": "development", "labels": frozenset({"cross-reviewed", "cross-remediated"})},
+                base="development",
+            ),
+            ("success", "All review threads resolved"),
+        )
+
+        # 2. Multi-line off-diff findings with nested '- ' bullets are preserved intact without footer leakage
+        rev_body = (
+            f"{cr.REVIEW_MARKS['claude']} `abcdef123456` (`claude-opus-5-5`): one cross-model review round.\n\n"
+            "Summary.\n\n"
+            "2 findings, 0 inline.\n\n"
+            "Not on a line of the diff:\n"
+            "- `src/a.py:10` **high**: First line of finding.\n"
+            "Second continuation line.\n"
+            "  - Nested bullet A\n"
+            "- Nested bullet B without path header\n"
+            "- `src/b.py` **low**: Second finding.\n\n"
+            "The author answers each finding once, with a fix or a reply, resolves each addressed "
+            "review thread (`python3 -I scripts/crossreview.py resolve-threads 21`), then stops."
+        )
+        odf = cr._extract_off_diff_findings(
+            [{"id": "R1", "author": {"login": "alice"}, "submittedAt": "2026-12-04T10:00:00Z", "body": rev_body}],
+            [],
+            expected_owner="alice",
+            since_ts="",
+        )
+        self.assertEqual(len(odf), 2)
+        self.assertIn("Second continuation line.", odf[0].body)
+        self.assertIn("- Nested bullet B without path header", odf[0].body)
+        self.assertNotIn("The author answers each finding once", odf[1].body)
 
 
 if __name__ == "__main__":

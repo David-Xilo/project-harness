@@ -198,14 +198,16 @@ when all five hold on one head commit, checked in this order:
    `hub-merge-gate.sh` (from `shared/hub-merge-gate.sh` or the project's copy) with the
    remote base branch, size limit, and path rules from `AGENTS.md` (read from `origin/<base>`).
    The script fetches PR metadata directly via `gh pr view`, rejects drafts, wrong base
-   branches, oversized diffs, unresolved review threads, failure stop labels
-   (`cross-review-failed`, `cross-remediation-failed`), operator-pending markers, dirty or
-   mismatched worktrees, missing base-tip ancestry (`git merge-base --is-ancestor`), and
-   unconditionally any PR that touches protected control files (`AGENTS.md`, `CLAUDE.md`,
-   `.github/`, `.githooks/`, build manifests, or check scripts) so PR-controlled code never
-   weakens its own check or runs unchecked under hub credentials. If the script exits
-   non-zero, never run Step 3; either ask the stream to rebase (if only ancestry failed) or
-   send the PR to the operator with the script's exact `REJECT` lines.
+   branches, oversized diffs, unreviewed or unremediated cross-review PRs (requiring both
+   `cross-reviewed` and `cross-remediated` when `Author-model:` applies), unresolved review
+   threads, failure stop labels (`cross-review-failed`, `cross-remediation-failed`),
+   operator-pending markers, dirty or mismatched worktrees, missing base-tip ancestry
+   (`git merge-base --is-ancestor`), and unconditionally any PR that touches protected
+   control files (`AGENTS.md`, `CLAUDE.md`, `.github/`, `.githooks/`, build manifests, or
+   check scripts) so PR-controlled code never weakens its own check or runs unchecked under
+   hub credentials. If the script exits non-zero, never run Step 3; either ask the stream to
+   rebase (if only ancestry failed) or send the PR to the operator with the script's exact
+   `REJECT` lines.
 2. **Green.** Only after Step 1 exits 0, run the project's own check (as `origin/<base>`'s
    `AGENTS.md` states it) in the stream's clean worktree at the verified `headRefOid`. It
    must exit 0.

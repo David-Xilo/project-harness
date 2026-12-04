@@ -25,6 +25,8 @@ import contextlib
 from dataclasses import dataclass, field
 from enum import Enum
 import fcntl
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -47,16 +49,35 @@ ALL_STOP_LABELS = (LABEL, FAILED, REMEDIATED, REMEDIATION_FAILED)
 REMEDIATION_REPLY_MARKER = "<!-- cross-remediation-reply -->"
 REMEDIATION_SUMMARY_MARKER = "<!-- cross-remediated-summary -->"
 PROTECTED_HEAD_REFS = frozenset({"main", "master", "development", "production"})
-SENSITIVE_WORKFLOW_PREFIXES = (
-    ".github/",
-    ".githooks/",
-    ".claude/",
-    ".agents/",
+PROTECTED_REMEDIATION_GLOBS = (
+    "AGENTS.md",
+    "*/AGENTS.md",
+    "CLAUDE.md",
+    "*/CLAUDE.md",
+    ".github/*",
+    ".githooks/*",
+    ".claude/*",
+    ".claude-plugin/*",
+    ".agents/*",
+    "scripts/check*",
+    "*/scripts/check*",
+    "check.sh",
+    "*/check.sh",
     "scripts/crossreview.py",
-    "shared/cross-review/",
-    "shared/hub-merge-gate.sh",
-    "shared/harness-lint.sh",
+    "*/scripts/crossreview.py",
+    "shared/cross-review/*",
+    "*hub-merge-gate*",
+    "*harness-lint*",
+    "*doc-budget*",
 )
+_SAFE_GIT_CFG = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
+_OFF_DIFF_ITEM_RE = re.compile(r"^- `[^`]+` \*\*(?:high|medium|low)\*\*:\s*")
+_REVIEW_FOOTER_MARKER = "\n\nThe author answers each finding once"
 DEFAULT_REVIEW_MAP = {"claude": "gemini", "gemini": "claude"}
 FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 MARKER = re.compile(
@@ -177,6 +198,12 @@ query($owner: String!, $name: String!, $number: Int!, $statusContext: String!, $
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       headRefOid
+      baseRefName
+      isDraft
+      body
+      labels(first: 50) {
+        nodes { name }
+      }
       commits(last: 1) {
         nodes {
           commit {
@@ -197,9 +224,11 @@ query($owner: String!, $name: String!, $number: Int!, $statusContext: String!, $
           isResolved
           path
           line
-          comments(first: 20) {
+          comments(first: 50) {
             totalCount
+            pageInfo { hasNextPage endCursor }
             nodes {
+              id
               author { login }
             }
           }
@@ -1660,13 +1689,14 @@ def thread_has_reply(thread: dict, *, expected_owner: str | None = None) -> bool
     return True
 
 
-def review_threads_state(
+def _review_threads_full_state(
     number: int, *, repo_slug: str | None = None
-) -> tuple[list[dict], str, tuple[str, str] | None]:
+) -> tuple[list[dict], str, tuple[str, str] | None, dict[str, Any]]:
     owner, name = (repo_slug or repo()).split("/", 1)
     threads: list[dict] = []
     head_sha = ""
     live_status: tuple[str, str] | None = None
+    pr_meta: dict[str, Any] = {}
     cursor: str | None = None
     while True:
         args = [
@@ -1685,6 +1715,17 @@ def review_threads_state(
         pr_node = (data.get("repository") or {}).get("pullRequest")
         if pr_node is None:
             raise RuntimeError(f"pull request #{number} not found in {owner}/{name}")
+        if not pr_meta:
+            pr_meta = {
+                "body": str(pr_node.get("body") or ""),
+                "baseRefName": str(pr_node.get("baseRefName") or ""),
+                "isDraft": bool(pr_node.get("isDraft")),
+                "labels": frozenset(
+                    str(n.get("name") or "")
+                    for n in ((pr_node.get("labels") or {}).get("nodes") or [])
+                    if n and n.get("name")
+                ),
+            }
         if not head_sha and pr_node.get("headRefOid"):
             head_sha = str(pr_node["headRefOid"])
         if live_status is None:
@@ -1700,8 +1741,15 @@ def review_threads_state(
         threads.extend(conn.get("nodes") or [])
         page_info = conn.get("pageInfo") or {}
         if not page_info.get("hasNextPage"):
-            return threads, head_sha, live_status
+            return threads, head_sha, live_status, pr_meta
         cursor = page_info.get("endCursor")
+
+
+def review_threads_state(
+    number: int, *, repo_slug: str | None = None
+) -> tuple[list[dict], str, tuple[str, str] | None]:
+    threads, head_sha, live_status, _ = _review_threads_full_state(number, repo_slug=repo_slug)
+    return threads, head_sha, live_status
 
 
 def review_threads_and_head(number: int, *, repo_slug: str | None = None) -> tuple[list[dict], str]:
@@ -1714,14 +1762,8 @@ def review_threads(number: int, *, repo_slug: str | None = None) -> list[dict]:
     return threads
 
 
-def post_thread_status(repo_slug: str, sha: str, unresolved: int) -> tuple[str, str]:
-    """Post `cross-review/threads` commit status (works on both public and private GitHub repos)."""
-    if unresolved > 0:
-        state = "failure"
-        desc = f"{unresolved} unresolved review thread{'s' if unresolved != 1 else ''}"
-    else:
-        state = "success"
-        desc = "All review threads resolved"
+def post_commit_status(repo_slug: str, sha: str, state: str, desc: str) -> tuple[str, str]:
+    """Post `cross-review/threads` commit status (`pending` | `failure` | `success`)."""
     gh(
         f"repos/{repo_slug}/statuses/{sha}",
         "--method",
@@ -1736,28 +1778,59 @@ def post_thread_status(repo_slug: str, sha: str, unresolved: int) -> tuple[str, 
     return state, desc
 
 
+def post_thread_status(repo_slug: str, sha: str, unresolved: int) -> tuple[str, str]:
+    """Post `cross-review/threads` commit status from unresolved thread count."""
+    if unresolved > 0:
+        state = "failure"
+        desc = f"{unresolved} unresolved review thread{'s' if unresolved != 1 else ''}"
+    else:
+        state = "success"
+        desc = "All review threads resolved"
+    return post_commit_status(repo_slug, sha, state, desc)
+
+
+def _desired_gate_status(
+    unresolved: int,
+    pr_meta: dict[str, Any],
+    *,
+    base: str | None = None,
+) -> tuple[str, str]:
+    labels: frozenset[str] = pr_meta.get("labels") or frozenset()
+    body = str(pr_meta.get("body") or "")
+    base_ref = str(pr_meta.get("baseRefName") or "")
+    if FAILED in labels:
+        return "failure", f"Cross-model review failed ({FAILED})"
+    has_author_model = bool(authors(body)) or any(
+        mark in line for line in _unfenced_lines(body) for mark in CLAUDE_FOOTPRINTS
+    )
+    base_matches = not base or not base_ref or base_ref == base
+    if has_author_model and base_matches and LABEL not in labels:
+        return "pending", "Waiting for cross-model review"
+    if unresolved > 0:
+        return "failure", f"{unresolved} unresolved review thread{'s' if unresolved != 1 else ''}"
+    if REMEDIATION_FAILED in labels:
+        return "failure", f"Author remediation escalated ({REMEDIATION_FAILED})"
+    return "success", "All review threads resolved"
+
+
 def sync_thread_status(
     number: int,
     *,
     repo_slug: str | None = None,
+    base: str | None = None,
     dry_run: bool = False,
 ) -> tuple[str, str, int, bool]:
-    """Sync `cross-review/threads` status for PR `number` against live GitHub thread & status state."""
+    """Sync `cross-review/threads` status (`pending` pre-review, `failure` on blockers, `success` when clean)."""
     rslug = repo_slug or repo()
-    threads, head_sha, live_status = review_threads_state(number, repo_slug=rslug)
+    threads, head_sha, live_status, pr_meta = _review_threads_full_state(number, repo_slug=rslug)
     unresolved = sum(1 for t in threads if not t.get("isResolved"))
     if not head_sha:
         return "skipped", "", unresolved, False
-    state = "failure" if unresolved > 0 else "success"
-    desc = (
-        f"{unresolved} unresolved review thread{'s' if unresolved != 1 else ''}"
-        if unresolved > 0
-        else "All review threads resolved"
-    )
+    state, desc = _desired_gate_status(unresolved, pr_meta, base=base)
     if live_status == (state, desc):
         return state, desc, unresolved, False
     if not dry_run:
-        post_thread_status(rslug, head_sha, unresolved)
+        post_commit_status(rslug, head_sha, state, desc)
     return state, desc, unresolved, True
 
 
@@ -1800,7 +1873,7 @@ def resolve_threads(
 ) -> int:
     """Resolve addressed PR review threads on GitHub (never resolves unanswered comments)."""
     rslug = repo_slug or repo()
-    threads, head_sha, live_status = review_threads_state(number, repo_slug=rslug)
+    threads, head_sha, live_status, pr_meta = _review_threads_full_state(number, repo_slug=rslug)
     if expected_owner:
         _hydrate_paginated_thread_comments(threads)
     by_id = {t["id"]: t for t in threads}
@@ -1840,22 +1913,29 @@ def resolve_threads(
         if not (data.get("resolveReviewThread") or {}).get("thread", {}).get("isResolved"):
             print(f"#{number}: GitHub did not mark {tid} ({where}) resolved", file=sys.stderr)
             return 1
+        thread["isResolved"] = True
         print(f"#{number}: resolved {tid} ({where})")
         resolved += 1
     if not dry_run and head_sha:
+        remaining_unresolved = sum(1 for t in threads if not t.get("isResolved"))
+        labels_now: frozenset[str] = pr_meta.get("labels") or frozenset()
+        if (
+            remaining_unresolved == 0
+            and LABEL in labels_now
+            and REMEDIATED not in labels_now
+            and REMEDIATION_FAILED not in labels_now
+        ):
+            try:
+                apply_remediation_label(number, repo_slug=rslug, success=True)
+            except Exception as lbl_err:  # noqa: BLE001
+                print(f"#{number}: failed to apply {REMEDIATED} label: {lbl_err!r}", file=sys.stderr)
         try:
             if resolved:
                 sync_thread_status(number, repo_slug=rslug)
             else:
-                unresolved = sum(1 for t in threads if not t.get("isResolved"))
-                expected_state = "failure" if unresolved > 0 else "success"
-                expected_desc = (
-                    f"{unresolved} unresolved review thread{'s' if unresolved != 1 else ''}"
-                    if unresolved > 0
-                    else "All review threads resolved"
-                )
+                expected_state, expected_desc = _desired_gate_status(remaining_unresolved, pr_meta)
                 if live_status != (expected_state, expected_desc):
-                    post_thread_status(rslug, head_sha, unresolved)
+                    post_commit_status(rslug, head_sha, expected_state, expected_desc)
         except Exception as st_err:  # noqa: BLE001
             print(
                 f"#{number}: failed to update {THREAD_STATUS_CONTEXT} status: {st_err!r}",
@@ -1924,16 +2004,30 @@ def _extract_off_diff_findings(
         if marker not in r_body:
             continue
         tail = r_body.split(marker, 1)[1]
-        for line in tail.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("- "):
-                out.append(
-                    OffDiffFinding(
-                        review_id=str(rev.get("id") or ""),
-                        submitted_at=submitted,
-                        body=stripped[2:].strip(),
+        if _REVIEW_FOOTER_MARKER in tail:
+            tail = tail.split(_REVIEW_FOOTER_MARKER, 1)[0]
+        current_lines: list[str] = []
+        for raw_line in tail.splitlines():
+            if _OFF_DIFF_ITEM_RE.match(raw_line):
+                if current_lines:
+                    out.append(
+                        OffDiffFinding(
+                            review_id=str(rev.get("id") or ""),
+                            submitted_at=submitted,
+                            body="\n".join(current_lines).strip(),
+                        )
                     )
+                current_lines = [raw_line[2:].strip()]
+            elif current_lines:
+                current_lines.append(raw_line)
+        if current_lines:
+            out.append(
+                OffDiffFinding(
+                    review_id=str(rev.get("id") or ""),
+                    submitted_at=submitted,
+                    body="\n".join(current_lines).strip(),
                 )
+            )
     return tuple(out)
 
 
@@ -2359,9 +2453,7 @@ def _run_npm_ci(cwd: Path) -> bool:
     npm_bin = shutil.which("npm")
     if not npm_bin:
         return False
-    env = dict(os.environ)
-    env["CI"] = "true"
-    env["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] = "1"
+    env = scrub_agent_env({"CI": "true", "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"})
     try:
         proc = subprocess.run(
             [npm_bin, "ci", "--prefer-offline", "--no-audit", "--no-fund"],
@@ -2375,6 +2467,31 @@ def _run_npm_ci(cwd: Path) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return proc.returncode == 0
+
+
+def _run_bootstrap_cmd(wt_dir: Path, check_spec: CheckSpec, extra_env: dict[str, str]) -> None:
+    if not check_spec.bootstrap_cmd:
+        return
+    env = scrub_agent_env(extra_env)
+    try:
+        boot = subprocess.run(
+            ["bash", "-c", check_spec.bootstrap_cmd],
+            cwd=str(wt_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=check_spec.timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise RemediationBlockedError(
+            f"workspace bootstrap command timed out after {check_spec.timeout_s}s"
+        ) from None
+    if boot.returncode != 0:
+        raise RemediationBlockedError(
+            "workspace bootstrap command failed",
+            (boot.stderr or boot.stdout or "")[-DETAIL_CHARS:],
+        )
 
 
 def _candidate_subroots(wt_dir: Path) -> tuple[str, ...]:
@@ -2527,6 +2644,8 @@ def prepare_remediation_workspace(
             if path_prefixes:
                 extra_env["PATH"] = os.pathsep.join([*path_prefixes, os.environ.get("PATH", "")])
 
+            _run_bootstrap_cmd(wt_dir, check_spec, extra_env)
+
             yield WorkspaceHandle(
                 checkout=wt_dir,
                 local_repo=anchor,
@@ -2554,20 +2673,6 @@ def prepare_remediation_workspace(
                 raise RemediationBlockedError("PR head moved concurrently before remediation started")
             run(["git", "-C", str(wt_dir), "checkout", "-q", "--detach", snapshot.head_sha])
             check_spec = resolve_check_spec(policy, lambda rel: _git_show_file(wt_dir, base_ref_tmp, rel))
-            if check_spec.bootstrap_cmd:
-                boot = subprocess.run(
-                    ["bash", "-lc", check_spec.bootstrap_cmd],
-                    cwd=str(wt_dir),
-                    capture_output=True,
-                    text=True,
-                    timeout=check_spec.timeout_s,
-                    check=False,
-                )
-                if boot.returncode != 0:
-                    raise RemediationBlockedError(
-                        "workspace bootstrap command failed",
-                        (boot.stderr or boot.stdout or "")[-DETAIL_CHARS:],
-                    )
             headless_prefixes: list[str] = []
             _hydrate_missing_npm_Workspaces(wt_dir, _candidate_subroots(wt_dir), headless_prefixes, injected_links)
             headless_env = (
@@ -2575,6 +2680,7 @@ def prepare_remediation_workspace(
                 if headless_prefixes
                 else {}
             )
+            _run_bootstrap_cmd(wt_dir, check_spec, headless_env)
             yield WorkspaceHandle(
                 checkout=wt_dir,
                 local_repo=None,
@@ -2842,6 +2948,107 @@ def _write_remediation_context(
     return ctx_path
 
 
+_BWRAP_AVAILABLE: bool | None = None
+
+
+def _can_use_bwrap() -> bool:
+    global _BWRAP_AVAILABLE
+    if _BWRAP_AVAILABLE is not None:
+        return _BWRAP_AVAILABLE
+    if sys.platform != "linux":
+        _BWRAP_AVAILABLE = False
+        return False
+    bwrap_bin = shutil.which("bwrap")
+    if not bwrap_bin:
+        _BWRAP_AVAILABLE = False
+        return False
+    try:
+        probe = subprocess.run(
+            [bwrap_bin, "--ro-bind", "/", "/", "true"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        _BWRAP_AVAILABLE = probe.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        _BWRAP_AVAILABLE = False
+    return _BWRAP_AVAILABLE
+
+
+def _wrap_claude_with_bwrap(cmd: list[str], *, workspace: WorkspaceHandle) -> list[str]:
+    """Mask host GitHub/SSH credentials and `.git` hooks/config via Linux mount namespaces."""
+    if not _can_use_bwrap():
+        return cmd
+    bwrap_bin = shutil.which("bwrap")
+    assert bwrap_bin is not None
+    prefix: list[str] = [bwrap_bin, "--dev-bind", "/", "/", "--proc", "/proc"]
+    home = Path.home()
+    for secret_dir in (".config/gh", ".ssh", ".gnupg"):
+        cand = home / secret_dir
+        if cand.is_dir():
+            prefix.extend(["--tmpfs", str(cand.resolve())])
+    for secret_file in (".netrc", ".git-credentials"):
+        cand = home / secret_file
+        if cand.is_file():
+            prefix.extend(["--ro-bind", "/dev/null", str(cand.resolve())])
+    git_dirs: list[Path] = []
+    if workspace.git_common_dir is not None and workspace.git_common_dir.is_dir():
+        git_dirs.append(workspace.git_common_dir.resolve())
+    wt_git = workspace.checkout / ".git"
+    if wt_git.is_dir():
+        git_dirs.append(wt_git.resolve())
+    for gdir in git_dirs:
+        if (gdir / "hooks").is_dir():
+            hp = str((gdir / "hooks").resolve())
+            prefix.extend(["--ro-bind", hp, hp])
+        if (gdir / "config").is_file():
+            cp = str((gdir / "config").resolve())
+            prefix.extend(["--ro-bind", cp, cp])
+    return [*prefix, "--", *cmd]
+
+
+def _git_control_digest(workspace: WorkspaceHandle) -> str:
+    """Digest `.git` config, attributes, grafts, and hooks to detect tampering by untrusted code."""
+    h = hashlib.sha256()
+    roots: list[Path] = []
+    if workspace.git_common_dir is not None and workspace.git_common_dir.is_dir():
+        roots.append(workspace.git_common_dir.resolve())
+    wt_git = workspace.checkout / ".git"
+    if wt_git.is_dir():
+        roots.append(wt_git.resolve())
+    elif wt_git.is_file():
+        txt = wt_git.read_text(encoding="utf-8", errors="replace").strip()
+        h.update(b"gitfile:" + txt.encode("utf-8") + b"\0")
+        if txt.startswith("gitdir:"):
+            raw_p = txt.split(":", 1)[1].strip()
+            gd = Path(raw_p) if Path(raw_p).is_absolute() else (workspace.checkout / raw_p).resolve()
+            if gd.is_dir():
+                roots.append(gd)
+    seen: set[Path] = set()
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        for rel in ("config", "config.worktree", "info/attributes", "info/grafts", "info/exclude"):
+            fp = root / rel
+            if fp.is_symlink() or fp.is_file():
+                h.update(str(fp).encode("utf-8") + b"\0")
+                if fp.is_symlink():
+                    h.update(b"symlink:" + os.readlink(fp).encode("utf-8", errors="replace") + b"\0")
+                else:
+                    h.update(fp.read_bytes() + b"\0")
+        hooks_dir = root / "hooks"
+        if hooks_dir.is_dir():
+            for hp in sorted(hooks_dir.rglob("*")):
+                if hp.is_symlink() or hp.is_file():
+                    h.update(str(hp).encode("utf-8") + b"\0")
+                    if hp.is_symlink():
+                        h.update(b"symlink:" + os.readlink(hp).encode("utf-8", errors="replace") + b"\0")
+                    else:
+                        h.update(hp.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
 def run_remediation_subprocess(
     cmd: list[str],
     *,
@@ -2923,6 +3130,8 @@ def _ask_author_remediation(
                 effort,
                 "--permission-mode",
                 "bypassPermissions",
+                "--allowedTools",
+                "Read,Edit,Write,Glob,Grep,Bash",
                 "--disallowedTools",
                 CLAUDE_REMEDIATE_DISALLOWED_TOOLS,
                 "--add-dir",
@@ -2932,6 +3141,7 @@ def _ask_author_remediation(
                 "--json-schema",
                 schema_json,
             ]
+            cmd = _wrap_claude_with_bwrap(cmd, workspace=workspace)
             timeout_s = CLAUDE_TIMEOUT_S + 60
         else:
             raise RemediationBlockedError(f"unsupported author model family {action.author!r}")
@@ -2961,17 +3171,39 @@ def _ask_author_remediation(
     return answer, model
 
 
-def _worktree_changed_paths(checkout: Path, ignored_links: list[Path]) -> tuple[str, ...]:
-    ignored_names = {p.relative_to(checkout).as_posix() for p in ignored_links if p.is_relative_to(checkout)}
-    # If the agent ran `git commit` despite instructions, fold any commits above initial HEAD back to working tree
-    res = subprocess.run(
-        ["git", "-C", str(checkout), "status", "--porcelain", "-uall"],
+def _safe_git(checkout: Path, *git_args: str, env: dict[str, str] | None = None, timeout: int = 120) -> str:
+    proc = subprocess.run(
+        ["git", *_SAFE_GIT_CFG, "-C", str(checkout), *git_args],
+        env=env or scrub_agent_env(),
         capture_output=True,
         text=True,
+        timeout=timeout,
         check=True,
     )
+    return proc.stdout
+
+
+def _fold_commits_to_initial_head(checkout: Path, initial_head_sha: str) -> None:
+    """Fold any local commits made by the agent back into the working tree at `initial_head_sha`."""
+    cur_head = _safe_git(checkout, "rev-parse", "HEAD").strip()
+    if cur_head == initial_head_sha:
+        return
+    anc = subprocess.run(
+        ["git", *_SAFE_GIT_CFG, "-C", str(checkout), "merge-base", "--is-ancestor", initial_head_sha, cur_head],
+        env=scrub_agent_env(),
+        capture_output=True,
+        check=False,
+    )
+    if anc.returncode != 0:
+        raise RemediationBlockedError("author agent rewrote git history below the PR head commit")
+    _safe_git(checkout, "reset", "--mixed", "-q", initial_head_sha)
+
+
+def _worktree_changed_paths(checkout: Path, ignored_links: list[Path]) -> tuple[str, ...]:
+    ignored_names = {p.relative_to(checkout).as_posix() for p in ignored_links if p.is_relative_to(checkout)}
+    stdout = _safe_git(checkout, "status", "--porcelain", "-uall")
     paths: list[str] = []
-    for raw_line in res.stdout.splitlines():
+    for raw_line in stdout.splitlines():
         if len(raw_line) < 4:
             continue
         entry = raw_line[3:].strip()
@@ -2987,24 +3219,28 @@ def _worktree_changed_paths(checkout: Path, ignored_links: list[Path]) -> tuple[
     return tuple(paths)
 
 
+def is_protected_remediation_path(rel: str) -> bool:
+    for pat in PROTECTED_REMEDIATION_GLOBS:
+        if fnmatch.fnmatchcase(rel, pat):
+            return True
+    return False
+
+
 def check_protected_edits(
     changed_paths: tuple[str, ...],
     *,
     checkout: Path,
-    pr_changed_files: tuple[str, ...],
-    cited_paths: frozenset[str],
+    pr_changed_files: tuple[str, ...] = (),
+    cited_paths: frozenset[str] = frozenset(),
 ) -> None:
-    """Reject out-of-scope workflow/hook/harness edits, scratch artifacts, or escaping symlinks."""
-    allowed_sensitive = set(pr_changed_files) | set(cited_paths)
+    """Unconditionally reject Stage 2 edits to control-plane paths, scratch files, or escaping symlinks."""
+    _ = (pr_changed_files, cited_paths)
     checkout_real = checkout.resolve()
     for rel in changed_paths:
         if rel.startswith((".scratch/", ".operator/")) or rel in (".scratch", ".operator"):
             raise RemediationBlockedError(f"remediation left scratch/operator file in worktree: {rel}")
-        is_sensitive = any(
-            rel == pref.rstrip("/") or rel.startswith(pref) for pref in SENSITIVE_WORKFLOW_PREFIXES
-        )
-        if is_sensitive and rel not in allowed_sensitive:
-            raise RemediationBlockedError(f"refusing out-of-scope edit to protected path: {rel}")
+        if is_protected_remediation_path(rel):
+            raise RemediationBlockedError(f"refusing automated edit to protected control path: {rel}")
         candidate = checkout / rel
         if candidate.is_symlink():
             target = candidate.resolve()
@@ -3022,8 +3258,7 @@ def _run_authoritative_check(workspace: WorkspaceHandle) -> None:
         raise RemediationBlockedError(
             "cannot verify code changes (no trusted check command configured or found in base AGENTS.md)"
         )
-    env = dict(os.environ)
-    env.update(workspace.extra_env)
+    env = scrub_agent_env(workspace.extra_env)
 
     @contextlib.contextmanager
     def _maybe_check_lock():
@@ -3078,28 +3313,25 @@ def _commit_and_push_ff(
 ) -> str:
     if head_ref in PROTECTED_HEAD_REFS:
         raise RemediationBlockedError(f"refusing to push to protected branch {head_ref!r}")
-    run(["git", "-C", str(checkout), "add", "-A"])
-    staged = run(["git", "-C", str(checkout), "diff", "--cached", "--name-only"]).strip()
+    _safe_git(checkout, "add", "-A")
+    staged = _safe_git(checkout, "diff", "--cached", "--name-only").strip()
     if not staged:
         raise RemediationBlockedError("no staged changes remained after staging")
-    run(
-        [
-            "git",
-            "-C",
-            str(checkout),
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "user.name=cross-review",
-            "-c",
-            "user.email=cross-review@users.noreply.github.com",
-            "commit",
-            "-q",
-            "-m",
-            commit_subject,
-        ]
+    _safe_git(
+        checkout,
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=cross-review",
+        "-c",
+        "user.email=cross-review@users.noreply.github.com",
+        "commit",
+        "--no-verify",
+        "-q",
+        "-m",
+        commit_subject,
     )
-    commit_sha = run(["git", "-C", str(checkout), "rev-parse", "HEAD"]).strip()
+    commit_sha = _safe_git(checkout, "rev-parse", "HEAD").strip()
 
     live_pr = json.loads(gh(f"repos/{repo_slug}/pulls/{pr_number}"))
     if str(live_pr.get("state") or "").lower() != "open" or live_pr.get("draft"):
@@ -3111,10 +3343,14 @@ def _commit_and_push_ff(
     gh_bin = os.environ.get("GH", "gh")
     helper = f"!{gh_bin} auth git-credential"
     url = _repo_git_url(repo_slug)
+    push_env = dict(os.environ)
+    push_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    push_env["GIT_TERMINAL_PROMPT"] = "0"
     try:
-        run(
+        subprocess.run(
             [
                 "git",
+                *_SAFE_GIT_CFG,
                 "-C",
                 str(checkout),
                 "-c",
@@ -3122,11 +3358,16 @@ def _commit_and_push_ff(
                 "-c",
                 f"credential.helper={helper}",
                 "push",
+                "--no-verify",
                 "-q",
                 url,
                 f"{commit_sha}:refs/heads/{head_ref}",
             ],
+            env=push_env,
+            capture_output=True,
+            text=True,
             timeout=180,
+            check=True,
         )
     except subprocess.CalledProcessError as exc:
         raise RemediationBlockedError(
@@ -3237,7 +3478,12 @@ def remediate_pr(
             with prepare_remediation_workspace(
                 number, snap, policy, local_repo=local_repo, work_dir=work_dir
             ) as workspace:
+                git_digest_before = _git_control_digest(workspace)
                 answer, model_name = _ask_author_remediation(workspace, snap, action, policy)
+                if _git_control_digest(workspace) != git_digest_before:
+                    _unlink_injected_caches(workspace.injected_cache_links)
+                    raise RemediationBlockedError("remediation modified .git configuration or hooks")
+                _fold_commits_to_initial_head(workspace.checkout, snap.head_sha)
                 if answer.outcome == "escalate" or any(
                     r.disposition is FindingDisposition.ESCALATE for r in answer.responses
                 ):
@@ -3378,10 +3624,16 @@ def route_pr(
         review_map=configured_review_map(config_dir),
     )
     safe_reason = " ".join(reason.splitlines())
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    if reviewer in ("gemini", "claude") and head_sha and os.environ.get("GITHUB_OUTPUT"):
+        try:
+            post_commit_status(rslug, head_sha, "pending", "Waiting for cross-model review")
+        except Exception:  # noqa: BLE001
+            pass
     print(f"reviewer={reviewer}")
     print(f"reason={safe_reason}")
     print(f"pr_number={pr['number']}")
-    print(f"head_sha={(pr.get('head') or {}).get('sha', '')}")
+    print(f"head_sha={head_sha}")
     return 0
 
 

@@ -424,8 +424,8 @@ def discover_remediation_prs(
 def discover_reviewed_open_prs(
     cfg: WatchConfig, *, only_repo: str | None = None
 ) -> list[tuple[RepoTarget, int]]:
-    """Find open `cross-reviewed` PRs across configured repos in 1 Search query."""
-    items = _search_prs(cfg, f"label:{cr.LABEL}", only_repo=only_repo, sort="updated", order="desc")
+    """Find open ready PRs across configured repos in 1 Search query (both pre-review and reviewed)."""
+    items = _search_prs(cfg, "", only_repo=only_repo, sort="updated", order="desc")
     return [(t, num) for t, num, _ in items]
 
 
@@ -435,7 +435,7 @@ def sync_open_pr_thread_statuses(
     only_repo: str | None = None,
     dry_run: bool = False,
 ) -> int:
-    """Sync `cross-review/threads` commit status for all open `cross-reviewed` PRs."""
+    """Sync `cross-review/threads` commit status (`pending` pre-review, `failure`, or `success`)."""
     prs = discover_reviewed_open_prs(cfg, only_repo=only_repo)
     if not prs:
         return 0
@@ -445,6 +445,7 @@ def sync_open_pr_thread_statuses(
             state, desc, unresolved, changed = cr.sync_thread_status(
                 pr_num,
                 repo_slug=target.repo,
+                base=target.base,
                 dry_run=dry_run,
             )
             if changed:
@@ -1217,8 +1218,8 @@ def run_daemon(
                 stop_event.wait(wait_s)
 
         if active_futures:
-            log(f"waiting for {len(active_futures)} in-flight worker(s) to finish cleanly")
-            concurrent.futures.wait(list(active_futures.keys()), timeout=120)
+            log(f"waiting up to 1440s for {len(active_futures)} in-flight worker(s) to finish cleanly")
+            concurrent.futures.wait(list(active_futures.keys()), timeout=1440)
 
     if sync_thread is not None:
         sync_thread.join(timeout=5)
