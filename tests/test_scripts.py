@@ -548,10 +548,12 @@ class TestBootstrapProject(unittest.TestCase):
             self.assertEqual((repo / "AGENTS.md").read_text(encoding="utf-8"), orig_agents)
             self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8").strip(), "@AGENTS.md")
             self.assertTrue((repo / ".scratch/.gitignore").is_file())
+            self.assertTrue((repo / ".operator/.gitignore").is_file())
             self.assertTrue((repo / "tools/doc-budget.sh").is_file())
             self.assertTrue((repo / "tools/hub-merge-gate.sh").is_file())
             self.assertTrue((repo / ".github/workflows/cross-review.yml").is_file())
             self.assertIn("demo-review", (repo / ".github/workflows/cross-review.yml").read_text(encoding="utf-8"))
+            self.assertTrue((sub / ".operator/.gitignore").is_file())
             self.assertTrue((sub / "scripts/doc-budget.sh").is_file())
             self.assertIn("branches: [main]", (sub / ".github/workflows/cross-review.yml").read_text(encoding="utf-8"))
 
@@ -615,6 +617,8 @@ class TestBootstrapProject(unittest.TestCase):
             self.assertEqual(r_init.returncode, 0, r_init.stdout + r_init.stderr)
             agents_txt = (repo / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("## Operator contract", agents_txt)
+            self.assertIn(".operator/YYYY-MM-DD-<slug>.sh", agents_txt)
+            self.assertIn("-sudo.sh", agents_txt)
             self.assertIn("make test", agents_txt)
             self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8").strip(), "@AGENTS.md")
 
@@ -628,6 +632,13 @@ class TestBootstrapProject(unittest.TestCase):
             self.assertIn("refuse", r_sym.stderr)
             self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
 
+            (repo / "scripts/doc-budget.sh").unlink()
+            shutil.rmtree(repo / ".operator")
+            (repo / ".operator").symlink_to(td)
+            r_op_sym = run(["bash", self.script, str(repo), "--no-cross-review"])
+            self.assertEqual(r_op_sym.returncode, 1)
+            self.assertIn("refuse", r_op_sym.stderr)
+
     def test_local_only_mode_installs_into_gitignored_harness_dir_with_clean_git_status(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)
@@ -639,11 +650,17 @@ class TestBootstrapProject(unittest.TestCase):
             self.assertTrue((repo / ".harness/scripts/doc-budget.sh").is_file())
             self.assertTrue((repo / ".harness/scripts/hub-merge-gate.sh").is_file())
             self.assertTrue((repo / ".harness/scripts/crossreview.py").is_file())
+            self.assertTrue((repo / ".operator/.gitignore").is_file())
             self.assertFalse((repo / ".github/workflows/cross-review.yml").exists())
             self.assertFalse((repo / "scripts/doc-budget.sh").exists())
-            # git status MUST be completely empty (zero untracked or modified files!)
+            (repo / ".operator/2026-12-04-deps-sudo.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            (repo / ".operator/2026-12-04-deps.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
             st = run(["git", "-C", str(repo), "status", "--porcelain"])
-            self.assertEqual(st.stdout.strip(), "", f"expected clean git status, got: {st.stdout!r}")
+            self.assertEqual(
+                st.stdout.strip(),
+                "",
+                f"expected clean git status after writing .operator/ scripts, got: {st.stdout!r}",
+            )
 
             r_chk = run(["bash", self.script, str(repo), "--local-only", "--check"])
             self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
@@ -729,6 +746,29 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
                 self.assertEqual(fm["paths"], ["**/*.ts", "**/*.tsx"])
             finally:
                 mod.yaml = real_yaml
+
+    def test_rejects_tracked_files_under_local_or_operator(self) -> None:
+        mod = self._load_validator()
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            git(td, "init", "-b", "development")
+            (td / ".operator").mkdir()
+            (td / ".operator/.gitignore").write_text("*\n", encoding="utf-8")
+            (td / ".operator/2026-12-04-secret.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            try:
+                os.chdir(td)
+                mod.errors.clear()
+                mod.check_no_tracked_local_files()
+                self.assertEqual(mod.errors, [])
+
+                git(td, "add", "-f", ".operator/2026-12-04-secret.sh")
+                mod.errors.clear()
+                mod.check_no_tracked_local_files()
+                self.assertEqual(len(mod.errors), 1)
+                self.assertIn(".operator/2026-12-04-secret.sh", mod.errors[0])
+            finally:
+                os.chdir(orig_cwd)
 
 
 class TestEnforceBranchProtection(unittest.TestCase):

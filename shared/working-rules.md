@@ -8,12 +8,34 @@ The operator is the person you work for in the session.
 ## Steps for the operator
 
 When a step is the operator's to do (sudo, an account, a web console, a file, a decision,
-a play session), give every step in order with the exact commands and paths, ready to
-paste, and a 'done when' check; never a summary they have to ask to expand.
+a play session), give every step in order with exact paths and a "Done when" check; never
+a summary they have to ask to expand.
 
-- Put each command in a fenced `sh` block that starts with the `cd` it runs from.
-- End with a "Done when" check.
-- Settings files go to them as complete files to paste over, never fragments.
+- Single trivial commands (such as `gh pr merge 12`), web-console steps, and decisions go
+  inline in chat, each command in a fenced `sh` block starting with its `cd`.
+- Multi-command shell steps, installs or setup, and anything needing `sudo` go into
+  executable scripts instead of pasted command blocks:
+  - Commit the script where the project keeps its tools (`scripts/`) only when it is
+    reusable across machines and holds no local paths or secrets.
+  - Otherwise write it in `.operator/` at the main checkout root (`YYYY-MM-DD-<slug>.sh`
+    for user commands, `YYYY-MM-DD-<slug>-sudo.sh` for root commands; never inside a
+    worktree, and for a submodule in the superproject's main checkout). Create the folder
+    with `mkdir -p .operator && printf '*\n' > .operator/.gitignore` so git ignores it with
+    no tracked file changed, and keep dated scripts there as a local audit log.
+  - Never call `sudo` inside a script. Every `-sudo.sh` file holds only privileged commands
+    and guards `[[ "${EUID:-$(id -u)}" -eq 0 ]]`; every other `.sh` file holds only
+    unprivileged commands and guards `[[ "${EUID:-$(id -u)}" -ne 0 ]]` so caches and
+    checkouts stay user-owned. When a step mixes root and user work, write both files and
+    put root prerequisites first so `sudo` prompts once at the start; when a root step
+    depends on a long unprivileged build, give two separate commands rather than chaining
+    `&& sudo` after the slow step.
+  - Start every script with `#!/usr/bin/env bash` and `set -euo pipefail`, make it safe to
+    re-run where practical, end it with the "Done when" check, `chmod +x` it, and run
+    `bash -n` (plus `shellcheck` when installed) before handing it off.
+  - In chat, give a fenced `sh` block starting with `cd` to the main checkout, a `cat`
+    line to inspect each script, the run commands (`sudo bash` for `-sudo.sh`, `bash`
+    otherwise), and the "Done when" check.
+- Settings files go as complete files to copy or paste over, never fragments.
 
 ## Git and pull requests
 
@@ -71,18 +93,21 @@ files are kept, follow that.
 
 ## Scratch files
 
-A file a session writes is committed or it is scratch.
+A file a session writes is committed, kept in `.operator/` for the operator to audit and
+run, or scratch.
 
-- Commit a script that runs more than once, or whose output a commit, a pull request or
-  a plan cites, where the project keeps its tools.
+- Commit a script that runs across machines, or whose output a commit, a pull request or a
+  plan cites, where the project keeps its tools.
+- Keep one-off or machine-local operator scripts in `.operator/` at the main checkout
+  root, as above. Do not delete `.operator/` when pushing.
 - Everything else goes in `.scratch/<task>/` at the project's root (`<task>` is the plan
   row or the branch): throwaway scripts, logs, clones, fixtures, build caches and
   `TMPDIR`. Use it in place of `/tmp` and the session's scratchpad.
 - The root is the main checkout, never a worktree (`git worktree list` names it first),
   and for a module the project that pins it (`git rev-parse
   --show-superproject-working-tree`).
-- Create the folder with `mkdir -p .scratch && echo '*' > .scratch/.gitignore`: git then
-  ignores it in every repository, with no tracked file changed.
+- Create the folder with `mkdir -p .scratch && printf '*\n' > .scratch/.gitignore`: git
+  then ignores it in every repository, with no tracked file changed.
 - Delete your `.scratch/<task>/` once the task's work is pushed. Nothing in `.scratch/`
   is needed later, so the operator may empty it at any time.
 

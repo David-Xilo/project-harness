@@ -20,6 +20,9 @@ guard scripts for coding agents.
   `cross-reviewed`. Answer every finding once (fix or reply), resolve addressed threads
   (`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the operator to
   merge. Only the repository owner removes `cross-reviewed` or `cross-review-failed`.
+- **Operator scripts:** Put multi-command, setup, or `sudo` steps for the operator in
+  gitignored `.operator/YYYY-MM-DD-<slug>.sh` at the main checkout root (splitting root
+  commands into `-sudo.sh`); commit reusable project tools in `scripts/` or `shared/`.
 - **Scratch files:** Put throwaway scripts, logs, and fixtures in `.scratch/<task>/` at
   the repository root; delete `.scratch/<task>/` once work is pushed.
 - **Protected paths (never auto-merge):** `AGENTS.md`, `.github/`, `scripts/check.sh`,

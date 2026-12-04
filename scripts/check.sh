@@ -11,7 +11,7 @@ echo "==> Shell syntax (bash -n)"
 sh_files=()
 while IFS= read -r f; do
   sh_files+=("$f")
-done < <(find . -maxdepth 5 -type f -name '*.sh' ! -path './.git/*' ! -path './.scratch/*' | sort)
+done < <(find . -maxdepth 5 -type f -name '*.sh' ! -path './.git/*' ! -path './.scratch/*' ! -path './.operator/*' | sort)
 for f in "${sh_files[@]}"; do
   bash -n "$f"
 done

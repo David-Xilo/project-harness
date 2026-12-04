@@ -329,10 +329,11 @@ ensure_git_exclude_entries() {
 }
 
 
-ensure_scratch_gitignore() {
-  local repo="$1"
-  local dest="$repo/.scratch/.gitignore"
-  if [[ -L "$repo/.scratch" || -L "$dest" ]]; then
+ensure_ignored_dir() {
+  local repo="$1" rel_dir="$2"
+  local dir="$repo/$rel_dir"
+  local dest="$dir/.gitignore"
+  if [[ -L "$dir" || -L "$dest" ]]; then
     echo "refuse   $dest (symlink)" >&2
     failed=1
     return
@@ -354,7 +355,7 @@ ensure_scratch_gitignore() {
     fi
     return
   fi
-  mkdir -p "$repo/.scratch"
+  mkdir -p "$dir"
   printf '*\n' >"$dest"
   echo "wrote    $dest"
 }
@@ -385,6 +386,7 @@ Shared working rules: \`$working_rules_path\`.
 - **Parallelism & queue caps:** Keep written paths disjoint across parallel streams and list written paths on a \`Locks:\` line in each PR body; pause new waves when 3 or more open PRs wait on the operator.
 - **Git & PR rules:** Branch from \`$base\`, open pull requests against \`$base\`, write plain commit subjects with no \`Co-Authored-By:\` or session attribution trailers, and never force-push or rewrite published history.
 - **Cross-model PR review:** Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in every PR body. Answer every review finding once, resolve addressed threads (\`python3 -I scripts/crossreview.py resolve-threads <PR>\`), and stop for the operator to merge.
+- **Operator scripts:** Put multi-command, setup, or \`sudo\` steps for the operator in gitignored \`.operator/YYYY-MM-DD-<slug>.sh\` at the main checkout root (splitting root commands into \`-sudo.sh\`); commit reusable project tools in \`$sdir/\`.
 - **Scratch files:** Put throwaway scripts, logs, and fixtures in \`.scratch/<task>/\` at the repository root and delete them once work is pushed.
 EOF
         echo "wrote    $agents_file (starter contract — review and customize)"
@@ -541,12 +543,13 @@ bootstrap_one_repo() {
   if ((local_only)); then
     effective_sdir=".harness/scripts"
     echo "==> $repo (base: $base, mode: local-only -> $effective_sdir)"
-    ensure_git_exclude_entries "$repo" "/.harness/" "/.scratch/"
+    ensure_git_exclude_entries "$repo" "/.harness/" "/.scratch/" "/.operator/"
   else
     echo "==> $repo (base: $base, scripts: $effective_sdir)"
   fi
 
-  ensure_scratch_gitignore "$repo"
+  ensure_ignored_dir "$repo" ".scratch"
+  ensure_ignored_dir "$repo" ".operator"
 
   if ((enable_doc_budget)); then
     sync_file "$harness_root/shared/doc-budget.sh" "$repo/$effective_sdir/doc-budget.sh" 0755

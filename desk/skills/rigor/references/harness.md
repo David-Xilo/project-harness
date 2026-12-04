@@ -47,5 +47,6 @@ came from one model.
 |---|---|---|
 | Project instruction file | `AGENTS.md` | Edit whichever instruction file the project already has (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`). Never duplicate rules across two files; link or import if a project needs two names. |
 | Project-local skills | `.agents/skills/<name>/` | Reuse the project's existing skill folder if it already has one. Where multiple harnesses share a repo, keep real folders in `.agents/skills/` and symlink `.claude/skills/<name>` to them (Codex skips symlinked skill folders). |
+| Operator scripts | `.operator/YYYY-MM-DD-<slug>.sh` at the main repo root | Matches `shared/working-rules.md`; gitignored local audit log for multi-step or privileged operator actions (`-sudo.sh` split). |
 | Scratch files | `.scratch/<task>/` at the project root | Matches `shared/working-rules.md`; use instead of `/tmp` or a harness scratchpad. |
 | Session transcripts | Harness-native session log, if readable locally | Claude Code: `~/.claude/projects/<slug>/<uuid>.jsonl`; Codex: `~/.codex/sessions/`; Antigravity: brain logs; Gemini CLI: session files. If no local log is readable, check the current conversation context and report the check as partial. |

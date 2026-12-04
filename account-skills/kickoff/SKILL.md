@@ -102,8 +102,12 @@ its own line) or push, as the project's rules say; never merge. When cross-model
 posts findings, answer each once (fix or reply), resolve addressed threads
 (`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the operator.
 When done, close the plan row as the project's rules say. When a step is the operator's,
-write it where the project keeps such steps and say so in your report: numbered, exact
-commands from the folder they run in, a Done when check." No brief files on disk.
+write it where the project keeps such steps, write any multi-command, setup, or `sudo`
+action as executable scripts in gitignored `.operator/YYYY-MM-DD-<slug>[-sudo].sh` at the
+main checkout root (never inside your worktree; commit to `scripts/` only when reusable
+across machines, put root steps in `-sudo.sh`, and check with `bash -n`), and say so in
+your report with the inspect and run commands and a Done when check." No brief files on
+disk.
 
 ## Spawn
 
@@ -225,8 +229,9 @@ hub-merged.
 Reply with: one line (streams started, queued, and the first thing the operator can do
 that unblocks the most); the stream table; each hub-merged PR as a link, and the root
 PR that brings them in, for the operator to read; the operator's steps, each numbered,
-with the
-exact commands in a block starting with `cd`, and a Done when check.
+with a block starting with `cd` that inspects and runs its `.operator/` (or `scripts/`)
+script for multi-command or `sudo` work, or runs a single trivial command inline, and a
+Done when check.
 
 ## Rules
 
