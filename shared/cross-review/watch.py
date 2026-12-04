@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -48,6 +49,7 @@ def _load_crossreview():
 cr = _load_crossreview()
 
 DEFAULT_INTERVAL_S = 60
+DEFAULT_THREAD_SYNC_INTERVAL_S = 30
 DEFAULT_MAX_REVIEWS_PER_TICK = 4
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -298,14 +300,14 @@ def clone_pr_head(repo_slug: str, pr_number: int, dest: Path) -> None:
 
 
 @contextlib.contextmanager
-def watcher_lock(work_dir: Path):
+def watcher_lock(work_dir: Path, lock_name: str = "watch.lock"):
     work_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = work_dir / "watch.lock"
+    lock_path = work_dir / lock_name
     with open(lock_path, "w", encoding="utf-8") as f:
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise cr.LockBusyError("another cross-review watch tick is already running") from None
+            raise cr.LockBusyError(f"another process holds {lock_name}") from None
         try:
             yield
         finally:
@@ -326,6 +328,7 @@ def run_tick(
     *,
     only_repo: str | None = None,
     dry_run: bool = False,
+    sync_threads: bool = True,
 ) -> dict[str, Any]:
     """Run one discovery + review tick. Returns structured summary dict."""
     started = time.monotonic()
@@ -335,14 +338,30 @@ def run_tick(
         "reviewed": 0,
         "skipped": 0,
         "failed": 0,
+        "thread_statuses_updated": 0,
         "dry_run": dry_run,
         "results": [],
     }
+
+    def _run_thread_sync() -> int:
+        try:
+            with watcher_lock(work_dir, "thread-sync.lock"):
+                return sync_open_pr_thread_statuses(cfg, only_repo=only_repo, dry_run=dry_run)
+        except cr.LockBusyError:
+            log("tick: skipped thread status sync (another sync holds thread-sync.lock)")
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            log(f"tick: thread status sync error: {exc}", err=True)
+            summary["thread_status_sync_error"] = str(exc)
+            return 0
+
     candidates = discover_candidate_prs(cfg, only_repo=only_repo)
     summary["candidates"] = len(candidates)
     if not candidates:
         log(f"tick: 0 unreviewed ready PRs across {len(cfg.repos)} configured repo(s)")
     else:
+        if sync_threads:
+            summary["thread_statuses_updated"] += _run_thread_sync()
         locks_dir = work_dir / "locks"
         checkouts_dir = work_dir / "checkouts"
         checkouts_dir.mkdir(parents=True, exist_ok=True)
@@ -439,14 +458,8 @@ def run_tick(
             finally:
                 shutil.rmtree(tmp_checkout, ignore_errors=True)
 
-    try:
-        summary["thread_statuses_updated"] = sync_open_pr_thread_statuses(
-            cfg, only_repo=only_repo, dry_run=dry_run
-        )
-    except Exception as exc:  # noqa: BLE001
-        log(f"tick: thread status sync error: {exc}", err=True)
-        summary["thread_statuses_updated"] = 0
-        summary["thread_status_sync_error"] = str(exc)
+    if sync_threads:
+        summary["thread_statuses_updated"] += _run_thread_sync()
     summary["duration_s"] = round(time.monotonic() - started, 2)
     if not dry_run:
         _write_status(work_dir, summary)
@@ -491,7 +504,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--interval",
         type=int,
         default=int(os.environ.get("CROSS_REVIEW_INTERVAL", str(DEFAULT_INTERVAL_S))),
-        help=f"Seconds between ticks in --daemon mode (default {DEFAULT_INTERVAL_S})",
+        help=f"Seconds between review ticks in --daemon mode (default {DEFAULT_INTERVAL_S})",
+    )
+    p.add_argument(
+        "--thread-sync-interval",
+        type=int,
+        default=int(
+            os.environ.get("CROSS_REVIEW_THREAD_SYNC_INTERVAL", str(DEFAULT_THREAD_SYNC_INTERVAL_S))
+        ),
+        help=f"Seconds between background thread-status syncs in --daemon mode (default {DEFAULT_THREAD_SYNC_INTERVAL_S})",
+    )
+    p.add_argument(
+        "--no-thread-sync",
+        action="store_true",
+        help="Skip thread-status syncing during --once/--daemon ticks (use when a separate --sync-thread-status timer runs)",
     )
     p.add_argument("--repo", default="", help="Restrict this run to one configured owner/repo")
     p.add_argument("--dry-run", action="store_true", help="Discover and route PRs without cloning or posting")
@@ -539,43 +565,80 @@ def main(argv: list[str]) -> int:
 
     if args.sync_thread_status:
         try:
-            with watcher_lock(work_dir):
+            with watcher_lock(work_dir, "thread-sync.lock"):
                 sync_open_pr_thread_statuses(cfg, only_repo=only_repo, dry_run=args.dry_run)
         except cr.LockBusyError:
-            log("sync skipped: another watcher tick is still running")
+            log("sync skipped: another thread-status sync is already running")
         return 0
 
     if args.daemon:
         if args.interval < 10:
             print("error: --interval must be >= 10 seconds", file=sys.stderr)
             return 2
-        stop = {"flag": False}
+        if not args.no_thread_sync and args.thread_sync_interval < 10:
+            print("error: --thread-sync-interval must be >= 10 seconds", file=sys.stderr)
+            return 2
+        stop_event = threading.Event()
 
         def _handle_stop(signum, _frame):
             log(f"received signal {signum}; shutting down after current tick")
-            stop["flag"] = True
+            stop_event.set()
 
         signal.signal(signal.SIGTERM, _handle_stop)
         signal.signal(signal.SIGINT, _handle_stop)
-        log(f"watcher daemon starting: {len(cfg.repos)} repo(s), interval={args.interval}s, work_dir={work_dir}")
-        while not stop["flag"]:
+
+        sync_thread: threading.Thread | None = None
+        if not args.no_thread_sync:
+
+            def _thread_sync_loop() -> None:
+                while not stop_event.is_set():
+                    try:
+                        with watcher_lock(work_dir, "thread-sync.lock"):
+                            sync_open_pr_thread_statuses(cfg, only_repo=only_repo, dry_run=args.dry_run)
+                    except cr.LockBusyError:
+                        log("sync skipped: another thread-status sync holds thread-sync.lock")
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"background thread status sync error: {exc}", err=True)
+                    stop_event.wait(args.thread_sync_interval)
+
+            sync_thread = threading.Thread(
+                target=_thread_sync_loop, name="cross-review-thread-sync", daemon=True
+            )
+            sync_thread.start()
+
+        log(
+            f"watcher daemon starting: {len(cfg.repos)} repo(s), interval={args.interval}s, "
+            f"thread_sync={'off' if args.no_thread_sync else f'{args.thread_sync_interval}s'}, work_dir={work_dir}"
+        )
+        while not stop_event.is_set():
             try:
-                with watcher_lock(work_dir):
-                    run_tick(cfg, work_dir, only_repo=only_repo, dry_run=args.dry_run)
+                with watcher_lock(work_dir, "watch.lock"):
+                    run_tick(
+                        cfg,
+                        work_dir,
+                        only_repo=only_repo,
+                        dry_run=args.dry_run,
+                        sync_threads=False,
+                    )
             except cr.LockBusyError:
                 log("tick skipped: another watcher instance holds watch.lock")
             except Exception as exc:  # noqa: BLE001
                 log(f"tick error: {exc}", err=True)
-            slept = 0
-            while not stop["flag"] and slept < args.interval:
-                time.sleep(min(1, args.interval - slept))
-                slept += 1
+            stop_event.wait(args.interval)
+        if sync_thread is not None:
+            sync_thread.join(timeout=5)
         log("watcher daemon stopped cleanly")
         return 0
 
     try:
-        with watcher_lock(work_dir):
-            run_tick(cfg, work_dir, only_repo=only_repo, dry_run=args.dry_run)
+        with watcher_lock(work_dir, "watch.lock"):
+            run_tick(
+                cfg,
+                work_dir,
+                only_repo=only_repo,
+                dry_run=args.dry_run,
+                sync_threads=not args.no_thread_sync,
+            )
     except cr.LockBusyError:
         log("tick skipped: another watcher tick is still running")
     return 0

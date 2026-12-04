@@ -953,7 +953,29 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             self.assertTrue((tick_work / "status.json").is_file())
             self.assertIn("thread status sync error", err_buf.getvalue())
 
-            # Systemd installer dry-run renders clean unit & timer
+            # Holding watch.lock (e.g., during a long LLM review) must NOT block --sync-thread-status
+            lock_work = root / "work-lock-split"
+            status_posts.clear()
+            live_ctx["state"] = "FAILURE"
+            live_ctx["description"] = "1 unresolved review thread"
+            with watch.watcher_lock(lock_work, "watch.lock"):
+                with mock.patch.object(watch.cr, "gh", side_effect=fake_status_gh), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    rc_sync = watch.main(
+                        [
+                            "watch.py",
+                            "--config",
+                            str(cfg_path),
+                            "--work-dir",
+                            str(lock_work),
+                            "--sync-thread-status",
+                        ]
+                    )
+            self.assertEqual(rc_sync, 0)
+            self.assertEqual(len(status_posts), 1)
+            self.assertIn("state=success", status_posts[0])
+
+            # Systemd installer dry-run renders both watch (60s) and independent threads (30s) units
             r_sd = subprocess.run(
                 [
                     "bash",
@@ -967,6 +989,9 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             )
             self.assertEqual(r_sd.returncode, 0, r_sd.stdout + r_sd.stderr)
             self.assertIn("OnUnitActiveSec=60s", r_sd.stdout)
+            self.assertIn("--once --no-thread-sync", r_sd.stdout)
+            self.assertIn("OnUnitActiveSec=30s", r_sd.stdout)
+            self.assertIn("--sync-thread-status", r_sd.stdout)
             self.assertIn("NoNewPrivileges=true", r_sd.stdout)
 
 

@@ -79,6 +79,9 @@ run [watch.py](watch.py) directly from `project-harness` (or in a cloud VM / con
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --once
    ```
 4. **Deploy on a laptop (`systemd --user`, zero `sudo`) or Linux server (`systemd --system`):**
+   installs both `cross-review-watch.timer` (60s review polling) and an independent
+   `cross-review-threads.timer` (30s thread-status sync using a separate lock so slow
+   reviews never delay flipping `cross-review/threads` to green):
    ```sh
    ./shared/cross-review/deploy/install-systemd.sh --config /abs/path/to/watch-repos.json --user
    # Or on a cloud Linux VM:
