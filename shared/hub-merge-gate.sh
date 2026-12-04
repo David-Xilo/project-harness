@@ -7,7 +7,7 @@
 # Usage:
 #   hub-merge-gate.sh [--pr-json <file>] [--repo-dir <dir>] [--base <branch>]
 #                     [--max-lines <N>] [--allow-path <glob>]... [--deny-path <glob>]...
-#                     [--skip-git] [<pr-number>]
+#                     [--require-cross-review] [--allow-unreviewed] [--skip-git] [<pr-number>]
 #
 # Exit 0 on PASS (prints "PASS <headRefOid>"), exit 1 on REJECT (prints reasons),
 # exit 2 on usage or missing tool error.
@@ -26,6 +26,8 @@ repo_dir=""
 base_branch=""
 max_lines=400
 skip_git=0
+require_cross_review=0
+allow_unreviewed=0
 allow_paths=()
 deny_paths=()
 pr_number=""
@@ -61,6 +63,14 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || usage
       deny_paths+=("$2")
       shift 2
+      ;;
+    --require-cross-review)
+      require_cross_review=1
+      shift
+      ;;
+    --allow-unreviewed)
+      allow_unreviewed=1
+      shift
       ;;
     --skip-git)
       skip_git=1
@@ -112,12 +122,12 @@ else
   [[ -n "$pr_number" ]] || usage
   command -v gh >/dev/null 2>&1 || { echo "error: gh is required without --pr-json" >&2; exit 2; }
   if [[ -n "$repo_dir" ]]; then
-    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body)"
+    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(cd "$repo_dir" && gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   else
-    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body)"
+    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
@@ -219,6 +229,42 @@ else
   ')"
   if ((unresolved_threads > 0)); then
     reject "PR has $unresolved_threads unresolved review thread(s)"
+  fi
+fi
+
+# Reject PRs carrying automated review or remediation failure stop labels, and require
+# completed review + remediation when cross-review applies (unless --allow-unreviewed).
+has_cross_reviewed=0
+has_cross_remediated=0
+while IFS= read -r lbl; do
+  [[ -n "$lbl" ]] || continue
+  case "$lbl" in
+    cross-reviewed)
+      has_cross_reviewed=1
+      ;;
+    cross-remediated)
+      has_cross_remediated=1
+      ;;
+    cross-review-failed | cross-remediation-failed)
+      reject "PR carries failure stop label: $lbl"
+      ;;
+  esac
+done < <(printf '%s' "$payload" | jq -r '(.labels // [])[] | if type == "string" then . else (.name // "") end')
+
+body_has_author_model=0
+if printf '%s\n' "$body" | awk '
+  /^[[:space:]]*(```|~~~)/ { fence = !fence; next }
+  !fence && tolower($0) ~ /^[[:space:]]*[-*+]?[[:space:]]*[*_`]*author-model[*_`]*[[:space:]]*:/ { found = 1; exit }
+  END { exit(found ? 0 : 1) }
+'; then
+  body_has_author_model=1
+fi
+
+if ((!allow_unreviewed)) && ((require_cross_review || body_has_author_model || has_cross_reviewed)); then
+  if ((!has_cross_reviewed)); then
+    reject "PR has not completed cross-model review (missing 'cross-reviewed' label)"
+  elif ((!has_cross_remediated)); then
+    reject "PR has not completed post-review remediation/closure (missing 'cross-remediated' label)"
   fi
 fi
 
