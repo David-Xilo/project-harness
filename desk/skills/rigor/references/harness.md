@@ -9,6 +9,7 @@ Your own tool list comes first: a native tool for the job always beats a row her
 | Job | Examples across harnesses | Fallback when unavailable |
 |---|---|---|
 | Spawn a subagent | Claude Code: `Agent` (`subagent_type: "general-purpose"`); Antigravity: `invoke_subagent`; Codex / Gemini CLI: native subagent tool | Run each role sequentially yourself. Write each role's output to a file in `.scratch/<task>/` before starting the next, and note that the roles shared one context. |
+| List and link subagents or sessions | Antigravity: `manage_subagents` + `conversation://<conversation-id>` markdown links; Claude Code / Codex / Gemini CLI: native session or subagent list + session ID and worktree | `git worktree list` + branch names; omit agent links when no subagent or parallel session is in use. |
 | Choose a subagent's model | The `model` parameter on the subagent tool | Same model in a fresh context. State in the report that opinions came from one model. |
 | Set reasoning effort | The `effort` parameter on the subagent tool (`highest`, `high`, `default`, `low`) | Omit the parameter and use the harness default. |
 | Give a writer its own checkout | Native worktree isolation on the subagent tool, or `git worktree add <path> -b <branch>` before spawning | `git worktree add <path> -b <branch>` before starting the worker. |
