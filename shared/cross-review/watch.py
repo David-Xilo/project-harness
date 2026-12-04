@@ -17,8 +17,8 @@ Search API queries per poll pass:
      `cross-remediation-failed`).
 
 usage:
-  python3 -I shared/cross-review/watch.py --config CONFIG.json [--once | --daemon]
-                                          [--interval 60] [--work-dir DIR]
+  python3 -I shared/cross-review/watch.py --config CONFIG.json [--once | --daemon | --status | --doctor]
+                                          [--interval 60] [--work-dir DIR] [--json] [--offline]
                                           [--repo OWNER/REPO] [--dry-run]
                                           [--ensure-labels] [--sync-thread-status]
 """
@@ -429,24 +429,86 @@ def discover_reviewed_open_prs(
     return [(t, num) for t, num, _ in items]
 
 
+def _is_lock_held(lock_path: Path) -> bool:
+    """Return True when another open file descriptor currently holds an exclusive flock on `lock_path`."""
+    if not lock_path.is_file():
+        return False
+    try:
+        with open(lock_path, "a", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
+def _is_pr_locked(locks_dir: Path, repo_slug: str, pr_number: int) -> bool:
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", repo_slug or "repo")
+    return _is_lock_held(locks_dir / f"cross-review-{slug}-pr-{pr_number}.lock")
+
+
+def _read_status_file(work_dir: Path) -> dict[str, Any]:
+    status_path = work_dir / "status.json"
+    if not status_path.is_file():
+        return {}
+    try:
+        raw = json.loads(status_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _active_phase_map(work_dir: Path) -> dict[tuple[str, int], str]:
+    """Map `(repo_slug.lower(), pr_number) -> phase_desc` for currently running daemon jobs."""
+    data = _read_status_file(work_dir)
+    out: dict[tuple[str, int], str] = {}
+    for entry in data.get("in_flight") or []:
+        if not isinstance(entry, dict):
+            continue
+        rslug = str(entry.get("repo") or "").strip().lower()
+        pr_num = entry.get("pr")
+        if not rslug or not isinstance(pr_num, int):
+            continue
+        desc = str(entry.get("phase_desc") or "").strip()
+        if not desc:
+            stage = str(entry.get("stage") or "review")
+            prov = str(entry.get("provider") or "model")
+            phase = str(entry.get("phase") or "running")
+            desc = f"{'Reviewing' if stage == 'review' else 'Remediating'} via {prov} ({phase})"
+        out[(rslug, pr_num)] = desc
+    return out
+
+
 def sync_open_pr_thread_statuses(
     cfg: WatchConfig,
     *,
+    work_dir: Path | None = None,
     only_repo: str | None = None,
     dry_run: bool = False,
 ) -> int:
-    """Sync `cross-review/threads` commit status (`pending` pre-review, `failure`, or `success`)."""
+    """Sync `cross-review/threads` commit status (`pending` pre-review/active, `failure`, or `success`)."""
     prs = discover_reviewed_open_prs(cfg, only_repo=only_repo)
     if not prs:
         return 0
+    phase_map = _active_phase_map(work_dir) if work_dir is not None else {}
+    locks_dir = (work_dir / "locks") if work_dir is not None else None
     updated = 0
     for target, pr_num in prs:
         try:
+            active_desc: str | None = None
+            if locks_dir is not None and _is_pr_locked(locks_dir, target.repo, pr_num):
+                active_desc = phase_map.get((target.repo.lower(), pr_num)) or (
+                    "Cross-review or author remediation in progress"
+                )
             state, desc, unresolved, changed = cr.sync_thread_status(
                 pr_num,
                 repo_slug=target.repo,
                 base=target.base,
                 dry_run=dry_run,
+                active_phase_desc=active_desc,
             )
             if changed:
                 prefix = "would set" if dry_run else "set"
@@ -568,6 +630,9 @@ class WorkScheduler:
     def active_count(self) -> int:
         return len(self._in_flight)
 
+    def is_in_flight(self, repo_slug: str, pr_number: int) -> bool:
+        return (repo_slug.lower(), pr_number) in self._in_flight
+
     def interleave_round_robin(self, items: list[FleetWorkItem]) -> list[FleetWorkItem]:
         """Order Stage 2 ahead of Stage 1, and interleave repositories round-robin (oldest first)."""
         ordered: list[FleetWorkItem] = []
@@ -645,12 +710,95 @@ class WorkScheduler:
             self._cooldown_until.pop(item.key, None)
 
 
+def plan_daemon_dispatch(
+    scheduler: WorkScheduler,
+    snapshot: cr.PrSnapshot,
+    policy: cr.RepoPolicy,
+) -> str:
+    """Pure daemon dispatch decision matching `CrossReviewSpec.daemonDispatch`."""
+    if scheduler.is_in_flight(policy.repo_slug, snapshot.number):
+        return "in_flight_skip"
+    action = cr.plan_pr_action(snapshot, policy, allow_failed=False)
+    if isinstance(action, cr.SkipAction):
+        return "idle_skip"
+    if isinstance(action, cr.ReviewAction):
+        return "dispatch_review"
+    if isinstance(action, cr.FastFinishRemediationAction):
+        return "dispatch_fast_resolve" if action.threads_to_resolve else "dispatch_fast_clean"
+    return "dispatch_remediate"
+
+
 def _write_status(work_dir: Path, payload: dict[str, Any]) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
-    tmp = work_dir / f"status.json.{os.getpid()}.tmp"
+    tmp = work_dir / f"status.json.{os.getpid()}.{threading.get_ident()}.tmp"
     dst = work_dir / "status.json"
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     tmp.replace(dst)
+
+
+class ActiveJobTracker:
+    """Thread-safe tracker writing live `in_flight` phases to `status.json` and GitHub commit statuses."""
+
+    def __init__(self, work_dir: Path, recent_results: deque[dict[str, Any]], *, dry_run: bool = False) -> None:
+        self._work_dir = work_dir
+        self._recent = recent_results
+        self._dry_run = dry_run
+        self._lock = threading.Lock()
+        self._jobs: dict[tuple[str, int], dict[str, Any]] = {}
+
+    def flush(self, *, mode: str = "daemon") -> None:
+        if self._dry_run:
+            return
+        with self._lock:
+            payload = {
+                "timestamp": _now_iso(),
+                "pid": os.getpid(),
+                "mode": mode,
+                "in_flight": list(self._jobs.values()),
+                "recent_results": list(self._recent),
+            }
+            _write_status(self._work_dir, payload)
+
+    def start_job(self, item: FleetWorkItem) -> None:
+        key = (item.key.repo_slug.lower(), item.key.pr_number)
+        verb = "Reviewing" if item.key.stage == "review" else "Remediating"
+        with self._lock:
+            self._jobs[key] = {
+                "repo": item.key.repo_slug,
+                "pr": item.key.pr_number,
+                "stage": item.key.stage,
+                "provider": item.provider,
+                "phase": "starting",
+                "phase_desc": f"{verb} via {item.provider} (starting)",
+                "head_sha": item.snapshot.head_sha if item.snapshot else "",
+                "started_at": _now_iso(),
+                "updated_at": _now_iso(),
+            }
+        self.flush()
+
+    def update_phase(self, item: FleetWorkItem, phase: str, head_sha: str, desc: str) -> None:
+        key = (item.key.repo_slug.lower(), item.key.pr_number)
+        with self._lock:
+            entry = self._jobs.get(key)
+            if entry is not None:
+                entry["phase"] = phase
+                entry["phase_desc"] = desc
+                if head_sha:
+                    entry["head_sha"] = head_sha
+                entry["updated_at"] = _now_iso()
+        self.flush()
+        if not self._dry_run and head_sha and desc:
+            try:
+                cr.post_commit_status(item.target.repo, head_sha, "pending", desc[:140])
+            except Exception as exc:  # noqa: BLE001
+                log(f"{item.target.repo}#{item.key.pr_number}: pending status update error: {exc}", err=True)
+
+    def finish_job(self, item: FleetWorkItem, result: dict[str, Any]) -> None:
+        key = (item.key.repo_slug.lower(), item.key.pr_number)
+        with self._lock:
+            self._jobs.pop(key, None)
+            self._recent.appendleft({**result, "finished_at": _now_iso()})
+        self.flush()
 
 
 def _execute_review_item(
@@ -658,6 +806,9 @@ def _execute_review_item(
     cfg: WatchConfig,
     work_dir: Path,
     slot_pool: ProviderSlotPool,
+    *,
+    stop_event: threading.Event | None = None,
+    tracker: ActiveJobTracker | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Execute one Stage 1 review item inside a worker thread. Returns (result_dict, transient_err)."""
     target = item.target
@@ -665,65 +816,101 @@ def _execute_review_item(
     locks_dir = work_dir / "locks"
     checkouts_dir = work_dir / "checkouts"
     checkouts_dir.mkdir(parents=True, exist_ok=True)
+    need_status_recovery = False
 
-    with slot_pool.try_acquire(item.provider) as slot:
-        if slot is None:
-            return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "slot_busy"}, False
-        pr_start = time.monotonic()
-        safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", target.repo)
-        tmp_checkout = Path(tempfile.mkdtemp(prefix=f"{safe_slug}-pr-{pr_num}-", dir=str(checkouts_dir)))
-        try:
-            log(f"{target.repo}#{pr_num}: cloning PR head for {item.provider} review ({item.reason})")
-            clone_pr_head(target.repo, pr_num, tmp_checkout)
-            code = cr.review_pr(
-                pr_num,
-                tmp_checkout,
-                base=target.base,
-                config_dir=tmp_checkout,
-                dry_run=False,
-                reviewer_mode="auto",
-                repo_slug=target.repo,
-                expected_owner=cfg.owner,
-                apply_labels=True,
-                extra_rule_files=list(target.extra_rule_files),
-                extra_prompt_text=target.prompt_text,
-                claude_model=target.claude_model,
-                claude_effort=target.claude_effort,
-                gemini_model=target.gemini_model,
-                review_map_override=target.review_map,
-                lock_dir=locks_dir,
-            )
-            elapsed = round(time.monotonic() - pr_start, 1)
-            if code == 0:
-                log(f"{target.repo}#{pr_num}: review done via {item.provider} in {elapsed}s")
+    def _on_phase(phase: str, sha: str, desc: str) -> None:
+        if tracker is not None:
+            tracker.update_phase(item, phase, sha, desc)
+
+    try:
+        with slot_pool.try_acquire(item.provider) as slot:
+            if slot is None:
+                return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "slot_busy"}, False
+            if stop_event is not None and stop_event.is_set():
+                return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "interrupted"}, False
+            pr_start = time.monotonic()
+            safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", target.repo)
+            tmp_checkout = Path(tempfile.mkdtemp(prefix=f"{safe_slug}-pr-{pr_num}-", dir=str(checkouts_dir)))
+            try:
+                if tracker is not None:
+                    tracker.update_phase(item, "cloning", "", f"Reviewing via {item.provider} (cloning)")
+                log(f"{target.repo}#{pr_num}: cloning PR head for {item.provider} review ({item.reason})")
+                clone_pr_head(target.repo, pr_num, tmp_checkout)
+                code = cr.review_pr(
+                    pr_num,
+                    tmp_checkout,
+                    base=target.base,
+                    config_dir=tmp_checkout,
+                    dry_run=False,
+                    reviewer_mode="auto",
+                    repo_slug=target.repo,
+                    expected_owner=cfg.owner,
+                    apply_labels=True,
+                    extra_rule_files=list(target.extra_rule_files),
+                    extra_prompt_text=target.prompt_text,
+                    claude_model=target.claude_model,
+                    claude_effort=target.claude_effort,
+                    gemini_model=target.gemini_model,
+                    review_map_override=target.review_map,
+                    lock_dir=locks_dir,
+                    shutdown_event=stop_event,
+                    phase_cb=_on_phase,
+                )
+                elapsed = round(time.monotonic() - pr_start, 1)
+                if code == 0:
+                    log(f"{target.repo}#{pr_num}: review done via {item.provider} in {elapsed}s")
+                    return (
+                        {
+                            "repo": target.repo,
+                            "pr": pr_num,
+                            "stage": "review",
+                            "status": "reviewed",
+                            "reviewer": item.provider,
+                            "duration_s": elapsed,
+                        },
+                        False,
+                    )
+                if code == cr.INTERRUPTED_EXIT_CODE:
+                    need_status_recovery = True
+                    log(f"{target.repo}#{pr_num}: review interrupted by shutdown after {elapsed}s")
+                    return (
+                        {
+                            "repo": target.repo,
+                            "pr": pr_num,
+                            "stage": "review",
+                            "status": "interrupted",
+                            "reviewer": item.provider,
+                            "duration_s": elapsed,
+                        },
+                        False,
+                    )
+                need_status_recovery = True
+                log(f"{target.repo}#{pr_num}: review failed via {item.provider} in {elapsed}s", err=True)
                 return (
                     {
                         "repo": target.repo,
                         "pr": pr_num,
                         "stage": "review",
-                        "status": "reviewed",
+                        "status": "failed",
                         "reviewer": item.provider,
                         "duration_s": elapsed,
                     },
                     False,
                 )
-            log(f"{target.repo}#{pr_num}: review failed via {item.provider} in {elapsed}s", err=True)
-            return (
-                {
-                    "repo": target.repo,
-                    "pr": pr_num,
-                    "stage": "review",
-                    "status": "failed",
-                    "reviewer": item.provider,
-                    "duration_s": elapsed,
-                },
-                False,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log(f"{target.repo}#{pr_num}: clone/review error: {exc}", err=True)
-            return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "error"}, True
-        finally:
-            shutil.rmtree(tmp_checkout, ignore_errors=True)
+            except Exception as exc:  # noqa: BLE001
+                need_status_recovery = True
+                if stop_event is not None and stop_event.is_set():
+                    return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "interrupted"}, False
+                log(f"{target.repo}#{pr_num}: clone/review error: {exc}", err=True)
+                return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "error"}, True
+            finally:
+                shutil.rmtree(tmp_checkout, ignore_errors=True)
+    finally:
+        if need_status_recovery:
+            try:
+                cr.sync_thread_status(pr_num, repo_slug=target.repo, base=target.base)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _execute_remediate_item(
@@ -731,37 +918,86 @@ def _execute_remediate_item(
     cfg: WatchConfig,
     work_dir: Path,
     slot_pool: ProviderSlotPool,
+    *,
+    stop_event: threading.Event | None = None,
+    tracker: ActiveJobTracker | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Execute one Stage 2 remediation item inside a worker thread. Returns (result_dict, transient_err)."""
     target = item.target
     pr_num = item.key.pr_number
     locks_dir = work_dir / "locks"
     policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir, enable_remediation=cfg.enable_remediation)
+    need_status_recovery = False
 
-    with slot_pool.try_acquire(item.provider, repo_slug=target.repo, is_remediate=True) as slot:
-        if slot is None:
-            return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "slot_busy"}, False
-        pr_start = time.monotonic()
-        log(
-            f"{target.repo}#{pr_num}: starting {item.provider} author remediation "
-            f"({'local worktree' if item.local_repo else 'ephemeral clone'}; {item.reason})"
-        )
-        outcome = cr.remediate_pr(
-            pr_num,
-            policy,
-            local_repo=item.local_repo,
-            work_dir=work_dir,
-            snapshot=item.snapshot,
-            apply_labels=True,
-            dry_run=False,
-        )
-        elapsed = round(time.monotonic() - pr_start, 1)
-        if outcome.status in ("remediated", "fast_remediated"):
+    def _on_phase(phase: str, sha: str, desc: str) -> None:
+        if tracker is not None:
+            tracker.update_phase(item, phase, sha, desc)
+
+    try:
+        with slot_pool.try_acquire(item.provider, repo_slug=target.repo, is_remediate=True) as slot:
+            if slot is None:
+                return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "slot_busy"}, False
+            if stop_event is not None and stop_event.is_set():
+                return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "interrupted"}, False
+            pr_start = time.monotonic()
             log(
-                f"{target.repo}#{pr_num}: {outcome.status} via {item.provider} in {elapsed}s "
-                f"(pushed={outcome.pushed_sha[:12] if outcome.pushed_sha else 'none'}, "
-                f"resolved={outcome.threads_resolved})"
+                f"{target.repo}#{pr_num}: starting {item.provider} author remediation "
+                f"({'local worktree' if item.local_repo else 'ephemeral clone'}; {item.reason})"
             )
+            outcome = cr.remediate_pr(
+                pr_num,
+                policy,
+                local_repo=item.local_repo,
+                work_dir=work_dir,
+                snapshot=item.snapshot,
+                apply_labels=True,
+                dry_run=False,
+                shutdown_event=stop_event,
+                phase_cb=_on_phase,
+            )
+            elapsed = round(time.monotonic() - pr_start, 1)
+            if outcome.status in ("remediated", "fast_remediated"):
+                log(
+                    f"{target.repo}#{pr_num}: {outcome.status} via {item.provider} in {elapsed}s "
+                    f"(pushed={outcome.pushed_sha[:12] if outcome.pushed_sha else 'none'}, "
+                    f"resolved={outcome.threads_resolved})"
+                )
+                return (
+                    {
+                        "repo": target.repo,
+                        "pr": pr_num,
+                        "stage": "remediate",
+                        "status": outcome.status,
+                        "author": item.provider,
+                        "pushed_sha": outcome.pushed_sha,
+                        "threads_resolved": outcome.threads_resolved,
+                        "duration_s": elapsed,
+                    },
+                    False,
+                )
+            if outcome.status == "interrupted":
+                need_status_recovery = True
+                log(f"{target.repo}#{pr_num}: remediation interrupted by shutdown after {elapsed}s")
+                return (
+                    {
+                        "repo": target.repo,
+                        "pr": pr_num,
+                        "stage": "remediate",
+                        "status": "interrupted",
+                        "author": item.provider,
+                        "duration_s": elapsed,
+                    },
+                    False,
+                )
+            if outcome.status == "skipped":
+                return (
+                    {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "skipped", "reason": outcome.reason},
+                    False,
+                )
+            if outcome.status == "lock_busy":
+                return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "slot_busy"}, False
+            need_status_recovery = True
+            log(f"{target.repo}#{pr_num}: remediation {outcome.status} in {elapsed}s: {outcome.reason}", err=True)
             return (
                 {
                     "repo": target.repo,
@@ -769,32 +1005,17 @@ def _execute_remediate_item(
                     "stage": "remediate",
                     "status": outcome.status,
                     "author": item.provider,
-                    "pushed_sha": outcome.pushed_sha,
-                    "threads_resolved": outcome.threads_resolved,
+                    "reason": outcome.reason,
                     "duration_s": elapsed,
                 },
-                False,
+                outcome.status == "failed",
             )
-        if outcome.status == "skipped":
-            return (
-                {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "skipped", "reason": outcome.reason},
-                False,
-            )
-        if outcome.status == "lock_busy":
-            return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "slot_busy"}, False
-        log(f"{target.repo}#{pr_num}: remediation {outcome.status} in {elapsed}s: {outcome.reason}", err=True)
-        return (
-            {
-                "repo": target.repo,
-                "pr": pr_num,
-                "stage": "remediate",
-                "status": outcome.status,
-                "author": item.provider,
-                "reason": outcome.reason,
-                "duration_s": elapsed,
-            },
-            outcome.status == "failed",
-        )
+    finally:
+        if need_status_recovery:
+            try:
+                cr.sync_thread_status(pr_num, repo_slug=target.repo, base=target.base)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _discover_stage_items(
@@ -804,6 +1025,7 @@ def _discover_stage_items(
     *,
     only_repo: str | None = None,
     dry_run: bool = False,
+    skip_in_flight: set[tuple[str, int]] | None = None,
 ) -> tuple[
     list[FleetWorkItem],
     list[tuple[RepoTarget, cr.RepoPolicy, cr.PrSnapshot, cr.FastFinishRemediationAction]],
@@ -834,6 +1056,8 @@ def _discover_stage_items(
         raw_rem_candidates = []
 
     for target, pr_num in raw_rev_candidates:
+        if skip_in_flight and (target.repo.lower(), pr_num) in skip_in_flight:
+            continue
         try:
             live_pr = json.loads(cr.fetch(f"repos/{target.repo}/pulls/{pr_num}"))
         except Exception as exc:  # noqa: BLE001
@@ -864,6 +1088,8 @@ def _discover_stage_items(
 
     for target, pr_num, sort_ts in raw_rem_candidates:
         if not target.remediate:
+            continue
+        if skip_in_flight and (target.repo.lower(), pr_num) in skip_in_flight:
             continue
         policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir, enable_remediation=cfg.enable_remediation)
         try:
@@ -925,7 +1151,7 @@ def run_tick(
     def _run_thread_sync() -> int:
         try:
             with watcher_lock(work_dir, "thread-sync.lock"):
-                return sync_open_pr_thread_statuses(cfg, only_repo=only_repo, dry_run=dry_run)
+                return sync_open_pr_thread_statuses(cfg, work_dir=work_dir, only_repo=only_repo, dry_run=dry_run)
         except cr.LockBusyError:
             log("tick: skipped thread status sync (another sync holds thread-sync.lock)")
             return 0
@@ -1117,7 +1343,7 @@ def run_daemon(
             while not stop_event.is_set():
                 try:
                     with watcher_lock(work_dir, "thread-sync.lock"):
-                        sync_open_pr_thread_statuses(cfg, only_repo=only_repo, dry_run=dry_run)
+                        sync_open_pr_thread_statuses(cfg, work_dir=work_dir, only_repo=only_repo, dry_run=dry_run)
                 except cr.LockBusyError:
                     pass
                 except Exception as exc:  # noqa: BLE001
@@ -1132,6 +1358,7 @@ def run_daemon(
     scheduler = WorkScheduler(cfg.budget)
     slot_pool = ProviderSlotPool(work_dir / "locks", cfg.budget)
     recent_results: deque[dict[str, Any]] = deque(maxlen=50)
+    tracker = ActiveJobTracker(work_dir, recent_results, dry_run=dry_run)
     active_futures: dict[concurrent.futures.Future, FleetWorkItem] = {}
 
     log(
@@ -1159,7 +1386,7 @@ def run_daemon(
                     res = {"repo": item.target.repo, "pr": item.key.pr_number, "stage": item.key.stage, "status": "error"}
                     transient_err = True
                 scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=now)
-                recent_results.appendleft(res)
+                tracker.finish_job(item, res)
                 if item.key.stage == "review" and res.get("status") == "reviewed":
                     immediate_recheck = True
 
@@ -1174,11 +1401,27 @@ def run_daemon(
                         discovered_locals,
                         only_repo=only_repo,
                         dry_run=dry_run,
+                        skip_in_flight=set(scheduler._in_flight.keys()),
                     )
                     for _, policy, snap, _ in fast_items:
-                        out_fast = cr.remediate_pr(snap.number, policy, snapshot=snap, apply_labels=True, dry_run=dry_run)
+                        if scheduler.is_in_flight(policy.repo_slug, snap.number):
+                            continue
+                        out_fast = cr.remediate_pr(
+                            snap.number,
+                            policy,
+                            snapshot=snap,
+                            apply_labels=True,
+                            dry_run=dry_run,
+                            shutdown_event=stop_event,
+                        )
                         recent_results.appendleft(
-                            {"repo": policy.repo_slug, "pr": snap.number, "stage": "remediate", "status": out_fast.status}
+                            {
+                                "repo": policy.repo_slug,
+                                "pr": snap.number,
+                                "stage": "remediate",
+                                "status": out_fast.status,
+                                "finished_at": _now_iso(),
+                            }
                         )
                     admitted = scheduler.select_dispatchable(work_items, now_monotonic=now)
                     for item in admitted:
@@ -1186,26 +1429,23 @@ def run_daemon(
                             log(f"dry-run: would dispatch {item.key.stage} for {item.target.repo}#{item.key.pr_number} via {item.provider}")
                             continue
                         scheduler.mark_started(item)
+                        tracker.start_job(item)
                         fn = _execute_review_item if item.key.stage == "review" else _execute_remediate_item
-                        fut = executor.submit(fn, item, cfg, work_dir, slot_pool)
+                        fut = executor.submit(
+                            fn,
+                            item,
+                            cfg,
+                            work_dir,
+                            slot_pool,
+                            stop_event=stop_event,
+                            tracker=tracker,
+                        )
                         active_futures[fut] = item
                 except Exception as exc:  # noqa: BLE001
                     log(f"daemon discovery error: {exc}", err=True)
 
                 next_poll_at = time.monotonic() + interval_s
-                if not dry_run:
-                    _write_status(
-                        work_dir,
-                        {
-                            "timestamp": _now_iso(),
-                            "mode": "daemon",
-                            "in_flight": [
-                                {"repo": it.key.repo_slug, "pr": it.key.pr_number, "stage": it.key.stage, "provider": it.provider}
-                                for it in active_futures.values()
-                            ],
-                            "recent_results": list(recent_results),
-                        },
-                    )
+                tracker.flush(mode="daemon")
 
             wait_s = max(0.5, next_poll_at - time.monotonic())
             if active_futures:
@@ -1220,7 +1460,19 @@ def run_daemon(
         if active_futures:
             log(f"waiting up to 1440s for {len(active_futures)} in-flight worker(s) to finish cleanly")
             concurrent.futures.wait(list(active_futures.keys()), timeout=1440)
+            drain_now = time.monotonic()
+            for fut, item in list(active_futures.items()):
+                if fut.done():
+                    active_futures.pop(fut, None)
+                    try:
+                        res, transient_err = fut.result()
+                    except Exception:  # noqa: BLE001
+                        res = {"repo": item.target.repo, "pr": item.key.pr_number, "stage": item.key.stage, "status": "interrupted"}
+                        transient_err = False
+                    scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=drain_now)
+                    tracker.finish_job(item, res)
 
+    tracker.flush(mode="daemon_stopped")
     if sync_thread is not None:
         sync_thread.join(timeout=5)
     log("watcher daemon stopped cleanly")
@@ -1234,6 +1486,504 @@ def default_work_dir() -> Path:
     if xdg:
         return Path(xdg) / "project-harness-cross-review"
     return Path.home() / ".cache" / "project-harness-cross-review"
+
+
+def _parse_iso_utc(raw: str) -> dt.datetime | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def _fmt_elapsed(seconds: int | float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "-"
+    total = int(round(seconds))
+    mins, secs = divmod(total, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}h{mins:02d}m{secs:02d}s"
+    if mins > 0:
+        return f"{mins}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def _read_proc_apparmor(pid: int | str = "self") -> str:
+    attr_path = Path(f"/proc/{pid}/attr/current")
+    if not attr_path.is_file():
+        return "unavailable"
+    try:
+        return attr_path.read_text(encoding="utf-8", errors="replace").strip() or "unknown"
+    except OSError:
+        return "unreadable"
+
+
+def _read_proc_no_new_privs(pid: int | str = "self") -> int | None:
+    status_path = Path(f"/proc/{pid}/status")
+    if not status_path.is_file():
+        return None
+    try:
+        for line in status_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("NoNewPrivs:"):
+                return int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _inspect_systemd_daemon() -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "systemd_state": "unknown",
+        "main_pid": 0,
+        "kill_mode": "",
+        "apparmor": "unavailable",
+    }
+    if not shutil.which("systemctl"):
+        return info
+    try:
+        proc = subprocess.run(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "cross-review-watch.service",
+                "--property=ActiveState,MainPID,KillMode,LoadState",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return info
+        kv: dict[str, str] = {}
+        for ln in proc.stdout.splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                kv[k.strip()] = v.strip()
+        if kv.get("LoadState") == "not-found":
+            info["systemd_state"] = "not-installed"
+            return info
+        info["systemd_state"] = kv.get("ActiveState") or "unknown"
+        info["kill_mode"] = kv.get("KillMode") or ""
+        pid = int(kv.get("MainPID") or "0")
+        info["main_pid"] = pid
+        if pid > 0:
+            info["apparmor"] = _read_proc_apparmor(pid)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return info
+
+
+def _provider_slot_usage(locks_dir: Path, budget: SchedulerBudget) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for prov in ("claude", "gemini"):
+        busy = 0
+        for idx in range(budget.max_per_provider):
+            if _is_lock_held(locks_dir / f"slot-{prov}-{idx}.lock"):
+                busy += 1
+        out[prov] = {"busy": busy, "capacity": budget.max_per_provider}
+    return out
+
+
+def collect_fleet_status(
+    cfg: WatchConfig,
+    work_dir: Path,
+    *,
+    only_repo: str | None = None,
+    offline: bool = False,
+) -> dict[str, Any]:
+    """Build a read-only fleet snapshot combining local daemon locks, `status.json`, and open GitHub PRs."""
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    locks_dir = work_dir / "locks"
+    daemon_locked = _is_lock_held(work_dir / "watch-daemon.lock")
+    once_locked = _is_lock_held(work_dir / "watch.lock")
+    sysd = _inspect_systemd_daemon()
+    status_data = _read_status_file(work_dir)
+    slots = _provider_slot_usage(locks_dir, cfg.budget)
+
+    in_flight: list[dict[str, Any]] = []
+    in_flight_keys: set[tuple[str, int]] = set()
+    for raw_job in status_data.get("in_flight") or []:
+        if not isinstance(raw_job, dict):
+            continue
+        rslug = str(raw_job.get("repo") or "").strip()
+        pr_num = raw_job.get("pr")
+        if not rslug or not isinstance(pr_num, int):
+            continue
+        if only_repo and rslug.lower() != only_repo.lower():
+            continue
+        pr_locked = _is_pr_locked(locks_dir, rslug, pr_num)
+        if not (daemon_locked or once_locked or pr_locked):
+            continue
+        started_str = str(raw_job.get("started_at") or "")
+        started_dt = _parse_iso_utc(started_str)
+        elapsed_s = round((now_dt - started_dt).total_seconds(), 1) if started_dt else None
+        in_flight_keys.add((rslug.lower(), pr_num))
+        in_flight.append(
+            {
+                "repo": rslug,
+                "pr": pr_num,
+                "stage": str(raw_job.get("stage") or "review"),
+                "provider": str(raw_job.get("provider") or ""),
+                "phase": str(raw_job.get("phase") or "running"),
+                "phase_desc": str(raw_job.get("phase_desc") or ""),
+                "started_at": started_str,
+                "elapsed_s": elapsed_s,
+                "url": f"https://github.com/{rslug}/pull/{pr_num}",
+            }
+        )
+
+    queued: list[dict[str, Any]] = []
+    escalated: list[dict[str, Any]] = []
+    ready: list[dict[str, Any]] = []
+    untracked: list[dict[str, Any]] = []
+    github_error = ""
+
+    if not offline:
+        by_slug = cfg.by_slug()
+        if only_repo:
+            target_one = by_slug.get(only_repo.lower())
+            if target_one is None:
+                raise ValueError(f"--repo {only_repo!r} is not listed in config")
+            by_slug = {only_repo.lower(): target_one}
+            q = f"is:pr is:open draft:false repo:{target_one.repo} author:{cfg.owner}"
+        else:
+            q = f"is:pr is:open draft:false author:{cfg.owner}"
+        try:
+            encoded = urllib.parse.quote(q, safe="")
+            raw = cr.gh(f"search/issues?q={encoded}&sort=updated&order=desc&per_page=100")
+            items = (json.loads(raw) or {}).get("items") or []
+            for item in items:
+                slug = _slug_from_repository_url(str(item.get("repository_url") or ""))
+                target = by_slug.get(slug.lower())
+                if target is None:
+                    continue
+                num = item.get("number")
+                if not isinstance(num, int) or num <= 0:
+                    continue
+                labels = sorted(
+                    str(lbl.get("name") or "")
+                    for lbl in (item.get("labels") or [])
+                    if isinstance(lbl, dict) and lbl.get("name")
+                )
+                label_set = set(labels)
+                title = str(item.get("title") or "")
+                url = str(item.get("html_url") or f"https://github.com/{target.repo}/pull/{num}")
+                body = str(item.get("body") or "")
+                mapping = dict(target.review_map or cfg.review_map or cr.DEFAULT_REVIEW_MAP)
+                author_fam, _ = cr._author_family_from_body(body, mapping)
+
+                if (target.repo.lower(), num) in in_flight_keys:
+                    for job in in_flight:
+                        if job["repo"].lower() == target.repo.lower() and job["pr"] == num:
+                            job["title"] = title
+                            job["labels"] = labels
+                    continue
+
+                rec = {
+                    "repo": target.repo,
+                    "pr": num,
+                    "title": title,
+                    "labels": labels,
+                    "author_model": author_fam or "",
+                    "url": url,
+                }
+                if cr.FAILED in label_set or cr.REMEDIATION_FAILED in label_set:
+                    rec["blocker"] = cr.FAILED if cr.FAILED in label_set else cr.REMEDIATION_FAILED
+                    escalated.append(rec)
+                elif cr.LABEL in label_set and cr.REMEDIATED in label_set:
+                    ready.append(rec)
+                elif author_fam is None:
+                    untracked.append(rec)
+                elif cr.LABEL not in label_set:
+                    rec["next_stage"] = "review"
+                    rec["provider"] = mapping[author_fam]
+                    queued.append(rec)
+                elif cfg.enable_remediation and target.remediate:
+                    rec["next_stage"] = "remediate"
+                    rec["provider"] = author_fam
+                    queued.append(rec)
+                else:
+                    ready.append(rec)
+        except Exception as exc:  # noqa: BLE001
+            github_error = str(exc)
+
+    recent = [
+        r
+        for r in (status_data.get("recent_results") or [])
+        if isinstance(r, dict) and (not only_repo or str(r.get("repo") or "").lower() == only_repo.lower())
+    ][:10]
+
+    return {
+        "timestamp": _now_iso(),
+        "daemon": {
+            "running": daemon_locked or sysd["systemd_state"] == "active",
+            "lock_held": daemon_locked,
+            "systemd_state": sysd["systemd_state"],
+            "main_pid": sysd["main_pid"],
+            "kill_mode": sysd["kill_mode"],
+            "apparmor": sysd["apparmor"],
+            "last_status_at": str(status_data.get("timestamp") or ""),
+            "provider_slots": slots,
+        },
+        "in_flight": in_flight,
+        "queued": queued,
+        "escalated": escalated,
+        "ready": ready,
+        "untracked": untracked,
+        "recent_results": recent,
+        **({"github_error": github_error} if github_error else {}),
+    }
+
+
+def format_fleet_status(report: dict[str, Any]) -> str:
+    d = report["daemon"]
+    state_word = "active" if d["running"] else "stopped"
+    pid_part = f"pid {d['main_pid']}, " if d["main_pid"] else ""
+    aa_part = f"apparmor={d['apparmor']}"
+    slots = d["provider_slots"]
+    slot_str = ", ".join(f"{k} {v['busy']}/{v['capacity']}" for k, v in sorted(slots.items()))
+    poll_str = d["last_status_at"] or "never"
+    lines = [
+        f"DAEMON   {state_word} ({pid_part}{aa_part}) | slots: {slot_str} | last poll: {poll_str}"
+    ]
+    if report.get("github_error"):
+        lines.append(f"GITHUB   offline/unavailable ({report['github_error']})")
+
+    lines.append(f"IN FLIGHT ({len(report['in_flight'])})")
+    if report["in_flight"]:
+        for j in report["in_flight"]:
+            ref = f"{j['repo']}#{j['pr']}"
+            lines.append(
+                f"  {ref:<32} {j['stage']:<9} ({j['provider']})  {j['phase']:<10} {_fmt_elapsed(j['elapsed_s']):<8} {j['url']}"
+            )
+    else:
+        lines.append("  none")
+
+    lines.append(f"QUEUED ({len(report['queued'])})")
+    if report["queued"]:
+        for q in report["queued"]:
+            ref = f"{q['repo']}#{q['pr']}"
+            lines.append(f"  {ref:<32} {q['next_stage']:<9} ({q['provider']})  {q['url']}")
+    else:
+        lines.append("  none")
+
+    lines.append(f"NEEDS OPERATOR ({len(report['escalated'])})")
+    if report["escalated"]:
+        for e in report["escalated"]:
+            ref = f"{e['repo']}#{e['pr']}"
+            lines.append(f"  {ref:<32} {e['blocker']:<26} {e['url']}")
+    else:
+        lines.append("  none")
+
+    lines.append(f"READY TO MERGE ({len(report['ready'])})")
+    if report["ready"]:
+        for r in report["ready"]:
+            ref = f"{r['repo']}#{r['pr']}"
+            lines.append(f"  {ref:<32} {r['title'][:42]:<42} {r['url']}")
+    else:
+        lines.append("  none")
+
+    if report["recent_results"]:
+        lines.append(f"RECENT (last {min(5, len(report['recent_results']))})")
+        for rec in report["recent_results"][:5]:
+            ref = f"{rec.get('repo', '?')}#{rec.get('pr', '?')}"
+            dur = f" ({rec['duration_s']}s)" if "duration_s" in rec else ""
+            lines.append(f"  {ref:<32} {rec.get('stage', '?'):<9}  {rec.get('status', '?')}{dur}")
+
+    return "\n".join(lines)
+
+
+_SHELL_BUILTINS = frozenset({"true", "false", "cd", "export", "env", "set", "test", "["})
+
+
+def _extract_leading_binary(cmd_str: str) -> str:
+    """Extract the first executable token from a shell check command, skipping `VAR=val` prefixes."""
+    tokens = cmd_str.strip().split()
+    for tok in tokens:
+        if "=" in tok and not tok.startswith(("./", "/")):
+            continue
+        return tok.strip("\"'")
+    return ""
+
+
+def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> dict[str, Any]:
+    """Run deterministic host, sandbox, AppArmor, CLI, and repository check-command preflight."""
+    checks: list[dict[str, Any]] = []
+
+    def _add(name: str, status: str, detail: str) -> None:
+        checks.append({"name": name, "status": status, "detail": detail})
+
+    # 1. Process sandbox & AppArmor profile
+    if sys.platform == "linux":
+        nnp = _read_proc_no_new_privs("self")
+        aa = _read_proc_apparmor("self")
+        if "unprivileged_userns" in aa:
+            _add("process_apparmor", "fail", f"confined by AppArmor '{aa}' (Playwright userns will fail)")
+        else:
+            _add("process_apparmor", "ok", f"AppArmor profile='{aa}', NoNewPrivs={nnp}")
+
+        sysd = _inspect_systemd_daemon()
+        if sysd["systemd_state"] == "active" and sysd["main_pid"] > 0:
+            if "unprivileged_userns" in sysd["apparmor"]:
+                _add(
+                    "daemon_service",
+                    "fail",
+                    f"live daemon pid {sysd['main_pid']} is confined under '{sysd['apparmor']}' "
+                    "(remove PrivateTmp/NoNewPrivileges from user unit)",
+                )
+            elif sysd["kill_mode"] and sysd["kill_mode"] != "mixed":
+                _add(
+                    "daemon_service",
+                    "warn",
+                    f"active pid {sysd['main_pid']} ({sysd['apparmor']}), KillMode={sysd['kill_mode']} "
+                    "(re-run install-systemd.sh to apply KillMode=mixed)",
+                )
+            else:
+                _add(
+                    "daemon_service",
+                    "ok",
+                    f"active pid {sysd['main_pid']}, apparmor={sysd['apparmor']}, KillMode={sysd['kill_mode'] or 'mixed'}",
+                )
+        else:
+            _add("daemon_service", "warn", f"cross-review-watch.service state={sysd['systemd_state']}")
+
+        # 2. bwrap mount-namespace probe
+        cr._BWRAP_AVAILABLE = None
+        if cr._can_use_bwrap():
+            _add("bwrap_sandbox", "ok", "bwrap mount-namespace isolation works")
+        else:
+            _add("bwrap_sandbox", "fail", "bwrap is missing or blocked from creating user/mount namespaces")
+
+        # 3. Cached Playwright Chromium sandbox smoke test (when present on host)
+        pw_cache = Path.home() / ".cache" / "ms-playwright"
+        shells = sorted(pw_cache.glob("chromium_headless_shell-*/chrome-*/chrome-headless-shell"))
+        if not shells:
+            shells = sorted(pw_cache.glob("chromium_headless_shell-*/chrome-*/headless_shell"))
+        if not shells:
+            shells = sorted(pw_cache.glob("chromium-*/chrome-*/chrome"))
+        if shells:
+            chrome_bin = shells[-1]
+            try:
+                cproc = subprocess.run(
+                    [str(chrome_bin), "--headless", "--dump-dom", "about:blank"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if cproc.returncode == 0:
+                    _add("playwright_sandbox", "ok", f"{chrome_bin.name} launched cleanly with Chromium sandbox")
+                else:
+                    err_tail = (cproc.stderr or cproc.stdout or "").strip()[-200:]
+                    _add("playwright_sandbox", "fail", f"{chrome_bin} exited {cproc.returncode}: {err_tail}")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                _add("playwright_sandbox", "fail", f"{chrome_bin} failed: {exc}")
+        else:
+            _add("playwright_sandbox", "skip", "no cached Playwright chromium_headless_shell under ~/.cache/ms-playwright")
+    else:
+        _add("host_platform", "ok", f"non-Linux platform ({sys.platform})")
+
+    # 4. GitHub CLI & auth
+    gh_bin = shutil.which(os.environ.get("GH", "gh"))
+    if not gh_bin:
+        _add("gh_cli", "fail", "gh CLI not found on PATH")
+    elif offline:
+        _add("gh_cli", "ok", f"found {gh_bin} (auth check skipped in --offline mode)")
+    else:
+        auth_proc = subprocess.run([gh_bin, "auth", "status"], capture_output=True, text=True, timeout=10, check=False)
+        if auth_proc.returncode == 0:
+            _add("gh_cli", "ok", f"{gh_bin} authenticated")
+        else:
+            _add("gh_cli", "fail", f"gh auth status failed: {(auth_proc.stderr or auth_proc.stdout).strip()[:200]}")
+
+    # 5. Model CLIs (`claude` and `agy`)
+    for env_var, default_bin, req_flags in (
+        ("CLAUDE", "claude", ("--json-schema", "--permission-mode")),
+        ("AGY", "agy", ("--json-schema", "--mode")),
+    ):
+        bin_name = os.environ.get(env_var, default_bin)
+        resolved = shutil.which(bin_name)
+        if not resolved:
+            _add(f"{default_bin}_cli", "fail", f"{bin_name!r} not found on PATH")
+            continue
+        try:
+            hproc = subprocess.run([resolved, "--help"], capture_output=True, text=True, timeout=10, check=False)
+            help_txt = (hproc.stdout or "") + "\n" + (hproc.stderr or "")
+            missing = [fl for fl in req_flags if fl not in help_txt]
+            if missing:
+                _add(f"{default_bin}_cli", "fail", f"{resolved} --help missing required flags: {', '.join(missing)}")
+            else:
+                _add(f"{default_bin}_cli", "ok", f"{resolved} supports {', '.join(req_flags)}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _add(f"{default_bin}_cli", "fail", f"{resolved} --help failed: {exc}")
+
+    # 6. Repository check-command resolution across local checkouts
+    discovered = discover_local_checkouts(cfg.local_roots)
+    locks_dir = work_dir / "locks"
+    missing_specs: list[str] = []
+    missing_bins: list[str] = []
+    verified_count = 0
+    headless_count = 0
+    for target in cfg.repos:
+        local_dir = resolve_local_repo(target, discovered)
+        policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir, enable_remediation=cfg.enable_remediation)
+        if local_dir is None:
+            headless_count += 1
+            continue
+
+        def _read_local_base(rel: str, _ld: Path = local_dir, _base: str = target.base) -> str | None:
+            txt = cr._git_show_file(_ld, f"origin/{_base}", rel)
+            if txt is not None:
+                return txt
+            return cr._git_show_file(_ld, "HEAD", rel)
+
+        spec = cr.resolve_check_spec(policy, _read_local_base)
+        if policy.remediate_enabled and spec.mode is cr.CheckMode.STRICT and spec.source is cr.CheckSource.MISSING:
+            missing_specs.append(target.repo)
+            continue
+        if spec.command:
+            lead = _extract_leading_binary(spec.command)
+            if lead and lead not in _SHELL_BUILTINS:
+                if lead.startswith("./"):
+                    if not (local_dir / lead[2:]).exists() and _read_local_base(lead[2:]) is None:
+                        missing_bins.append(f"{target.repo}:{lead}")
+                        continue
+                elif not shutil.which(lead) and not (local_dir / ".venv" / "bin" / lead).exists():
+                    missing_bins.append(f"{target.repo}:{lead}")
+                    continue
+        verified_count += 1
+
+    if missing_specs or missing_bins:
+        problems = []
+        if missing_specs:
+            problems.append(f"missing strict check command: {', '.join(missing_specs)}")
+        if missing_bins:
+            problems.append(f"missing check binary: {', '.join(missing_bins)}")
+        _add("repo_check_specs", "fail", "; ".join(problems))
+    else:
+        _add(
+            "repo_check_specs",
+            "ok",
+            f"{verified_count} local repo(s) verified, {headless_count} remote-only repo(s)",
+        )
+
+    ok = not any(c["status"] == "fail" for c in checks)
+    return {"ok": ok, "timestamp": _now_iso(), "checks": checks}
+
+
+def format_doctor_report(report: dict[str, Any]) -> str:
+    lines = [f"DOCTOR   {'PASS' if report['ok'] else 'FAIL'} ({report['timestamp']})"]
+    for c in report["checks"]:
+        tag = c["status"].upper()
+        lines.append(f"  [{tag:<4}] {c['name']:<20} {c['detail']}")
+    return "\n".join(lines)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1261,6 +2011,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Only sync cross-review/threads commit statuses on open cross-reviewed PRs",
     )
+    mode.add_argument(
+        "--status",
+        action="store_true",
+        help="Show live fleet daemon health, in-flight phases, queued/escalated/ready PRs, and recent runs",
+    )
+    mode.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Verify host sandbox/AppArmor, bwrap, Playwright Chromium, gh/claude/agy CLIs, and repo check commands",
+    )
+    p.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON output for --status or --doctor")
+    p.add_argument("--offline", action="store_true", help="Skip live GitHub API calls in --status or --doctor")
     p.add_argument(
         "--interval",
         type=int,
@@ -1324,10 +2086,30 @@ def main(argv: list[str]) -> int:
     work_dir = Path(args.work_dir) if args.work_dir else default_work_dir()
     only_repo = args.repo.strip() or None
 
+    if args.status:
+        try:
+            report = collect_fleet_status(cfg, work_dir, only_repo=only_repo, offline=args.offline)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json_output:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_fleet_status(report))
+        return 0
+
+    if args.doctor:
+        report = run_doctor(cfg, work_dir, offline=args.offline)
+        if args.json_output:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_doctor_report(report))
+        return 0 if report["ok"] else 1
+
     if args.sync_thread_status:
         try:
             with watcher_lock(work_dir, "thread-sync.lock"):
-                sync_open_pr_thread_statuses(cfg, only_repo=only_repo, dry_run=args.dry_run)
+                sync_open_pr_thread_statuses(cfg, work_dir=work_dir, only_repo=only_repo, dry_run=args.dry_run)
         except cr.LockBusyError:
             log("sync skipped: another thread-status sync is already running")
         return 0

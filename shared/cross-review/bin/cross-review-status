@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Print live cross-review and author-remediation fleet status across watched repositories.
+# Usage: cross-review-status [--json] [--offline] [--repo OWNER/REPO] [--config PATH]
+set -euo pipefail
+
+src="${BASH_SOURCE[0]}"
+while [[ -L "$src" ]]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+bin_dir="$(cd -P "$(dirname "$src")" && pwd)"
+harness_root="$(cd -P "$bin_dir/../../.." && pwd)"
+watch_py="$harness_root/shared/cross-review/watch.py"
+
+has_config=0
+for arg in "$@"; do
+  case "$arg" in
+    --config | --config=*) has_config=1 ;;
+  esac
+done
+
+if ((has_config)); then
+  exec python3 -I "$watch_py" --status "$@"
+fi
+
+cfg="${CROSS_REVIEW_CONFIG:-}"
+if [[ -z "$cfg" ]]; then
+  if [[ -f "$harness_root/local/watch-repos.json" ]]; then
+    cfg="$harness_root/local/watch-repos.json"
+  elif [[ -f "/etc/cross-review/repos.json" ]]; then
+    cfg="/etc/cross-review/repos.json"
+  else
+    echo "error: set CROSS_REVIEW_CONFIG or pass --config /path/to/watch-repos.json" >&2
+    exit 2
+  fi
+fi
+
+exec python3 -I "$watch_py" --config "$cfg" --status "$@"

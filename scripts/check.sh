@@ -11,7 +11,7 @@ echo "==> Shell syntax (bash -n)"
 sh_files=()
 while IFS= read -r f; do
   sh_files+=("$f")
-done < <(find . -maxdepth 5 -type f -name '*.sh' ! -path './.git/*' ! -path './.scratch/*' ! -path './.operator/*' | sort)
+done < <(find . -maxdepth 5 -type f \( -name '*.sh' -o -path './shared/cross-review/bin/*' \) ! -path './.git/*' ! -path './.scratch/*' ! -path './.operator/*' ! -path '*/.lake/*' | sort)
 for f in "${sh_files[@]}"; do
   bash -n "$f"
 done
@@ -33,6 +33,32 @@ python3 scripts/validate_repo.py
 
 echo "==> Cross-review template parity"
 bash shared/cross-review/setup.sh . --check
+
+echo "==> Lean 4 formal specification audit"
+if grep -rnE '\b(sorry|admit|axiom)\b' shared/cross-review/lean --include='*.lean' --exclude-dir=.lake; then
+  echo "FAIL     unproven escape token (sorry/admit/axiom) found in shared/cross-review/lean" >&2
+  exit 1
+fi
+echo "ok       Lean 4 sources free of sorry/admit/axiom"
+
+lake_bin="$(PATH="$HOME/.elan/bin:$PATH" command -v lake || true)"
+if [[ -n "$lake_bin" && -x "$lake_bin" ]]; then
+  echo "==> Lean 4 machine-checked proofs & vector parity"
+  PATH="$HOME/.elan/bin:$PATH" "$lake_bin" -d shared/cross-review/lean build
+  tmp_vec="$(mktemp)"
+  trap 'rm -f "$tmp_vec"' EXIT
+  PATH="$HOME/.elan/bin:$PATH" "$lake_bin" -d shared/cross-review/lean exe export-vectors "$tmp_vec"
+  if ! cmp -s "$tmp_vec" shared/cross-review/lean/spec-vectors.json; then
+    echo "FAIL     shared/cross-review/lean/spec-vectors.json is out of sync with ExportVectors.lean" >&2
+    rm -f "$tmp_vec"
+    exit 1
+  fi
+  rm -f "$tmp_vec"
+  trap - EXIT
+  echo "ok       Lean 4 proofs verified and spec-vectors.json matches byte-for-byte"
+else
+  echo "skip     lake toolchain not accessible in current environment (differential vectors still run)"
+fi
 
 echo "==> Automated unit and adversarial script tests"
 python3 -m unittest discover -s tests -p 'test_*.py' -v

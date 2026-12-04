@@ -474,6 +474,17 @@ class LockBusyError(Exception):
     """Another process already holds this pull request's lock."""
 
 
+class ShutdownInterruptedError(Exception):
+    """Worker interrupted by daemon shutdown or OS signal; leave stop labels untouched."""
+
+
+INTERRUPTED_EXIT_CODE = 75
+
+
+def _is_signal_interrupted_rc(rc: int) -> bool:
+    return rc in (-15, -2, 130, 143)
+
+
 class RemediationBlockedError(Exception):
     """Stage 2 remediation stopped cleanly for the operator (`cross-remediation-failed`)."""
 
@@ -685,6 +696,8 @@ class StageOutcome:
 
     @property
     def exit_code(self) -> int:
+        if self.status == "interrupted":
+            return INTERRUPTED_EXIT_CODE
         return 1 if self.status in ("failed", "escalated", "lock_busy") else 0
 
 
@@ -1307,6 +1320,7 @@ def ask_gemini(
     extra_rule_files: list[str] | None = None,
     extra_prompt_text: str = "",
     model_override: str | None = None,
+    shutdown_event: Any = None,
 ) -> tuple[dict, str]:
     cfg_root = config_root or checkout
     model = selected_gemini_model(cfg_root, override=model_override)
@@ -1342,6 +1356,10 @@ def ask_gemini(
         except FileNotFoundError:
             raise ReviewError("agy CLI is not on PATH") from None
         except subprocess.CalledProcessError as e:
+            if _is_signal_interrupted_rc(e.returncode) or (
+                shutdown_event is not None and shutdown_event.is_set()
+            ):
+                raise ShutdownInterruptedError(f"agy interrupted by signal ({e.returncode})") from None
             raise ReviewError(f"agy exited {e.returncode}", (e.stderr or e.stdout or "").strip()) from None
         except subprocess.TimeoutExpired:
             raise ReviewError(f"agy ran past {GEMINI_TIMEOUT_S} s") from None
@@ -1359,6 +1377,7 @@ def ask_claude(
     extra_prompt_text: str = "",
     model_override: str | None = None,
     effort_override: str | None = None,
+    shutdown_event: Any = None,
 ) -> tuple[dict, str]:
     cfg_root = config_root or checkout
     model = selected_claude_model(cfg_root, override=model_override)
@@ -1394,6 +1413,10 @@ def ask_claude(
         except FileNotFoundError:
             raise ReviewError("claude CLI is not on PATH") from None
         except subprocess.CalledProcessError as e:
+            if _is_signal_interrupted_rc(e.returncode) or (
+                shutdown_event is not None and shutdown_event.is_set()
+            ):
+                raise ShutdownInterruptedError(f"claude interrupted by signal ({e.returncode})") from None
             raise ReviewError(f"claude exited {e.returncode}", (e.stderr or e.stdout or "").strip()) from None
         except subprocess.TimeoutExpired:
             raise ReviewError(f"claude ran past {CLAUDE_TIMEOUT_S} s") from None
@@ -1508,13 +1531,20 @@ def apply_stop_label(
 
 
 def apply_remediation_label(number: int, *, repo_slug: str, success: bool) -> None:
-    """Apply `cross-remediated` (clearing `cross-remediation-failed`) or `cross-remediation-failed`."""
+    """Apply `cross-reviewed` + `cross-remediated` (clearing failure labels) or `cross-remediation-failed`."""
     if success:
-        gh(f"repos/{repo_slug}/issues/{number}/labels", "-f", f"labels[]={REMEDIATED}")
-        try:
-            gh("--method", "DELETE", f"repos/{repo_slug}/issues/{number}/labels/{REMEDIATION_FAILED}")
-        except subprocess.CalledProcessError:
-            pass
+        gh(
+            f"repos/{repo_slug}/issues/{number}/labels",
+            "-f",
+            f"labels[]={LABEL}",
+            "-f",
+            f"labels[]={REMEDIATED}",
+        )
+        for stale in (FAILED, REMEDIATION_FAILED):
+            try:
+                gh("--method", "DELETE", f"repos/{repo_slug}/issues/{number}/labels/{stale}")
+            except subprocess.CalledProcessError:
+                pass
     else:
         gh(f"repos/{repo_slug}/issues/{number}/labels", "-f", f"labels[]={REMEDIATION_FAILED}")
 
@@ -1595,6 +1625,8 @@ def review_pr(
     gemini_model: str | None = None,
     review_map_override: dict[str, str] | None = None,
     lock_dir: Path | None = None,
+    shutdown_event: Any = None,
+    phase_cb: Any = None,
 ) -> int:
     if not checkout.is_dir():
         print(f"checkout directory does not exist: {checkout}", file=sys.stderr)
@@ -1648,7 +1680,12 @@ def review_pr(
                 print(f"#{number} would be reviewed by {active_reviewer}: {reason} (model {model})")
                 return 0
 
+            if shutdown_event is not None and shutdown_event.is_set():
+                raise ShutdownInterruptedError("daemon shutdown requested before review started")
+
             sha = pr["head"]["sha"]
+            if phase_cb is not None:
+                phase_cb("reviewing", sha, f"Reviewing via {active_reviewer}")
             diff = fetch("-H", "Accept: application/vnd.github.diff", f"repos/{rslug}/pulls/{number}")
             files = pages(f"repos/{rslug}/pulls/{number}/files", get=fetch)
             sync_checkout(checkout, sha)
@@ -1663,6 +1700,7 @@ def review_pr(
                     extra_prompt_text=extra_prompt_text,
                     model_override=claude_model,
                     effort_override=claude_effort,
+                    shutdown_event=shutdown_event,
                 )
             else:
                 answer, model = ask_gemini(
@@ -1674,6 +1712,7 @@ def review_pr(
                     extra_rule_files=extra_rule_files,
                     extra_prompt_text=extra_prompt_text,
                     model_override=gemini_model,
+                    shutdown_event=shutdown_event,
                 )
             live = json.loads(gh(f"repos/{rslug}/pulls/{number}"))
             live_reviewer, live_reason = route(
@@ -1693,6 +1732,8 @@ def review_pr(
                     apply_stop_label(number, repo_slug=rslug, success=True)
                 _write_output("outcome", "reviewed")
                 return 0
+            if phase_cb is not None:
+                phase_cb("posting", live["head"]["sha"], f"Posting {active_reviewer} review")
             payload = review_payload(
                 answer, diff, sha, inline=True, model=model, pr_number=number, reviewer=active_reviewer
             )
@@ -1720,6 +1761,9 @@ def review_pr(
     except LockBusyError as e:
         print(f"#{number}: {e}", file=sys.stderr)
         return 1
+    except ShutdownInterruptedError as e:
+        print(f"#{number}: review interrupted ({e}); leaving labels untouched", file=sys.stderr)
+        return INTERRUPTED_EXIT_CODE
     except ReviewError as e:
         if not dry_run:
             _post_failure_comment(number, str(e), repo_slug=rslug, reviewer=active_reviewer)
@@ -1731,6 +1775,11 @@ def review_pr(
         print(f"#{number}: {e}: {e.detail}", file=sys.stderr)
         return 1
     except Exception as e:  # noqa: BLE001 - report fixed text to PR, full detail to log
+        if (isinstance(e, subprocess.CalledProcessError) and _is_signal_interrupted_rc(e.returncode)) or (
+            shutdown_event is not None and shutdown_event.is_set()
+        ):
+            print(f"#{number}: review interrupted ({e!r}); leaving labels untouched", file=sys.stderr)
+            return INTERRUPTED_EXIT_CODE
         detail = (getattr(e, "stderr", None) or "").strip()
         if not dry_run:
             _post_failure_comment(
@@ -1896,7 +1945,10 @@ def _desired_gate_status(
     pr_meta: dict[str, Any],
     *,
     base: str | None = None,
+    active_phase_desc: str | None = None,
 ) -> tuple[str, str]:
+    if active_phase_desc:
+        return "pending", active_phase_desc[:140]
     labels: frozenset[str] = pr_meta.get("labels") or frozenset()
     body = str(pr_meta.get("body") or "")
     base_ref = str(pr_meta.get("baseRefName") or "")
@@ -1925,14 +1977,17 @@ def sync_thread_status(
     repo_slug: str | None = None,
     base: str | None = None,
     dry_run: bool = False,
+    active_phase_desc: str | None = None,
 ) -> tuple[str, str, int, bool]:
-    """Sync `cross-review/threads` status (`pending` pre-review, `failure` on blockers, `success` when clean)."""
+    """Sync `cross-review/threads` status (`pending` pre-review/active, `failure` on blockers, `success` when clean)."""
     rslug = repo_slug or repo()
     threads, head_sha, live_status, pr_meta = _review_threads_full_state(number, repo_slug=rslug)
     unresolved = sum(1 for t in threads if not t.get("isResolved"))
     if not head_sha:
         return "skipped", "", unresolved, False
-    state, desc = _desired_gate_status(unresolved, pr_meta, base=base)
+    state, desc = _desired_gate_status(
+        unresolved, pr_meta, base=base, active_phase_desc=active_phase_desc
+    )
     if live_status == (state, desc):
         return state, desc, unresolved, False
     if not dry_run:
@@ -2476,6 +2531,8 @@ def resolve_check_spec(
 
     if read_base_file("scripts/check.sh") is not None:
         return CheckSpec("./scripts/check.sh", CheckSource.CONVENTIONAL_SCRIPT, policy.check_mode, policy.bootstrap_cmd, policy.check_timeout_s)
+    if read_base_file("tools/check.sh") is not None:
+        return CheckSpec("./tools/check.sh", CheckSource.CONVENTIONAL_SCRIPT, policy.check_mode, policy.bootstrap_cmd, policy.check_timeout_s)
     if read_base_file("check.sh") is not None:
         return CheckSpec("./check.sh", CheckSource.CONVENTIONAL_SCRIPT, policy.check_mode, policy.bootstrap_cmd, policy.check_timeout_s)
 
@@ -3190,6 +3247,8 @@ def _ask_author_remediation(
     snapshot: PrSnapshot,
     action: RemediateAction,
     policy: RepoPolicy,
+    *,
+    shutdown_event: Any = None,
 ) -> tuple[RemediationAnswer, str]:
     file_dicts = [{"filename": p} for p in snapshot.changed_files]
     for t in action.unanswered_threads:
@@ -3263,6 +3322,9 @@ def _ask_author_remediation(
         else:
             raise RemediationBlockedError(f"unsupported author model family {action.author!r}")
 
+        if shutdown_event is not None and shutdown_event.is_set():
+            raise ShutdownInterruptedError("daemon shutdown requested before remediation started")
+
         try:
             rc, out, err = run_remediation_subprocess(
                 cmd, cwd=workspace.checkout, env=env, timeout=timeout_s
@@ -3273,6 +3335,10 @@ def _ask_author_remediation(
             raise RemediationBlockedError(f"{action.author} remediation timed out") from None
 
         if rc != 0:
+            if _is_signal_interrupted_rc(rc) or (
+                shutdown_event is not None and shutdown_event.is_set()
+            ):
+                raise ShutdownInterruptedError(f"{action.author} CLI interrupted by signal ({rc})")
             raise RemediationBlockedError(
                 f"{action.author} CLI exited {rc} during remediation",
                 (err or out or "").strip()[-DETAIL_CHARS:],
@@ -3365,7 +3431,7 @@ def check_protected_edits(
                 raise RemediationBlockedError(f"refusing symlink escaping worktree: {rel}")
 
 
-def _run_authoritative_check(workspace: WorkspaceHandle) -> None:
+def _run_authoritative_check(workspace: WorkspaceHandle, *, shutdown_event: Any = None) -> None:
     spec = workspace.check_spec
     if spec.mode is CheckMode.SKIP or spec.source is CheckSource.EXPLICIT_NONE:
         return
@@ -3408,6 +3474,12 @@ def _run_authoritative_check(workspace: WorkspaceHandle) -> None:
 
     if proc.returncode == 0:
         return
+    if _is_signal_interrupted_rc(proc.returncode) or (
+        shutdown_event is not None and shutdown_event.is_set()
+    ):
+        raise ShutdownInterruptedError(
+            f"repository check `{spec.command}` interrupted by signal ({proc.returncode})"
+        )
     tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-DETAIL_CHARS:]
     if proc.returncode == 127 and spec.mode is CheckMode.BEST_EFFORT:
         return
@@ -3632,6 +3704,8 @@ def remediate_pr(
     snapshot: PrSnapshot | None = None,
     apply_labels: bool = True,
     dry_run: bool = False,
+    shutdown_event: Any = None,
+    phase_cb: Any = None,
 ) -> StageOutcome:
     """Execute bounded Stage 2 author-model remediation, check verification, FF push, reply, & resolve."""
     rslug = policy.repo_slug
@@ -3692,11 +3766,31 @@ def remediate_pr(
                     reason=action.reason,
                 )
 
+            if shutdown_event is not None and shutdown_event.is_set():
+                raise ShutdownInterruptedError("daemon shutdown requested before workspace setup")
+
+            n_find = len(action.unanswered_threads) + len(action.off_diff_findings)
+            find_noun = f"{n_find} finding{'s' if n_find != 1 else ''}"
+            if phase_cb is not None:
+                phase_cb(
+                    "worktree",
+                    snap.head_sha,
+                    f"Remediating {find_noun} via {active_author} (preparing worktree)",
+                )
+
             with prepare_remediation_workspace(
                 number, snap, policy, local_repo=local_repo, work_dir=work_dir
             ) as workspace:
                 git_digest_before = _git_control_digest(workspace)
-                answer, model_name = _ask_author_remediation(workspace, snap, action, policy)
+                if phase_cb is not None:
+                    phase_cb(
+                        "editing",
+                        snap.head_sha,
+                        f"Remediating {find_noun} via {active_author} (editing)",
+                    )
+                answer, model_name = _ask_author_remediation(
+                    workspace, snap, action, policy, shutdown_event=shutdown_event
+                )
                 if _git_control_digest(workspace) != git_digest_before:
                     _unlink_injected_caches(workspace.injected_cache_links)
                     raise RemediationBlockedError("remediation modified .git configuration or hooks")
@@ -3723,8 +3817,20 @@ def remediate_pr(
                         pr_changed_files=snap.changed_files,
                         cited_paths=cited_paths,
                     )
-                    _run_authoritative_check(workspace)
+                    if phase_cb is not None:
+                        phase_cb(
+                            "checking",
+                            snap.head_sha,
+                            f"Remediating {find_noun} via {active_author} (running check)",
+                        )
+                    _run_authoritative_check(workspace, shutdown_event=shutdown_event)
                     _unlink_injected_caches(workspace.injected_cache_links)
+                    if phase_cb is not None:
+                        phase_cb(
+                            "pushing",
+                            snap.head_sha,
+                            f"Remediating {find_noun} via {active_author} (pushing fix)",
+                        )
                     pushed_sha = _commit_and_push_ff(
                         workspace.checkout,
                         repo_slug=rslug,
@@ -3735,6 +3841,13 @@ def remediate_pr(
                     )
                 else:
                     _unlink_injected_caches(workspace.injected_cache_links)
+
+            if phase_cb is not None:
+                phase_cb(
+                    "resolving",
+                    pushed_sha or snap.head_sha,
+                    f"Remediating {find_noun} via {active_author} (replying & resolving)",
+                )
 
             author_mark = REMEDIATION_MARKS.get(active_author, "**Author**")
             by_tid = {r.thread_id: r for r in answer.responses}
@@ -3797,6 +3910,14 @@ def remediate_pr(
     except LockBusyError as exc:
         print(f"#{number}: {exc}", file=sys.stderr)
         return StageOutcome(stage="remediate", status="lock_busy", reason=str(exc))
+    except ShutdownInterruptedError as exc:
+        print(f"#{number}: remediation interrupted ({exc}); leaving labels untouched", file=sys.stderr)
+        return StageOutcome(
+            stage="remediate",
+            status="interrupted",
+            model_family=active_author,
+            reason=str(exc),
+        )
     except RemediationBlockedError as exc:
         if not dry_run:
             _post_remediation_blocked_comment(
@@ -3820,6 +3941,16 @@ def remediate_pr(
             detail=exc.detail,
         )
     except Exception as exc:  # noqa: BLE001
+        if (isinstance(exc, subprocess.CalledProcessError) and _is_signal_interrupted_rc(exc.returncode)) or (
+            shutdown_event is not None and shutdown_event.is_set()
+        ):
+            print(f"#{number}: remediation interrupted ({exc!r}); leaving labels untouched", file=sys.stderr)
+            return StageOutcome(
+                stage="remediate",
+                status="interrupted",
+                model_family=active_author,
+                reason=repr(exc),
+            )
         detail = (getattr(exc, "stderr", None) or "").strip()
         if not dry_run:
             _post_remediation_blocked_comment(
