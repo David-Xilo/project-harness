@@ -1725,6 +1725,69 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
         self.assertIn("- Nested bullet B without path header", odf[0].body)
         self.assertNotIn("The author answers each finding once", odf[1].body)
 
+        # 3. Multiple thread replies + off-diff summary batch into ONE PullRequestReview (not N separate reviews)
+        gql_mutations: list[str] = []
+
+        def fake_batch_gql(query: str, *args: str) -> dict:
+            gql_mutations.append(query)
+            if "addPullRequestReview(" in query:
+                return {"addPullRequestReview": {"pullRequestReview": {"id": "PRR_BATCH_1"}}}
+            if "addPullRequestReviewThreadReply(" in query:
+                self.assertIn("reviewId=PRR_BATCH_1", args)
+                return {"addPullRequestReviewThreadReply": {"comment": {"id": "C_1"}}}
+            if "submitPullRequestReview(" in query:
+                return {"submitPullRequestReview": {"pullRequestReview": {"id": "PRR_BATCH_1"}}}
+            raise AssertionError(f"unexpected GraphQL call: {query}")
+
+        with mock.patch.object(cr, "_graphql", side_effect=fake_batch_gql):
+            cr.post_batched_remediation_replies(
+                repo_slug="alice/app",
+                pr_number=21,
+                pr_node_id="PR_NODE_21",
+                thread_replies=[("T1", "Fixed 1"), ("T2", "Fixed 2"), ("T3", "Fixed 3")],
+                summary_body=f"**Gemini (author)** summary\n\n{cr.REMEDIATION_SUMMARY_MARKER}",
+            )
+        self.assertEqual(sum(1 for q in gql_mutations if "addPullRequestReview(" in q), 1)
+        self.assertEqual(sum(1 for q in gql_mutations if "addPullRequestReviewThreadReply(" in q), 3)
+        self.assertEqual(sum(1 for q in gql_mutations if "submitPullRequestReview(" in q), 1)
+
+        # 4. Stale failure/escalation comments are minimized as OUTDATED while human notes stay untouched
+        minimized_ids: list[str] = []
+
+        def fake_min_gql(query: str, *args: str) -> dict:
+            if "comments(last: 50)" in query:
+                return {
+                    "repository": {
+                        "pullRequest": {
+                            "comments": {
+                                "nodes": [
+                                    {
+                                        "id": "IC_STALE",
+                                        "isMinimized": False,
+                                        "author": {"login": "alice"},
+                                        "body": "Gemini's author remediation stopped for the operator: check exited 1.",
+                                    },
+                                    {
+                                        "id": "IC_HUMAN",
+                                        "isMinimized": False,
+                                        "author": {"login": "alice"},
+                                        "body": "Please double-check migration order before release.",
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                }
+            if "minimizeComment(" in query:
+                minimized_ids.extend(a.split("=", 1)[1] for a in args if a.startswith("subjectId="))
+                return {"minimizeComment": {"minimizedComment": {"isMinimized": True}}}
+            raise AssertionError(f"unexpected GraphQL call: {query}")
+
+        with mock.patch.object(cr, "_graphql", side_effect=fake_min_gql):
+            cnt = cr.minimize_stale_failure_comments(21, repo_slug="alice/app", expected_owner="alice")
+        self.assertEqual(cnt, 1)
+        self.assertEqual(minimized_ids, ["IC_STALE"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -255,10 +255,70 @@ mutation($threadId: ID!, $body: String!) {
 }
 """
 
+_START_REVIEW_MUTATION = """
+mutation($prId: ID!) {
+  addPullRequestReview(input: {pullRequestId: $prId}) {
+    pullRequestReview { id }
+  }
+}
+"""
+
+_REPLY_IN_REVIEW_MUTATION = """
+mutation($reviewId: ID!, $threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(
+    input: {pullRequestReviewId: $reviewId, pullRequestReviewThreadId: $threadId, body: $body}
+  ) {
+    comment { id }
+  }
+}
+"""
+
+_SUBMIT_REVIEW_MUTATION = """
+mutation($reviewId: ID!, $body: String!) {
+  submitPullRequestReview(input: {pullRequestReviewId: $reviewId, event: COMMENT, body: $body}) {
+    pullRequestReview { id }
+  }
+}
+"""
+
+_DELETE_REVIEW_MUTATION = """
+mutation($reviewId: ID!) {
+  deletePullRequestReview(input: {pullRequestReviewId: $reviewId}) {
+    pullRequestReview { id }
+  }
+}
+"""
+
+_ISSUE_COMMENTS_MINIMIZE_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(last: 50) {
+        nodes {
+          id
+          isMinimized
+          body
+          author { login }
+        }
+      }
+    }
+  }
+}
+"""
+
+_MINIMIZE_COMMENT_MUTATION = """
+mutation($subjectId: ID!) {
+  minimizeComment(input: {subjectId: $subjectId, classifier: OUTDATED}) {
+    minimizedComment { isMinimized }
+  }
+}
+"""
+
 _SNAPSHOT_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $statusContext: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      id
       number
       title
       body
@@ -520,6 +580,7 @@ class PrSnapshot:
     other_unresolved_threads: int
     off_diff_findings: tuple[OffDiffFinding, ...]
     live_thread_status: tuple[str, str] | None
+    pr_node_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -1929,6 +1990,8 @@ def resolve_threads(
                 apply_remediation_label(number, repo_slug=rslug, success=True)
             except Exception as lbl_err:  # noqa: BLE001
                 print(f"#{number}: failed to apply {REMEDIATED} label: {lbl_err!r}", file=sys.stderr)
+        if remaining_unresolved == 0 and resolved > 0:
+            minimize_stale_failure_comments(number, repo_slug=rslug, expected_owner=expected_owner)
         try:
             if resolved:
                 sync_thread_status(number, repo_slug=rslug)
@@ -1983,6 +2046,14 @@ def _extract_off_diff_findings(
         and (
             not owner_lc
             or (((c.get("author") or {}).get("login") or "").strip().lower() == owner_lc)
+        )
+    ] + [
+        str(r.get("submittedAt") or "")
+        for r in reviews
+        if REMEDIATION_SUMMARY_MARKER in str(r.get("body") or "")
+        and (
+            not owner_lc
+            or (((r.get("author") or {}).get("login") or "").strip().lower() == owner_lc)
         )
     ]
     latest_summary_ts = max(summary_timestamps, default="")
@@ -2176,6 +2247,7 @@ def parse_pr_snapshot_node(
         other_unresolved_threads=other_unresolved,
         off_diff_findings=off_diff,
         live_thread_status=live_status,
+        pr_node_id=str(pr_node.get("id") or ""),
     )
 
 
@@ -3382,6 +3454,106 @@ def post_thread_reply(thread_id: str, body: str) -> None:
     _graphql(_REPLY_MUTATION, "-f", f"threadId={thread_id}", "-f", f"body={body}")
 
 
+def post_batched_remediation_replies(
+    *,
+    repo_slug: str,
+    pr_number: int,
+    pr_node_id: str,
+    thread_replies: list[tuple[str, str]],
+    summary_body: str = "",
+) -> None:
+    """Submit all Stage 2 thread replies and any off-diff summary inside ONE `PullRequestReview`."""
+    if not thread_replies:
+        if summary_body:
+            gh(
+                f"repos/{repo_slug}/issues/{pr_number}/comments",
+                "--method",
+                "POST",
+                "-f",
+                f"body={summary_body}",
+            )
+        return
+    if not pr_node_id or (len(thread_replies) == 1 and not summary_body):
+        for tid, body in thread_replies:
+            post_thread_reply(tid, body)
+        if summary_body:
+            gh(
+                f"repos/{repo_slug}/issues/{pr_number}/comments",
+                "--method",
+                "POST",
+                "-f",
+                f"body={summary_body}",
+            )
+        return
+
+    started = _graphql(_START_REVIEW_MUTATION, "-f", f"prId={pr_node_id}")
+    review_id = str(((started.get("addPullRequestReview") or {}).get("pullRequestReview") or {}).get("id") or "")
+    if not review_id:
+        raise RuntimeError("GitHub did not return pullRequestReview.id for batched reply")
+    submitted = False
+    try:
+        for tid, body in thread_replies:
+            _graphql(
+                _REPLY_IN_REVIEW_MUTATION,
+                "-f",
+                f"reviewId={review_id}",
+                "-f",
+                f"threadId={tid}",
+                "-f",
+                f"body={body}",
+            )
+        _graphql(_SUBMIT_REVIEW_MUTATION, "-f", f"reviewId={review_id}", "-f", f"body={summary_body}")
+        submitted = True
+    finally:
+        if not submitted:
+            try:
+                _graphql(_DELETE_REVIEW_MUTATION, "-f", f"reviewId={review_id}")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def minimize_stale_failure_comments(
+    number: int,
+    *,
+    repo_slug: str,
+    expected_owner: str | None = None,
+) -> int:
+    """Collapse superseded failure/escalation issue comments as OUTDATED to keep PRs uncluttered."""
+    owner, name = repo_slug.split("/", 1)
+    owner_lc = expected_owner.strip().lower() if expected_owner else ""
+    stale_prefixes = (*FAILED_MARKS.values(), *REMEDIATION_BLOCKED_MARKS.values())
+    minimized = 0
+    try:
+        data = _graphql(
+            _ISSUE_COMMENTS_MINIMIZE_QUERY,
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"name={name}",
+            "-F",
+            f"number={number}",
+        )
+        nodes = (((data.get("repository") or {}).get("pullRequest") or {}).get("comments") or {}).get("nodes") or []
+        for c in nodes:
+            if not isinstance(c, dict) or c.get("isMinimized"):
+                continue
+            cid = str(c.get("id") or "")
+            c_author = str(((c.get("author") or {}).get("login")) or "").strip()
+            c_body = str(c.get("body") or "").lstrip()
+            if not cid or not any(c_body.startswith(p) for p in stale_prefixes):
+                continue
+            trusted = c_author in BOT_REVIEWERS or c_author.endswith("[bot]") or (
+                not owner_lc or c_author.lower() == owner_lc
+            )
+            if not trusted:
+                continue
+            _graphql(_MINIMIZE_COMMENT_MUTATION, "-f", f"subjectId={cid}")
+            minimized += 1
+    except Exception:  # noqa: BLE001
+        pass
+    return minimized
+
+
 def _post_remediation_blocked_comment(
     number: int,
     public_message: str,
@@ -3522,6 +3694,7 @@ def remediate_pr(
             author_mark = REMEDIATION_MARKS.get(active_author, "**Author**")
             by_tid = {r.thread_id: r for r in answer.responses}
             addressed_ids: list[str] = [t.thread_id for t in action.already_answered_unresolved]
+            thread_replies: list[tuple[str, str]] = []
             for thread in action.unanswered_threads:
                 resp = by_tid[thread.thread_id]
                 if resp.disposition is FindingDisposition.FIXED and pushed_sha:
@@ -3529,19 +3702,25 @@ def remediate_pr(
                 else:
                     prefix = f"{author_mark}: "
                 reply_body = f"{prefix}{resp.reply}\n\n{REMEDIATION_REPLY_MARKER}"
-                post_thread_reply(thread.thread_id, reply_body)
+                thread_replies.append((thread.thread_id, reply_body))
                 addressed_ids.append(thread.thread_id)
 
+            summary_body = ""
             if action.off_diff_findings:
                 sha_note = f" in `{pushed_sha[:12]}`" if pushed_sha else ""
                 summary_text = answer.summary or "Addressed off-diff cross-review findings."
-                gh(
-                    f"repos/{rslug}/issues/{number}/comments",
-                    "--method",
-                    "POST",
-                    "-f",
-                    f"body={author_mark} addressed off-diff review findings{sha_note}: {summary_text}\n\n{REMEDIATION_SUMMARY_MARKER}",
+                summary_body = (
+                    f"{author_mark} addressed off-diff review findings{sha_note}: "
+                    f"{summary_text}\n\n{REMEDIATION_SUMMARY_MARKER}"
                 )
+
+            post_batched_remediation_replies(
+                repo_slug=rslug,
+                pr_number=number,
+                pr_node_id=snap.pr_node_id,
+                thread_replies=thread_replies,
+                summary_body=summary_body,
+            )
 
             if addressed_ids:
                 rc = resolve_threads(
@@ -3555,6 +3734,7 @@ def remediate_pr(
 
             if apply_labels:
                 apply_remediation_label(number, repo_slug=rslug, success=True)
+            minimize_stale_failure_comments(number, repo_slug=rslug, expected_owner=policy.expected_owner)
             sync_thread_status(number, repo_slug=rslug)
             print(
                 f"#{number}: remediated with {model_name}, "
