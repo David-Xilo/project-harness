@@ -25,6 +25,19 @@ jobs:
           sudo apt-get install -y shellcheck jq ${{ matrix.awk }}
           sudo update-alternatives --set awk /usr/bin/${{ matrix.awk }}
           awk --version | head -n 2
+      - name: Cache Lean 4 toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            shared/cross-review/lean/.lake
+          key: lean4-${{ runner.os }}-${{ hashFiles('shared/cross-review/lean/lean-toolchain', 'shared/cross-review/lean/lakefile.toml') }}
+      - name: Install Lean 4 toolchain
+        run: |
+          if [[ ! -x "$HOME/.elan/bin/elan" ]]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          "$HOME/.elan/bin/elan" toolchain install "$(tr -d '[:space:]' < shared/cross-review/lean/lean-toolchain)"
       - name: Run repository checks
         run: ./scripts/check.sh
 

@@ -47,12 +47,20 @@ runners, and zero per-repo secrets in target repositories:
    ```sh
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --ensure-labels
    ```
-3. Preview or run one bounded-parallel pass, or remediate a single PR on demand:
+3. Preview or run one bounded-parallel pass, check live fleet status, run host preflight,
+   or remediate a single PR on demand:
    ```sh
+   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --status
+   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --doctor
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --dry-run
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --once
    python3 -I scripts/crossreview.py remediate-pr 74 --repo owner/repo --local-repo /path/to/checkout
    ```
+   Symlink [bin/cross-review-status](bin/cross-review-status) to `~/.local/bin/cross-review-status`
+   for a zero-flag terminal dashboard (`cross-review-status` or `cross-review-status --json`).
+   Protocol termination, mutual exclusion, `SIGTERM` restart recovery, and merge-gate safety
+   are machine-checked in Lean 4 under [lean/](lean/CrossReviewSpec/Proofs.lean) and verified
+   against exported conformance vectors in `tests/test_formal_conformance.py`.
 4. **Deploy on a laptop (`systemd --user`, zero `sudo`) or Linux server (`systemd --system`):**
    installs `cross-review-watch.service` (`Type=simple` non-blocking continuous daemon with
    per-provider slot pools and round-robin repo fairness, retiring any legacy blocking
