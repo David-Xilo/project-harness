@@ -102,11 +102,10 @@ its own line) or push, as the project's rules say; never merge. When cross-model
 posts findings, answer each once (fix or reply), resolve addressed threads
 (`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the operator.
 When done, close the plan row as the project's rules say. When a step is the operator's,
-write it where the project keeps such steps, write any multi-command, setup, or `sudo`
-action as executable scripts in gitignored `.operator/YYYY-MM-DD-<slug>[-sudo].sh` at the
-main checkout root (never inside your worktree; commit to `scripts/` only when reusable
-across machines, put root steps in `-sudo.sh`, and check with `bash -n`), and say so in
-your report with the inspect and run commands and a Done when check." No brief files on
+write it where the project keeps such steps; commit a script to `scripts/` only when
+reusable across machines, and for any one-off multi-command, setup, or `sudo` action put
+the split script text (`-sudo.sh` for root commands, `.sh` for user commands) and its Done
+when check in your report instead of writing outside your worktree." No brief files on
 disk.
 
 ## Spawn
@@ -157,7 +156,10 @@ After the last start you are the hub; stay in this session. Keep a status table
 (stream, branch, PR, state) and reprint it when anything changes.
 
 - A stream reports a PR (a session's message, a subagent's last message, or the
-  operator's word): where the project has a hub-merge rule, run the Hub merge gate
+  operator's word): if its report includes one-off multi-command or `sudo` operator
+  scripts, write them to `.operator/YYYY-MM-DD-<slug>[-sudo].sh` at the main checkout root
+  (`mkdir -p .operator && printf '*\n' > .operator/.gitignore`, `chmod +x`, `bash -n`).
+  Where the project has a hub-merge rule, run the Hub merge gate
   below on it. Without the rule, and for each PR the gate turns away, relay the link
   with one line and what the operator does (review, merge).
 - A stream asks something: forward it with your recommended pick and the one-word reply.

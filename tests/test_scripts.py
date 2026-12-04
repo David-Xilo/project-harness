@@ -553,7 +553,7 @@ class TestBootstrapProject(unittest.TestCase):
             self.assertTrue((repo / "tools/hub-merge-gate.sh").is_file())
             self.assertTrue((repo / ".github/workflows/cross-review.yml").is_file())
             self.assertIn("demo-review", (repo / ".github/workflows/cross-review.yml").read_text(encoding="utf-8"))
-            self.assertTrue((sub / ".operator/.gitignore").is_file())
+            self.assertFalse((sub / ".operator").exists())
             self.assertTrue((sub / "scripts/doc-budget.sh").is_file())
             self.assertIn("branches: [main]", (sub / ".github/workflows/cross-review.yml").read_text(encoding="utf-8"))
 
@@ -642,15 +642,23 @@ class TestBootstrapProject(unittest.TestCase):
     def test_local_only_mode_installs_into_gitignored_harness_dir_with_clean_git_status(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)
+            sub_src = td / "sub-src"
+            self._init_repo(sub_src, branch="main")
             repo = td / "clean-repo"
             self._init_repo(repo, branch="development")
+            git(repo, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_src), "sub-mod")
+            git(repo, "commit", "-m", "add submodule")
+            sub = repo / "sub-mod"
 
-            r_inst = run(["bash", self.script, str(repo), "--local-only"])
+            r_inst = run(
+                ["bash", self.script, str(repo), "--local-only", "--submodule", "sub-mod:main:scripts", "--with-submodules"]
+            )
             self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
             self.assertTrue((repo / ".harness/scripts/doc-budget.sh").is_file())
             self.assertTrue((repo / ".harness/scripts/hub-merge-gate.sh").is_file())
             self.assertTrue((repo / ".harness/scripts/crossreview.py").is_file())
             self.assertTrue((repo / ".operator/.gitignore").is_file())
+            self.assertFalse((sub / ".operator").exists())
             self.assertFalse((repo / ".github/workflows/cross-review.yml").exists())
             self.assertFalse((repo / "scripts/doc-budget.sh").exists())
             (repo / ".operator/2026-12-04-deps-sudo.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
@@ -661,8 +669,12 @@ class TestBootstrapProject(unittest.TestCase):
                 "",
                 f"expected clean git status after writing .operator/ scripts, got: {st.stdout!r}",
             )
+            st_sub = run(["git", "-C", str(sub), "status", "--porcelain"])
+            self.assertEqual(st_sub.stdout.strip(), "")
 
-            r_chk = run(["bash", self.script, str(repo), "--local-only", "--check"])
+            r_chk = run(
+                ["bash", self.script, str(repo), "--local-only", "--submodule", "sub-mod:main:scripts", "--with-submodules", "--check"]
+            )
             self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
 
 
