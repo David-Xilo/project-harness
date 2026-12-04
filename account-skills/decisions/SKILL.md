@@ -49,9 +49,12 @@ module that cannot be read (an empty submodule folder) gets one line.
    and unresolved review thread counts when `gh` is available). Keep PRs waiting on the
    operator: ready PRs to review or merge (`cross-remediated` or zero unresolved threads),
    or PRs escalated with `cross-review-failed`, `cross-remediation-failed`, or remaining
-   human review threads. On repositories watched by `watch.py`, treat unreviewed ready PRs
-   and `cross-reviewed` PRs without `cross-remediated` or `cross-remediation-failed` as
-   in-flight automation (`review pending`, `remediating`) rather than due-now operator
+   human review threads. When `cross-review-status` (or `shared/cross-review/watch.py --status --json`)
+   is available, run it once to read daemon health, active `in_flight` jobs (stage, phase,
+   and elapsed time), and queued or escalated PRs across watched repositories. On
+   repositories watched by `watch.py`, treat unreviewed ready PRs and `cross-reviewed` PRs
+   without `cross-remediated` or `cross-remediation-failed` as in-flight automation
+   (`review pending`, `remediating (<phase>, <elapsed>)`) rather than due-now operator
    items unless `watch.py` is stopped or stalled. If `git` or `gh` checks cannot run in the
    current sandbox, note the skipped live checks in one line at the top of the reply.
 4. **Subagents and sessions.** Check active or recent subagents and parallel sessions in

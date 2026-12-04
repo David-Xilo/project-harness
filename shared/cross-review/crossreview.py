@@ -21,6 +21,7 @@ Configuration precedence (highest to lowest):
   3. `.github/cross-review.json` in the repository root (optional)
   4. Built-in defaults (`base="development"`, `claude <-> gemini`, `gemini-4-neon-xhigh`)
 """
+import base64
 import contextlib
 from dataclasses import dataclass, field
 from enum import Enum
@@ -474,6 +475,26 @@ class LockBusyError(Exception):
     """Another process already holds this pull request's lock."""
 
 
+class ShutdownInterruptedError(Exception):
+    """Worker interrupted by daemon shutdown or OS signal; leave stop labels untouched."""
+
+
+INTERRUPTED_EXIT_CODE = 75
+
+
+def _is_shutdown_interrupted(shutdown_event: Any) -> bool:
+    return bool(shutdown_event is not None and shutdown_event.is_set())
+
+
+def _safe_emit_phase(phase_cb: Any, phase: str, sha: str, desc: str) -> None:
+    if phase_cb is None:
+        return
+    try:
+        phase_cb(phase, sha, desc)
+    except Exception as exc:  # noqa: BLE001
+        print(f"phase callback error ({phase}): {exc!r}", file=sys.stderr)
+
+
 class RemediationBlockedError(Exception):
     """Stage 2 remediation stopped cleanly for the operator (`cross-remediation-failed`)."""
 
@@ -685,6 +706,8 @@ class StageOutcome:
 
     @property
     def exit_code(self) -> int:
+        if self.status == "interrupted":
+            return INTERRUPTED_EXIT_CODE
         return 1 if self.status in ("failed", "escalated", "lock_busy") else 0
 
 
@@ -1307,6 +1330,7 @@ def ask_gemini(
     extra_rule_files: list[str] | None = None,
     extra_prompt_text: str = "",
     model_override: str | None = None,
+    shutdown_event: Any = None,
 ) -> tuple[dict, str]:
     cfg_root = config_root or checkout
     model = selected_gemini_model(cfg_root, override=model_override)
@@ -1342,6 +1366,8 @@ def ask_gemini(
         except FileNotFoundError:
             raise ReviewError("agy CLI is not on PATH") from None
         except subprocess.CalledProcessError as e:
+            if _is_shutdown_interrupted(shutdown_event):
+                raise ShutdownInterruptedError(f"agy interrupted by daemon shutdown ({e.returncode})") from None
             raise ReviewError(f"agy exited {e.returncode}", (e.stderr or e.stdout or "").strip()) from None
         except subprocess.TimeoutExpired:
             raise ReviewError(f"agy ran past {GEMINI_TIMEOUT_S} s") from None
@@ -1359,6 +1385,7 @@ def ask_claude(
     extra_prompt_text: str = "",
     model_override: str | None = None,
     effort_override: str | None = None,
+    shutdown_event: Any = None,
 ) -> tuple[dict, str]:
     cfg_root = config_root or checkout
     model = selected_claude_model(cfg_root, override=model_override)
@@ -1394,6 +1421,8 @@ def ask_claude(
         except FileNotFoundError:
             raise ReviewError("claude CLI is not on PATH") from None
         except subprocess.CalledProcessError as e:
+            if _is_shutdown_interrupted(shutdown_event):
+                raise ShutdownInterruptedError(f"claude interrupted by daemon shutdown ({e.returncode})") from None
             raise ReviewError(f"claude exited {e.returncode}", (e.stderr or e.stdout or "").strip()) from None
         except subprocess.TimeoutExpired:
             raise ReviewError(f"claude ran past {CLAUDE_TIMEOUT_S} s") from None
@@ -1507,16 +1536,63 @@ def apply_stop_label(
         gh(f"repos/{repo_slug}/issues/{number}/labels", "-f", f"labels[]={FAILED}")
 
 
-def apply_remediation_label(number: int, *, repo_slug: str, success: bool) -> None:
-    """Apply `cross-remediated` (clearing `cross-remediation-failed`) or `cross-remediation-failed`."""
+def apply_remediation_label(
+    number: int,
+    *,
+    repo_slug: str,
+    success: bool,
+    heal_reviewed: bool = False,
+) -> None:
+    """Apply `cross-remediated` (healing `cross-reviewed` only after crash recovery) or `cross-remediation-failed`."""
     if success:
-        gh(f"repos/{repo_slug}/issues/{number}/labels", "-f", f"labels[]={REMEDIATED}")
+        label_args = ["-f", f"labels[]={REMEDIATED}"]
+        if heal_reviewed:
+            label_args = ["-f", f"labels[]={LABEL}", *label_args]
+        gh(f"repos/{repo_slug}/issues/{number}/labels", *label_args)
         try:
             gh("--method", "DELETE", f"repos/{repo_slug}/issues/{number}/labels/{REMEDIATION_FAILED}")
         except subprocess.CalledProcessError:
             pass
     else:
         gh(f"repos/{repo_slug}/issues/{number}/labels", "-f", f"labels[]={REMEDIATION_FAILED}")
+
+
+def _check_remediation_label_guard(
+    number: int,
+    *,
+    repo_slug: str,
+    initial_snap: PrSnapshot,
+    policy: RepoPolicy,
+) -> tuple[bool, bool]:
+    """Verify owner did not add `cross-review-failed` or remove `cross-reviewed` while Stage 2 ran.
+    Returns `(allow_apply, heal_reviewed)`."""
+    need_heal = LABEL not in initial_snap.labels and bool(initial_snap.trusted_reviews_since_reset)
+    try:
+        raw_pr = json.loads(gh(f"repos/{repo_slug}/pulls/{number}"))
+    except Exception:  # noqa: BLE001
+        return True, need_heal
+    if not isinstance(raw_pr, dict) or "labels" not in raw_pr:
+        return True, need_heal
+    live_labels = {
+        str(lbl.get("name") or "")
+        for lbl in (raw_pr.get("labels") or [])
+        if isinstance(lbl, dict) and lbl.get("name")
+    }
+    if FAILED in live_labels:
+        return False, False
+    if LABEL in initial_snap.labels and LABEL not in live_labels:
+        return False, False
+    if need_heal and LABEL not in live_labels:
+        mapping = dict(policy.review_map or DEFAULT_REVIEW_MAP)
+        author_fam, _ = _author_family_from_body(initial_snap.body, mapping)
+        reviewer = mapping.get(author_fam or "", "gemini")
+        try:
+            if not earlier_review(number, repo_slug=repo_slug, reviewer=reviewer):
+                return False, False
+        except Exception:  # noqa: BLE001
+            pass
+        return True, True
+    return True, False
 
 
 def sync_checkout(checkout: Path, sha: str) -> None:
@@ -1543,14 +1619,24 @@ def pr_lock(number: int, repo_slug: str = "", lock_dir: Path | None = None):
     base_dir = lock_dir or Path(tempfile.gettempdir())
     base_dir.mkdir(parents=True, exist_ok=True)
     lock_path = base_dir / f"cross-review-{slug}-pr-{number}.lock"
-    with open(lock_path, "w", encoding="utf-8") as f:
+    with open(lock_path, "a+", encoding="utf-8") as f:
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise LockBusyError(f"another review is already running for PR #{number}") from None
+        f.seek(0)
+        f.truncate()
+        f.write(f"{os.getpid()}\n")
+        f.flush()
         try:
             yield
         finally:
+            try:
+                f.seek(0)
+                f.truncate()
+                f.flush()
+            except OSError:
+                pass
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
@@ -1595,6 +1681,8 @@ def review_pr(
     gemini_model: str | None = None,
     review_map_override: dict[str, str] | None = None,
     lock_dir: Path | None = None,
+    shutdown_event: Any = None,
+    phase_cb: Any = None,
 ) -> int:
     if not checkout.is_dir():
         print(f"checkout directory does not exist: {checkout}", file=sys.stderr)
@@ -1648,7 +1736,11 @@ def review_pr(
                 print(f"#{number} would be reviewed by {active_reviewer}: {reason} (model {model})")
                 return 0
 
+            if _is_shutdown_interrupted(shutdown_event):
+                raise ShutdownInterruptedError("daemon shutdown requested before review started")
+
             sha = pr["head"]["sha"]
+            _safe_emit_phase(phase_cb, "reviewing", sha, f"Reviewing via {active_reviewer}")
             diff = fetch("-H", "Accept: application/vnd.github.diff", f"repos/{rslug}/pulls/{number}")
             files = pages(f"repos/{rslug}/pulls/{number}/files", get=fetch)
             sync_checkout(checkout, sha)
@@ -1663,6 +1755,7 @@ def review_pr(
                     extra_prompt_text=extra_prompt_text,
                     model_override=claude_model,
                     effort_override=claude_effort,
+                    shutdown_event=shutdown_event,
                 )
             else:
                 answer, model = ask_gemini(
@@ -1674,6 +1767,7 @@ def review_pr(
                     extra_rule_files=extra_rule_files,
                     extra_prompt_text=extra_prompt_text,
                     model_override=gemini_model,
+                    shutdown_event=shutdown_event,
                 )
             live = json.loads(gh(f"repos/{rslug}/pulls/{number}"))
             live_reviewer, live_reason = route(
@@ -1693,6 +1787,7 @@ def review_pr(
                     apply_stop_label(number, repo_slug=rslug, success=True)
                 _write_output("outcome", "reviewed")
                 return 0
+            _safe_emit_phase(phase_cb, "posting", live["head"]["sha"], f"Posting {active_reviewer} review")
             payload = review_payload(
                 answer, diff, sha, inline=True, model=model, pr_number=number, reviewer=active_reviewer
             )
@@ -1720,6 +1815,9 @@ def review_pr(
     except LockBusyError as e:
         print(f"#{number}: {e}", file=sys.stderr)
         return 1
+    except ShutdownInterruptedError as e:
+        print(f"#{number}: review interrupted ({e}); leaving labels untouched", file=sys.stderr)
+        return INTERRUPTED_EXIT_CODE
     except ReviewError as e:
         if not dry_run:
             _post_failure_comment(number, str(e), repo_slug=rslug, reviewer=active_reviewer)
@@ -1731,6 +1829,9 @@ def review_pr(
         print(f"#{number}: {e}: {e.detail}", file=sys.stderr)
         return 1
     except Exception as e:  # noqa: BLE001 - report fixed text to PR, full detail to log
+        if _is_shutdown_interrupted(shutdown_event):
+            print(f"#{number}: review interrupted ({e!r}); leaving labels untouched", file=sys.stderr)
+            return INTERRUPTED_EXIT_CODE
         detail = (getattr(e, "stderr", None) or "").strip()
         if not dry_run:
             _post_failure_comment(
@@ -1896,7 +1997,10 @@ def _desired_gate_status(
     pr_meta: dict[str, Any],
     *,
     base: str | None = None,
+    active_phase_desc: str | None = None,
 ) -> tuple[str, str]:
+    if active_phase_desc:
+        return "pending", active_phase_desc[:140]
     labels: frozenset[str] = pr_meta.get("labels") or frozenset()
     body = str(pr_meta.get("body") or "")
     base_ref = str(pr_meta.get("baseRefName") or "")
@@ -1925,14 +2029,17 @@ def sync_thread_status(
     repo_slug: str | None = None,
     base: str | None = None,
     dry_run: bool = False,
+    active_phase_desc: str | None = None,
 ) -> tuple[str, str, int, bool]:
-    """Sync `cross-review/threads` status (`pending` pre-review, `failure` on blockers, `success` when clean)."""
+    """Sync `cross-review/threads` status (`pending` pre-review/active, `failure` on blockers, `success` when clean)."""
     rslug = repo_slug or repo()
     threads, head_sha, live_status, pr_meta = _review_threads_full_state(number, repo_slug=rslug)
     unresolved = sum(1 for t in threads if not t.get("isResolved"))
     if not head_sha:
         return "skipped", "", unresolved, False
-    state, desc = _desired_gate_status(unresolved, pr_meta, base=base)
+    state, desc = _desired_gate_status(
+        unresolved, pr_meta, base=base, active_phase_desc=active_phase_desc
+    )
     if live_status == (state, desc):
         return state, desc, unresolved, False
     if not dry_run:
@@ -2476,6 +2583,8 @@ def resolve_check_spec(
 
     if read_base_file("scripts/check.sh") is not None:
         return CheckSpec("./scripts/check.sh", CheckSource.CONVENTIONAL_SCRIPT, policy.check_mode, policy.bootstrap_cmd, policy.check_timeout_s)
+    if read_base_file("tools/check.sh") is not None:
+        return CheckSpec("./tools/check.sh", CheckSource.CONVENTIONAL_SCRIPT, policy.check_mode, policy.bootstrap_cmd, policy.check_timeout_s)
     if read_base_file("check.sh") is not None:
         return CheckSpec("./check.sh", CheckSource.CONVENTIONAL_SCRIPT, policy.check_mode, policy.bootstrap_cmd, policy.check_timeout_s)
 
@@ -3190,6 +3299,8 @@ def _ask_author_remediation(
     snapshot: PrSnapshot,
     action: RemediateAction,
     policy: RepoPolicy,
+    *,
+    shutdown_event: Any = None,
 ) -> tuple[RemediationAnswer, str]:
     file_dicts = [{"filename": p} for p in snapshot.changed_files]
     for t in action.unanswered_threads:
@@ -3263,6 +3374,9 @@ def _ask_author_remediation(
         else:
             raise RemediationBlockedError(f"unsupported author model family {action.author!r}")
 
+        if _is_shutdown_interrupted(shutdown_event):
+            raise ShutdownInterruptedError("daemon shutdown requested before remediation started")
+
         try:
             rc, out, err = run_remediation_subprocess(
                 cmd, cwd=workspace.checkout, env=env, timeout=timeout_s
@@ -3273,6 +3387,8 @@ def _ask_author_remediation(
             raise RemediationBlockedError(f"{action.author} remediation timed out") from None
 
         if rc != 0:
+            if _is_shutdown_interrupted(shutdown_event):
+                raise ShutdownInterruptedError(f"{action.author} CLI interrupted by daemon shutdown ({rc})")
             raise RemediationBlockedError(
                 f"{action.author} CLI exited {rc} during remediation",
                 (err or out or "").strip()[-DETAIL_CHARS:],
@@ -3365,7 +3481,7 @@ def check_protected_edits(
                 raise RemediationBlockedError(f"refusing symlink escaping worktree: {rel}")
 
 
-def _run_authoritative_check(workspace: WorkspaceHandle) -> None:
+def _run_authoritative_check(workspace: WorkspaceHandle, *, shutdown_event: Any = None) -> None:
     spec = workspace.check_spec
     if spec.mode is CheckMode.SKIP or spec.source is CheckSource.EXPLICIT_NONE:
         return
@@ -3408,6 +3524,10 @@ def _run_authoritative_check(workspace: WorkspaceHandle) -> None:
 
     if proc.returncode == 0:
         return
+    if _is_shutdown_interrupted(shutdown_event):
+        raise ShutdownInterruptedError(
+            f"repository check `{spec.command}` interrupted by daemon shutdown ({proc.returncode})"
+        )
     tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-DETAIL_CHARS:]
     if proc.returncode == 127 and spec.mode is CheckMode.BEST_EFFORT:
         return
@@ -3417,6 +3537,60 @@ def _run_authoritative_check(workspace: WorkspaceHandle) -> None:
         else f"repository check `{spec.command}` exited {proc.returncode}"
     )
     raise RemediationBlockedError(reason_prefix, tail)
+
+
+_CREATE_COMMIT_ON_BRANCH_MUTATION = """
+mutation($input: CreateCommitOnBranchInput!) {
+  createCommitOnBranch(input: $input) {
+    commit { oid }
+  }
+}
+"""
+
+
+def _staged_graphql_file_changes(checkout: Path) -> dict[str, list[dict[str, str]]] | None:
+    """Build `CreateCommitOnBranchInput.fileChanges` when no symlink or mode transition is staged."""
+    raw = _safe_git(checkout, "diff", "--cached", "--raw", "-z", "--no-renames")
+    if not raw:
+        return None
+    parts = raw.split("\0")
+    additions: list[dict[str, str]] = []
+    deletions: list[dict[str, str]] = []
+    idx = 0
+    while idx + 1 < len(parts):
+        meta = parts[idx]
+        rel_path = parts[idx + 1]
+        idx += 2
+        if not meta.startswith(":") or not rel_path:
+            continue
+        fields = meta[1:].split()
+        if len(fields) < 5:
+            return None
+        old_mode, new_mode, _, _, status = fields[:5]
+        if "120000" in (old_mode, new_mode) or "160000" in (old_mode, new_mode):
+            return None
+        if status == "A":
+            if new_mode != "100644":
+                return None
+            blob = (checkout / rel_path).read_bytes()
+            additions.append({"path": rel_path, "contents": base64.b64encode(blob).decode("ascii")})
+        elif status == "M":
+            if old_mode != new_mode:
+                return None
+            blob = (checkout / rel_path).read_bytes()
+            additions.append({"path": rel_path, "contents": base64.b64encode(blob).decode("ascii")})
+        elif status == "D":
+            deletions.append({"path": rel_path})
+        else:
+            return None
+    if not additions and not deletions:
+        return None
+    out: dict[str, list[dict[str, str]]] = {}
+    if additions:
+        out["additions"] = additions
+    if deletions:
+        out["deletions"] = deletions
+    return out
 
 
 def _commit_and_push_ff(
@@ -3434,6 +3608,49 @@ def _commit_and_push_ff(
     staged = _safe_git(checkout, "diff", "--cached", "--name-only").strip()
     if not staged:
         raise RemediationBlockedError("no staged changes remained after staging")
+
+    live_pr = json.loads(gh(f"repos/{repo_slug}/pulls/{pr_number}"))
+    if str(live_pr.get("state") or "").lower() != "open" or live_pr.get("draft"):
+        raise RemediationBlockedError("PR closed or converted to draft before push")
+    live_sha = str(((live_pr.get("head") or {}).get("sha")) or "")
+    if live_sha != expected_head_sha:
+        raise RemediationBlockedError("PR head moved concurrently during remediation; refusing to overwrite")
+
+    url = _repo_git_url(repo_slug)
+    if url.startswith("https://github.com/"):
+        file_changes = _staged_graphql_file_changes(checkout)
+        if file_changes is not None:
+            gql_payload = {
+                "query": _CREATE_COMMIT_ON_BRANCH_MUTATION,
+                "variables": {
+                    "input": {
+                        "branch": {
+                            "repositoryNameWithOwner": repo_slug,
+                            "branchName": head_ref,
+                        },
+                        "message": {"headline": commit_subject},
+                        "expectedHeadOid": expected_head_sha,
+                        "fileChanges": file_changes,
+                    }
+                },
+            }
+            try:
+                resp = json.loads(gh("graphql", "--input", "-", stdin=json.dumps(gql_payload)))
+                if resp.get("errors"):
+                    err_txt = json.dumps(resp["errors"])
+                    raise RemediationBlockedError(
+                        f"GitHub rejected signed commit on {head_ref!r}",
+                        err_txt[-DETAIL_CHARS:],
+                    )
+                oid = str((((resp.get("data") or {}).get("createCommitOnBranch") or {}).get("commit") or {}).get("oid") or "")
+                if oid:
+                    return oid
+            except subprocess.CalledProcessError as exc:
+                raise RemediationBlockedError(
+                    f"GitHub createCommitOnBranch on {head_ref!r} failed",
+                    (exc.stderr or exc.stdout or "").strip()[-DETAIL_CHARS:],
+                ) from None
+
     _safe_git(
         checkout,
         "-c",
@@ -3450,16 +3667,8 @@ def _commit_and_push_ff(
     )
     commit_sha = _safe_git(checkout, "rev-parse", "HEAD").strip()
 
-    live_pr = json.loads(gh(f"repos/{repo_slug}/pulls/{pr_number}"))
-    if str(live_pr.get("state") or "").lower() != "open" or live_pr.get("draft"):
-        raise RemediationBlockedError("PR closed or converted to draft before push")
-    live_sha = str(((live_pr.get("head") or {}).get("sha")) or "")
-    if live_sha != expected_head_sha:
-        raise RemediationBlockedError("PR head moved concurrently during remediation; refusing to overwrite")
-
     gh_bin = os.environ.get("GH", "gh")
     helper = f"!{gh_bin} auth git-credential"
-    url = _repo_git_url(repo_slug)
     push_env = dict(os.environ)
     push_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     push_env["GIT_TERMINAL_PROMPT"] = "0"
@@ -3632,6 +3841,8 @@ def remediate_pr(
     snapshot: PrSnapshot | None = None,
     apply_labels: bool = True,
     dry_run: bool = False,
+    shutdown_event: Any = None,
+    phase_cb: Any = None,
 ) -> StageOutcome:
     """Execute bounded Stage 2 author-model remediation, check verification, FF push, reply, & resolve."""
     rslug = policy.repo_slug
@@ -3664,7 +3875,11 @@ def remediate_pr(
                         raise RemediationBlockedError("failed to resolve already-answered review threads")
                     resolved_cnt = len(tids)
                 if apply_labels:
-                    apply_remediation_label(number, repo_slug=rslug, success=True)
+                    allow_lbl, heal_rev = _check_remediation_label_guard(
+                        number, repo_slug=rslug, initial_snap=snap, policy=policy
+                    )
+                    if allow_lbl:
+                        apply_remediation_label(number, repo_slug=rslug, success=True, heal_reviewed=heal_rev)
                 sync_thread_status(number, repo_slug=rslug)
                 print(f"#{number}: fast-finished remediation ({resolved_cnt} thread(s) resolved)")
                 return StageOutcome(
@@ -3692,11 +3907,31 @@ def remediate_pr(
                     reason=action.reason,
                 )
 
+            if _is_shutdown_interrupted(shutdown_event):
+                raise ShutdownInterruptedError("daemon shutdown requested before workspace setup")
+
+            n_find = len(action.unanswered_threads) + len(action.off_diff_findings)
+            find_noun = f"{n_find} finding{'s' if n_find != 1 else ''}"
+            _safe_emit_phase(
+                phase_cb,
+                "worktree",
+                snap.head_sha,
+                f"Remediating {find_noun} via {active_author} (preparing worktree)",
+            )
+
             with prepare_remediation_workspace(
                 number, snap, policy, local_repo=local_repo, work_dir=work_dir
             ) as workspace:
                 git_digest_before = _git_control_digest(workspace)
-                answer, model_name = _ask_author_remediation(workspace, snap, action, policy)
+                _safe_emit_phase(
+                    phase_cb,
+                    "editing",
+                    snap.head_sha,
+                    f"Remediating {find_noun} via {active_author} (editing)",
+                )
+                answer, model_name = _ask_author_remediation(
+                    workspace, snap, action, policy, shutdown_event=shutdown_event
+                )
                 if _git_control_digest(workspace) != git_digest_before:
                     _unlink_injected_caches(workspace.injected_cache_links)
                     raise RemediationBlockedError("remediation modified .git configuration or hooks")
@@ -3723,8 +3958,20 @@ def remediate_pr(
                         pr_changed_files=snap.changed_files,
                         cited_paths=cited_paths,
                     )
-                    _run_authoritative_check(workspace)
+                    _safe_emit_phase(
+                        phase_cb,
+                        "checking",
+                        snap.head_sha,
+                        f"Remediating {find_noun} via {active_author} (running check)",
+                    )
+                    _run_authoritative_check(workspace, shutdown_event=shutdown_event)
                     _unlink_injected_caches(workspace.injected_cache_links)
+                    _safe_emit_phase(
+                        phase_cb,
+                        "pushing",
+                        snap.head_sha,
+                        f"Remediating {find_noun} via {active_author} (pushing fix)",
+                    )
                     pushed_sha = _commit_and_push_ff(
                         workspace.checkout,
                         repo_slug=rslug,
@@ -3735,6 +3982,13 @@ def remediate_pr(
                     )
                 else:
                     _unlink_injected_caches(workspace.injected_cache_links)
+
+            _safe_emit_phase(
+                phase_cb,
+                "resolving",
+                pushed_sha or snap.head_sha,
+                f"Remediating {find_noun} via {active_author} (replying & resolving)",
+            )
 
             author_mark = REMEDIATION_MARKS.get(active_author, "**Author**")
             by_tid = {r.thread_id: r for r in answer.responses}
@@ -3778,7 +4032,11 @@ def remediate_pr(
                     raise RemediationBlockedError("failed to resolve addressed review threads on GitHub")
 
             if apply_labels:
-                apply_remediation_label(number, repo_slug=rslug, success=True)
+                allow_lbl, heal_rev = _check_remediation_label_guard(
+                    number, repo_slug=rslug, initial_snap=snap, policy=policy
+                )
+                if allow_lbl:
+                    apply_remediation_label(number, repo_slug=rslug, success=True, heal_reviewed=heal_rev)
             minimize_stale_failure_comments(number, repo_slug=rslug, expected_owner=policy.expected_owner)
             sync_thread_status(number, repo_slug=rslug)
             print(
@@ -3797,6 +4055,14 @@ def remediate_pr(
     except LockBusyError as exc:
         print(f"#{number}: {exc}", file=sys.stderr)
         return StageOutcome(stage="remediate", status="lock_busy", reason=str(exc))
+    except ShutdownInterruptedError as exc:
+        print(f"#{number}: remediation interrupted ({exc}); leaving labels untouched", file=sys.stderr)
+        return StageOutcome(
+            stage="remediate",
+            status="interrupted",
+            model_family=active_author,
+            reason=str(exc),
+        )
     except RemediationBlockedError as exc:
         if not dry_run:
             _post_remediation_blocked_comment(
@@ -3820,6 +4086,14 @@ def remediate_pr(
             detail=exc.detail,
         )
     except Exception as exc:  # noqa: BLE001
+        if _is_shutdown_interrupted(shutdown_event):
+            print(f"#{number}: remediation interrupted ({exc!r}); leaving labels untouched", file=sys.stderr)
+            return StageOutcome(
+                stage="remediate",
+                status="interrupted",
+                model_family=active_author,
+                reason=repr(exc),
+            )
         detail = (getattr(exc, "stderr", None) or "").strip()
         if not dry_run:
             _post_remediation_blocked_comment(
