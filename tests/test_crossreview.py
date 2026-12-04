@@ -1690,14 +1690,34 @@ class TestStage2RemediationAndSecurity(unittest.TestCase):
             ),
             ("failure", "1 unresolved review thread"),
         )
-        # Once cross-reviewed with 0 unresolved threads -> success
+        # Once cross-reviewed with 0 unresolved threads and 0 unaddressed off-diff findings -> success,
+        # even if cross-remediation-failed stop label remains from an earlier automated escalation
         self.assertEqual(
             cr._desired_gate_status(
                 0,
-                {"body": "Author-model: gemini\n", "baseRefName": "development", "labels": frozenset({"cross-reviewed", "cross-remediated"})},
+                {
+                    "body": "Author-model: gemini\n",
+                    "baseRefName": "development",
+                    "labels": frozenset({"cross-reviewed", "cross-remediation-failed"}),
+                    "unaddressed_off_diff": 0,
+                },
                 base="development",
             ),
             ("success", "All review threads resolved"),
+        )
+        # Unaddressed off-diff finding still blocks as failure when inline threads == 0
+        self.assertEqual(
+            cr._desired_gate_status(
+                0,
+                {
+                    "body": "Author-model: gemini\n",
+                    "baseRefName": "development",
+                    "labels": frozenset({"cross-reviewed", "cross-remediation-failed"}),
+                    "unaddressed_off_diff": 1,
+                },
+                base="development",
+            ),
+            ("failure", "1 unaddressed off-diff review finding"),
         )
 
         # 2. Multi-line off-diff findings with nested '- ' bullets are preserved intact without footer leakage

@@ -204,6 +204,29 @@ query($owner: String!, $name: String!, $number: Int!, $statusContext: String!, $
       labels(first: 50) {
         nodes { name }
       }
+      timelineItems(last: 30, itemTypes: [UNLABELED_EVENT]) {
+        nodes {
+          ... on UnlabeledEvent {
+            createdAt
+            label { name }
+          }
+        }
+      }
+      reviews(last: 30) {
+        nodes {
+          id
+          body
+          submittedAt
+          author { login }
+        }
+      }
+      comments(last: 30) {
+        nodes {
+          body
+          createdAt
+          author { login }
+        }
+      }
       commits(last: 1) {
         nodes {
           commit {
@@ -1777,6 +1800,23 @@ def _review_threads_full_state(
         if pr_node is None:
             raise RuntimeError(f"pull request #{number} not found in {owner}/{name}")
         if not pr_meta:
+            unlabeled_evs = (pr_node.get("timelineItems") or {}).get("nodes") or []
+            last_unlabeled = max(
+                (
+                    str(ev.get("createdAt") or "")
+                    for ev in unlabeled_evs
+                    if ev and ((ev.get("label") or {}).get("name") in STOP_LABELS)
+                ),
+                default="",
+            )
+            revs_raw = [r for r in ((pr_node.get("reviews") or {}).get("nodes") or []) if isinstance(r, dict)]
+            coms_raw = [c for c in ((pr_node.get("comments") or {}).get("nodes") or []) if isinstance(c, dict)]
+            off_diff = _extract_off_diff_findings(
+                revs_raw,
+                coms_raw,
+                expected_owner=owner,
+                since_ts=last_unlabeled,
+            )
             pr_meta = {
                 "body": str(pr_node.get("body") or ""),
                 "baseRefName": str(pr_node.get("baseRefName") or ""),
@@ -1786,6 +1826,7 @@ def _review_threads_full_state(
                     for n in ((pr_node.get("labels") or {}).get("nodes") or [])
                     if n and n.get("name")
                 ),
+                "unaddressed_off_diff": len(off_diff),
             }
         if not head_sha and pr_node.get("headRefOid"):
             head_sha = str(pr_node["headRefOid"])
@@ -1869,8 +1910,12 @@ def _desired_gate_status(
         return "pending", "Waiting for cross-model review"
     if unresolved > 0:
         return "failure", f"{unresolved} unresolved review thread{'s' if unresolved != 1 else ''}"
-    if REMEDIATION_FAILED in labels:
-        return "failure", f"Author remediation escalated ({REMEDIATION_FAILED})"
+    unaddressed_off_diff = int(pr_meta.get("unaddressed_off_diff") or 0)
+    if unaddressed_off_diff > 0:
+        return (
+            "failure",
+            f"{unaddressed_off_diff} unaddressed off-diff review finding{'s' if unaddressed_off_diff != 1 else ''}",
+        )
     return "success", "All review threads resolved"
 
 
