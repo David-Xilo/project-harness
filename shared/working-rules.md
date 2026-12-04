@@ -21,7 +21,8 @@ a summary they have to ask to expand.
     for user commands, `YYYY-MM-DD-<slug>-sudo.sh` for root commands; never inside a
     worktree, and for a submodule in the superproject's main checkout). Create the folder
     with `mkdir -p .operator && printf '*\n' > .operator/.gitignore` so git ignores it with
-    no tracked file changed, and keep dated scripts there as a local audit log.
+    no tracked file changed, and keep dated scripts there as a local audit log (renaming
+    finished scripts to `.done.sh` once applied so `/decisions` skips them).
   - Never call `sudo` inside a script. Every `-sudo.sh` file holds only privileged commands
     and guards `[[ "${EUID:-$(id -u)}" -eq 0 ]]`; every other `.sh` file holds only
     unprivileged commands and guards `[[ "${EUID:-$(id -u)}" -ne 0 ]]` so caches and
