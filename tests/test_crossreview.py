@@ -1013,10 +1013,12 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             self.assertIn("TimeoutStopSec=1500", r_sd.stdout)
             self.assertIn("OnUnitActiveSec=30s", r_sd.stdout)
             self.assertIn("--sync-thread-status", r_sd.stdout)
-            # --user mode omits NoNewPrivileges so Ubuntu AppArmor userns transitions (Playwright/bwrap) work
+            # --user mode omits NoNewPrivileges and PrivateTmp so systemd-executor does not unshare
+            # an unprivileged userns (which forces AppArmor profile=unprivileged_userns and breaks Playwright)
             self.assertNotIn("NoNewPrivileges=true", r_sd.stdout)
+            self.assertNotIn("PrivateTmp=true", r_sd.stdout)
 
-            # Systemd installer --system --mode timer renders NoNewPrivileges=true + oneshot timer
+            # Systemd installer --system --mode timer renders PrivateTmp=true + NoNewPrivileges=true + oneshot timer
             r_sd_timer = subprocess.run(
                 [
                     "bash",
@@ -1033,6 +1035,7 @@ class TestBidirectionalAndWatcher(unittest.TestCase):
             )
             self.assertEqual(r_sd_timer.returncode, 0, r_sd_timer.stdout + r_sd_timer.stderr)
             self.assertIn("Type=oneshot", r_sd_timer.stdout)
+            self.assertIn("PrivateTmp=true", r_sd_timer.stdout)
             self.assertIn("NoNewPrivileges=true", r_sd_timer.stdout)
             self.assertIn("OnUnitActiveSec=60s", r_sd_timer.stdout)
             self.assertIn("--once --no-thread-sync", r_sd_timer.stdout)
