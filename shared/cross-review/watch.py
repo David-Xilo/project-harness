@@ -493,8 +493,8 @@ def _is_lock_held(lock_path: Path, *, flock_inodes: set[tuple[int, int, int]] | 
     except OSError:
         return False
     inodes = flock_inodes if flock_inodes is not None else _proc_locks_flock_inodes()
-    if inodes is not None:
-        return (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in inodes
+    if inodes is not None and (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in inodes:
+        return True
     try:
         txt = lock_path.read_text(encoding="utf-8", errors="replace").strip()
         return _is_pid_alive(int(txt)) if txt else False

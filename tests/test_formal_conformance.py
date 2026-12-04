@@ -472,6 +472,14 @@ class FormalConformanceTests(unittest.TestCase):
             )
             self.assertFalse(allow2)
 
+        with mock.patch.object(
+            cr, "gh", return_value=json.dumps({"labels": [{"name": cr.REMEDIATION_FAILED}, {"name": cr.LABEL}]})
+        ):
+            allow3, _ = cr._check_remediation_label_guard(
+                42, repo_slug="David-Xilo/demo", initial_snap=reviewed_snap, policy=policy
+            )
+            self.assertFalse(allow3)
+
     def test_status_flush_errors_isolated_and_lock_probe_never_calls_flock(self) -> None:
         from collections import deque
         import fcntl as _fcntl

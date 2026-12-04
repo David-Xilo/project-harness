@@ -1549,10 +1549,6 @@ def apply_remediation_label(
         if heal_reviewed:
             label_args = ["-f", f"labels[]={LABEL}", *label_args]
         gh(f"repos/{repo_slug}/issues/{number}/labels", *label_args)
-        try:
-            gh("--method", "DELETE", f"repos/{repo_slug}/issues/{number}/labels/{REMEDIATION_FAILED}")
-        except subprocess.CalledProcessError:
-            pass
     else:
         gh(f"repos/{repo_slug}/issues/{number}/labels", "-f", f"labels[]={REMEDIATION_FAILED}")
 
@@ -1564,7 +1560,7 @@ def _check_remediation_label_guard(
     initial_snap: PrSnapshot,
     policy: RepoPolicy,
 ) -> tuple[bool, bool]:
-    """Verify owner did not add `cross-review-failed` or remove `cross-reviewed` while Stage 2 ran.
+    """Verify owner did not add failure stop labels or remove `cross-reviewed` while Stage 2 ran.
     Returns `(allow_apply, heal_reviewed)`."""
     need_heal = LABEL not in initial_snap.labels and bool(initial_snap.trusted_reviews_since_reset)
     try:
@@ -1578,7 +1574,7 @@ def _check_remediation_label_guard(
         for lbl in (raw_pr.get("labels") or [])
         if isinstance(lbl, dict) and lbl.get("name")
     }
-    if FAILED in live_labels:
+    if FAILED in live_labels or REMEDIATION_FAILED in live_labels:
         return False, False
     if LABEL in initial_snap.labels and LABEL not in live_labels:
         return False, False
@@ -3548,9 +3544,20 @@ mutation($input: CreateCommitOnBranchInput!) {
 """
 
 
+def _git_cat_blob(checkout: Path, blob_oid: str) -> bytes:
+    proc = subprocess.run(
+        ["git", *_SAFE_GIT_CFG, "-C", str(checkout), "cat-file", "blob", blob_oid],
+        env=scrub_agent_env(),
+        capture_output=True,
+        timeout=60,
+        check=True,
+    )
+    return proc.stdout
+
+
 def _staged_graphql_file_changes(checkout: Path) -> dict[str, list[dict[str, str]]] | None:
-    """Build `CreateCommitOnBranchInput.fileChanges` when no symlink or mode transition is staged."""
-    raw = _safe_git(checkout, "diff", "--cached", "--raw", "-z", "--no-renames")
+    """Build `CreateCommitOnBranchInput.fileChanges` from staged index blobs when no mode/symlink change exists."""
+    raw = _safe_git(checkout, "diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames")
     if not raw:
         return None
     parts = raw.split("\0")
@@ -3566,18 +3573,18 @@ def _staged_graphql_file_changes(checkout: Path) -> dict[str, list[dict[str, str
         fields = meta[1:].split()
         if len(fields) < 5:
             return None
-        old_mode, new_mode, _, _, status = fields[:5]
+        old_mode, new_mode, _, new_oid, status = fields[:5]
         if "120000" in (old_mode, new_mode) or "160000" in (old_mode, new_mode):
             return None
         if status == "A":
             if new_mode != "100644":
                 return None
-            blob = (checkout / rel_path).read_bytes()
+            blob = _git_cat_blob(checkout, new_oid)
             additions.append({"path": rel_path, "contents": base64.b64encode(blob).decode("ascii")})
         elif status == "M":
             if old_mode != new_mode:
                 return None
-            blob = (checkout / rel_path).read_bytes()
+            blob = _git_cat_blob(checkout, new_oid)
             additions.append({"path": rel_path, "contents": base64.b64encode(blob).decode("ascii")})
         elif status == "D":
             deletions.append({"path": rel_path})
