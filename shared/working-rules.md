@@ -54,12 +54,15 @@ message style.
 - In a PR body, list the paths written on a `Locks:` line when the repository runs
   parallel lanes, and include `Author-model: <family>` (`claude` or `gemini`, etc.) on a
   line of its own when the repository runs cross-model PR review.
-- After opening or marking a PR ready on a repository with cross-model review, wait on a
-  timer (up to 20 minutes; local `watch.py` runs even when GitHub Actions does not) until
-  `cross-reviewed` or `cross-review-failed` appears. Answer every finding in one round
-  (fix or reply saying why not), resolve each addressed review thread on GitHub
-  (`python3 -I scripts/crossreview.py resolve-threads <PR>`), then stop for the operator
-  to review and merge. Never remove stop labels yourself.
+- On repositories watched by `shared/cross-review/watch.py`, author sessions and subagents
+  stop once the ready PR is opened: the watcher runs one read-only cross-model review
+  (`cross-reviewed`), runs one automated author-model remediation pass in a detached
+  worktree (`cross-remediated` + `resolve-threads`), and escalates blockers via
+  `cross-review-failed` or `cross-remediation-failed` for the operator. On repositories
+  without an active watcher (or when remediating manually), wait for `cross-reviewed`,
+  answer every finding in one round (`python3 -I scripts/crossreview.py remediate-pr <PR>`
+  or manual fix + `python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for
+  the operator to merge. Never remove stop labels yourself.
 - Project files may add exceptions; for example, a project may land work by pull request.
 
 ## Questions and defaults

@@ -1,32 +1,74 @@
-# Cross-Model Pull Request Review
+# Cross-Model Pull Request Review & Author Remediation
 
-Reusable GitHub Actions + Python 3 mechanism so pull requests written by one model family
-get one automated, read-only review from another model family when marked ready.
+Full-duplex pull request verification and remediation in Python 3 (plus optional GitHub
+Actions) so every ready pull request gets one read-only review from the paired model family
+and one bounded author-model remediation pass before waiting on the operator to merge.
 
-## How it works
+## Lifecycle and monotone 4-label state machine
 
 1. Every PR body names its author family on an unfenced line of its own:
    `Author-model: claude` or `Author-model: gemini`.
-2. When the PR is opened ready or marked ready against the configured base branch
-   (default `development`), `.github/workflows/cross-review.yml` runs `route-pr` against
-   live GitHub PR state and dispatches the paired reviewer:
-   - **Gemini PR → Claude reviewer** via `anthropics/claude-code-action` on `ubuntu-latest`
-     (uses `CLAUDE_CODE_OAUTH_TOKEN`, read-only + inline comments).
-   - **Claude PR → Gemini reviewer** via `agy` in read-only sandboxed plan mode
-     (`--mode plan --sandbox`, explicit shell/write deny rules, structured `--json-schema`
-     output) on your self-hosted runner (`[self-hosted, cross-review]` by default).
-3. The workflow accepts only same-repo, owner-authored PRs (`head.repo.full_name ==
-   github.repository` and `user.login == github.repository_owner`, plus a same-repo check
-   inside `crossreview.py`) so external fork PRs on public repositories can never trigger
-   the self-hosted runner. It applies `cross-reviewed` (or posts a fixed-text failure note
-   + `cross-review-failed`). Pushes (`synchronize`) never re-trigger reviews, preventing
-   infinite loops. Only the repository owner removing a stop label (or running
-   `workflow_dispatch`) triggers one fresh round.
-4. The author answers every finding once (fix or reply), resolves addressed review threads
-   with `python3 -I scripts/crossreview.py resolve-threads <PR>` (which refuses to resolve
-   unanswered threads), and stops for the operator to merge.
+2. **Stage 1 (`cross-reviewed` / `cross-review-failed`):** When the PR is opened ready or
+   marked ready against the configured base branch (default `development`), [watch.py](watch.py)
+   (or `.github/workflows/cross-review.yml`) routes against live GitHub PR state and runs
+   the paired reviewer in read-only mode (`claude` <-> `gemini`). When Stage 1 posts zero
+   findings and zero unresolved threads remain, it applies both `cross-reviewed` and
+   `cross-remediated` and sets `cross-review/threads` to `success`. When findings are
+   posted, it applies `cross-reviewed` and sets `cross-review/threads` to `failure`.
+3. **Stage 2 (`cross-remediated` / `cross-remediation-failed`):** On repositories watched
+   by [watch.py](watch.py) (or when invoked via `crossreview.py remediate-pr <PR>`), Stage 2
+   hydrates an isolated detached git worktree for the PR head, runs the PR's **author**
+   model family (`gemini` via `agy` or `claude` via `claude`) once against the trusted
+   cross-review threads, runs the repository's check command read strictly from trusted
+   base-branch rules (`origin/<base>` or `watch-repos.json`), fast-forward pushes any code
+   fix, posts structured inline replies, calls `resolve-threads`, flips
+   `cross-review/threads` to `success`, and applies `cross-remediated`.
+4. **Bounded termination (zero infinite loops):** Pushes never re-trigger Stage 1 or Stage
+   2. If a finding requires operator judgment, touches a protected control path
+   (`.github/`, `AGENTS.md`, `CLAUDE.md`, `scripts/check*`, `shared/cross-review/`), or
+   fails the repository check command, Stage 2 posts any informational replies, leaves
+   escalated threads unresolved, posts one escalation summary, and applies
+   `cross-remediation-failed`. Removing `cross-review-failed` or
+   `cross-remediation-failed` is the operator's explicit one-shot retry trigger.
 
-## Install into any repository
+## Deployable watcher mode (zero files in target repos, laptop or server)
+
+Run [watch.py](watch.py) from `project-harness` (or in a cloud VM or container) to supervise
+many repositories and submodules with zero workflow files, zero self-hosted Actions
+runners, and zero per-repo secrets in target repositories:
+
+1. Copy [watch.example.json](watch.example.json) to a gitignored config file (such as
+   `local/watch-repos.json` locally, or `/etc/cross-review/repos.json` on a server).
+   Configure `local_roots` (auto-detected for `local/watch-repos.json`) so Stage 2
+   attaches ephemeral detached worktrees to existing local checkouts and submodules,
+   reusing compiled Rust `CARGO_TARGET_DIR`, Python `.venv`, and lockfile-verified
+   `node_modules` / `.lake` caches without touching your active checkout branch.
+2. Ensure all four lifecycle labels exist across configured repositories:
+   ```sh
+   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --ensure-labels
+   ```
+3. Preview or run one bounded-parallel pass, or remediate a single PR on demand:
+   ```sh
+   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --dry-run
+   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --once
+   python3 -I scripts/crossreview.py remediate-pr 74 --repo owner/repo --local-repo /path/to/checkout
+   ```
+4. **Deploy on a laptop (`systemd --user`, zero `sudo`) or Linux server (`systemd --system`):**
+   installs `cross-review-watch.service` (`Type=simple` non-blocking continuous daemon with
+   per-provider slot pools and round-robin repo fairness, retiring any legacy blocking
+   `cross-review-watch.timer`) plus an independent `cross-review-threads.timer` (30s
+   thread-status sync):
+   ```sh
+   ./shared/cross-review/deploy/install-systemd.sh --config /abs/path/to/watch-repos.json --user
+   # Or on a cloud Linux VM:
+   sudo ./shared/cross-review/deploy/install-systemd.sh \
+     --config /etc/cross-review/repos.json --env-file /etc/cross-review/env --system
+   ```
+   Pass `--mode timer` if you prefer `Type=oneshot` timer execution instead of `--daemon`.
+5. **Deploy in a container:** build [deploy/Dockerfile](deploy/Dockerfile) and run
+   `watch.py --daemon` with `/config/watch-repos.json` mounted.
+
+## Optional per-repository GitHub Actions install
 
 ```sh
 cd /path/to/project-harness
@@ -36,87 +78,146 @@ cd /path/to/project-harness
   --create-labels
 ```
 
-Flags:
+In GitHub Actions, `.github/workflows/cross-review.yml` reads `.github/cross-review.json`
+and optional `.github/cross-review-prompt.md` from the trusted base-branch checkout
+(`--config-dir tool`), never from the untrusted PR branch.
 
-| Flag | Default | Meaning |
-|---|---|---|
-| `--base <branch>` | `development` | Target branch whose PRs get cross-reviewed |
-| `--gemini-runner <csv>` | `self-hosted,cross-review` | Runner labels for the `agy` Gemini review job |
-| `--claude-model <id>` | `claude-opus-5-5` | Claude reviewer model |
-| `--claude-effort <level>` | `xhigh` | Claude reviewer effort |
-| `--gemini-model <id>` | `gemini-4-neon-xhigh` | Gemini reviewer model (`AGY_MODEL`) |
-| `--extra-rule-file <relpath>` | none (repeatable) | Extra repo rule file(s) listed in `.github/cross-review.json` (e.g. `docs/exact-values.md`) |
-| `--create-labels` | off | Create `cross-reviewed` and `cross-review-failed` via `gh` |
-| `--check` | off | Verify target repo's installed files match current template |
-| `--dry-run` | off | Print what would be written without editing files |
+## Blocking merges with unresolved review threads or failure labels
 
-Add an optional `.github/cross-review-prompt.md` in any target repository to append
-project-specific hard-line review checks (for example, financial precision or secret-file
-prohibitions). In GitHub Actions, the workflow reads both `.github/cross-review.json` and
-`.github/cross-review-prompt.md` from the trusted base-branch checkout (`--config-dir tool`),
-never from the untrusted PR branch.
-
-## Deployable Watcher Mode (Zero Files in Target Repos, Laptop or Cloud Server)
-
-If you manage many repositories or submodules and want **zero workflow files, zero scripts,
-zero self-hosted Actions runners, and zero per-repo OAuth secrets** in your target repos,
-run [watch.py](watch.py) directly from `project-harness` (or in a cloud VM / container):
-
-1. Copy [watch.example.json](watch.example.json) to a gitignored config file (such as
-   `local/watch-repos.json` locally, or `/etc/cross-review/repos.json` on a server) and list
-   every repository and submodule with its base branch, optional `extra_rule_files`, and
-   optional `prompt` / `prompt_file`.
-2. Ensure the stop labels exist once across all configured repositories:
-   ```sh
-   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --ensure-labels
-   ```
-3. Preview or run one tick (makes **1 GitHub Search API request** across all listed repos,
-   shallow-fetches each candidate PR head into an ephemeral directory over HTTPS using `gh`
-   credentials, runs read-only `agy` for Claude PRs or read-only `claude` for Gemini PRs,
-   posts inline diff comments, and applies `cross-reviewed` / `cross-review-failed`):
-   ```sh
-   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --dry-run
-   python3 -I shared/cross-review/watch.py --config local/watch-repos.json --once
-   ```
-4. **Deploy on a laptop (`systemd --user`, zero `sudo`) or Linux server (`systemd --system`):**
-   installs both `cross-review-watch.timer` (60s review polling) and an independent
-   `cross-review-threads.timer` (30s thread-status sync using a separate lock so slow
-   reviews never delay flipping `cross-review/threads` to green):
-   ```sh
-   ./shared/cross-review/deploy/install-systemd.sh --config /abs/path/to/watch-repos.json --user
-   # Or on a cloud Linux VM:
-   sudo ./shared/cross-review/deploy/install-systemd.sh \
-     --config /etc/cross-review/repos.json --env-file /etc/cross-review/env --system
-   ```
-5. **Deploy in a container:** build [deploy/Dockerfile](deploy/Dockerfile) and run
-   `watch.py --daemon` with `/config/watch-repos.json` mounted and `GH_TOKEN` + reviewer CLI
-   auth provided via environment variables.
-
-## Blocking Merges with Unresolved Review Threads
-
-Three layers work together — note the GitHub plan boundary so there are no surprises:
+Three layers enforce merge safety:
 
 - **Native GitHub server-side blocking (`enforce-branch-protection.sh`):** enforces
   `required_review_thread_resolution: true` via active Repository Rulesets on public repos
-  (GitHub Free) and private repos (GitHub Pro/Team/Enterprise). GitHub only exposes
-  `required_review_thread_resolution` inside a `pull_request` rule (which blocks direct
-  pushes to the base branch), so by default the script only updates branches that already
-  have an active `pull_request` rule. Pass `--require-pr` to add one (and `--bypass-admin`
-  if repository admins should still be able to push directly, or `--require-status-check`
-  to also require `cross-review/threads`):
+  (GitHub Free) and private repos (GitHub Pro/Team/Enterprise):
   ```sh
   ./shared/cross-review/enforce-branch-protection.sh --config local/watch-repos.json --check
   ./shared/cross-review/enforce-branch-protection.sh --config local/watch-repos.json --require-pr
   ```
-- **Agent/hub merge gate (`shared/hub-merge-gate.sh`):** enforces hard merge blocking on
-  **all** repos (public and GitHub Free private) whenever an agent or hub script gates a
-  merge — queries live paginated GraphQL `reviewThreads` (failing closed on errors) or
-  checks `unresolvedReviewThreads` / `reviewThreads` in offline `--pr-json` mode.
+- **Agent and hub merge gate (`shared/hub-merge-gate.sh`):** blocks autonomous merges on
+  all repos (public and GitHub Free private) whenever unresolved review threads exist or
+  either failure stop label (`cross-review-failed`, `cross-remediation-failed`) is present.
 - **PR UI status indicator (`cross-review/threads` commit status):** maintained by
-  `watch.py`, `review-pr --apply-labels`, and `resolve-threads` on all repos (public and
-  private, free). Shows a red failing status (`"N unresolved review thread(s)"`) until every
-  thread is resolved, then flips to green (`"All review threads resolved"`). On GitHub Free
-  private repos, GitHub does not enforce rulesets or required status checks server-side, so
-  this status is a visible PR UI warning for manual merges rather than a server-side lock
-  (agent merges are still blocked by `shared/hub-merge-gate.sh`; upgrading to GitHub Pro
-  enables server-side enforcement via `enforce-branch-protection.sh`).
+  `watch.py`, `review-pr`, `remediate-pr`, and `resolve-threads` across all repositories.
+
+---
+
+## Problem
+
+Across a 25-repository fleet (including public repos and superprojects with submodules),
+Stage 1 cross-model PR reviews worked via [watch.py](watch.py) even when GitHub Actions
+queued indefinitely or failed with `startup_failure`, yet 6 of 8 open `cross-reviewed` PRs
+sat stranded with `cross-review/threads = FAILURE` and zero author replies. Three structural
+flaws caused this: (1) split ownership across rules (`AGENTS.md`, `working-rules.md`) and
+`/kickoff` stream subagents that exited immediately upon returning the PR URL while web or
+chat sessions lacked 20-minute wakeups; (2) no automated Stage 2 author-remediation executor
+capable of safely checking out PR branches, reusing heavy local Rust, Lean, Node, and Python
+caches without corrupting active worktrees, running trusted repository checks, and closing
+threads; and (3) serial `Type=oneshot` timer execution in `watch.py` where three 15-minute
+reviews starved the rest of a multi-PR wave for over 30 minutes.
+
+## Usage (caller's view)
+
+Operators run one non-blocking daemon for the entire fleet, while author sessions simply
+open ready PRs with `Author-model:` and stop:
+
+```sh
+# Fleet daemon (laptop systemd --user or server)
+python3 -I shared/cross-review/watch.py --config local/watch-repos.json --daemon
+
+# Ad-hoc single-PR remediation (dry-run or live)
+python3 -I scripts/crossreview.py remediate-pr 74 \
+  --repo David-Xilo/forging-fantasy \
+  --local-repo /path/to/forging-fantasy
+```
+
+```python
+import crossreview as cr
+
+snap = cr.fetch_pr_snapshot("David-Xilo/forging-fantasy", 74, expected_owner="David-Xilo")
+action = cr.plan_pr_action(snap, policy)
+outcome = cr.remediate_pr(74, policy, local_repo=checkout_path, snapshot=snap)
+```
+
+## Shape
+
+Data structures come first (`per model-the-domain`). GitHub labels and GraphQL review
+threads remain the sole durable state (`per subtract-before-you-add` and
+`make-operations-idempotent`): `PrSnapshot` and `TrustedThread` capture live PR metadata,
+4-label monotone state (`cross-reviewed`, `cross-review-failed`, `cross-remediated`,
+`cross-remediation-failed`), and paginated review comments filtered strictly to reviews by
+`BOT_REVIEWERS` or `expected_owner` carrying `REVIEW_MARKS`. `plan_pr_action(snap, policy)`
+is a pure total function returning `ReviewAction`, `FastFinishRemediationAction`,
+`RemediateAction`, or `SkipAction`.
+
+Execution hides three hazards behind `remediate_pr` (`per encode-lessons-in-structure`):
+1. **Public-repo prompt-injection and credential isolation:** `TrustedThread` drops
+   third-party comments and prevents stranger reply-spoofing on public repositories, while
+   `scrub_agent_env()` runs `agy` and `claude` with `GH_CONFIG_DIR=/nonexistent`,
+   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_SSH_COMMAND=false`, and stripped GitHub/SSH tokens
+   so only the deterministic Python harness can push commits or post GraphQL mutations.
+2. **Non-destructive worktree and cache hydration:** `prepare_remediation_workspace`
+   creates an ephemeral detached `git worktree` (preserving full-clone object stores by
+   checking `--is-shallow-repository` before passing `--depth=1`), checks base-tip ancestry
+   via `git merge-tree --write-tree`, reads check commands strictly from `origin/<base>` or
+   `watch-repos.json` (never from the PR branch), reuses `CARGO_TARGET_DIR`, `.venv/bin`,
+   and lockfile-OID-verified `node_modules` / `.lake` symlinks, and unlinks injected
+   symlinks before `git add` so symlinks and shared `.git/info/exclude` mutations never
+   leak.
+3. **Fair bounded concurrency:** `WorkScheduler` and `ProviderSlotPool` (`flock` slots per
+   provider plus per-repo remediation mutexes) interleave repositories round-robin,
+   prioritize Stage 2 closures ahead of new Stage 1 reviews, and chain Stage 1 findings
+   into Stage 2 within the same daemon cycle (`per redesign-from-first-principles`).
+
+## Synthesis decision
+
+Built via two independent architecture runners and a blind cross-judge:
+- **Base (`Candidate 1`):** chosen for pure functional `plan_pr_action` routing, explicit
+  `TrustedThread` public-repo RCE and reply-spoofing defenses, `scrub_agent_env` credential
+  stripping, trusted `origin/<base>` check extraction, and non-blocking `--daemon`
+  supervision.
+- **Grafted from `Candidate 2`:** (1) `FastFinishRemediationAction` zero-LLM fast path when
+  0 findings remain or all trusted threads already carry a trusted reply; (2) non-shallow
+  local anchor preservation (preventing `git fetch --depth=1` from corrupting full local
+  clones with `.git/shallow`); (3) lockfile-blob-OID-verified `node_modules` / `.lake`
+  symlink hydration unlinked before staging (instead of mutating shared
+  `.git/info/exclude`); (4) shallow-safe `git merge-tree --write-tree` conflict preflight;
+  and (5) `ProviderSlotPool` (`flock` slot files) plus round-robin repo interleaving.
+- **Rejected:** storing a local SQLite state database (duplicates GitHub's durable label and
+  thread state and drifts across restarts) and trusting `AGENTS.md` from the PR head
+  worktree (allows a compromised PR diff to redefine its own check command).
+
+## Tradeoffs accepted
+
+- We accept **strictly one automated remediation round** (`cross-remediated` or
+  `cross-remediation-failed`) in exchange for guaranteed termination with zero multi-agent
+  ping-pong loops or unbounded token spend.
+- We accept **per-repository serialization of Stage 2 remediations** (`repo-remediate-*.lock`)
+  while running Stage 1 reviews and cross-repo remediations in parallel in exchange for
+  protecting shared `CARGO_TARGET_DIR` and `.lake` build caches from lock contention.
+- We accept **refusing automated edits to control-plane paths** (`.github/`, `AGENTS.md`,
+  `CLAUDE.md`, `scripts/check*`, `shared/cross-review/`) during Stage 2 in exchange for
+  ensuring an automated remediation pass never weakens repository guardrails.
+
+## Alternatives considered
+
+- **Keep remediation inside `/kickoff` stream subagents via longer polling timers:**
+  Rejected because Claude web/project threads have no background timer wakeup, holding 6+
+  subagents idle for 20-35 minutes wastes context and worker slots, and a crashed session
+  permanently orphans the PR. Moving Stage 2 into `watch.py` shrinks the caller's contract
+  to "open a ready PR with `Author-model:` and stop."
+- **Run Stage 2 on GitHub-hosted Actions runners (`pull_request_review` trigger):**
+  Rejected because GitHub Actions on this account exhibits `startup_failure` and indefinite
+  queueing, hosted runners lack `agy` authentication for Gemini-authored PRs, and cold
+  cloud runners lack multi-gigabyte local Rust and Lean build caches.
+
+## Open questions and risks
+
+- Should repositories with slow full-suite benchmarks define a dedicated fast
+  `check_command` override in `local/watch-repos.json` if their default `AGENTS.md` check
+  exceeds the 900-second Stage 2 timeout?
+
+## Next implementation step
+
+Run `.operator/2026-12-04-upgrade-cross-review-daemon.sh` after merging to ensure the four
+lifecycle labels across all 25 watched repositories and switch `cross-review-watch` from
+the legacy oneshot timer to the non-blocking full-duplex daemon.

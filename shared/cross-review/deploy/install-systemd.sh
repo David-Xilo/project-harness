@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Install or remove the cross-review-watch (60s review polling) and cross-review-threads
-# (30s independent thread-status sync) systemd services + timers.
+# Install or remove the cross-review-watch supervisor (non-blocking --daemon service by
+# default, or --mode timer oneshot) and cross-review-threads (30s independent thread-status
+# sync) systemd units.
 # Works for both a laptop (--user, default, no sudo) and a Linux server (--system, root/sudo).
 #
 # Usage:
@@ -10,8 +11,9 @@
 #   --config <path>          Absolute path to watch-repos.json (required unless --uninstall)
 #   --work-dir <path>        Ephemeral checkout/lock/status dir (default: ~/.cache/project-harness-cross-review or /var/cache/cross-review)
 #   --env-file <path>        Optional systemd EnvironmentFile (for GH_TOKEN / model tokens on servers)
-#   --interval <sec>         Review watcher timer cadence in seconds (default: 60)
+#   --interval <sec>         Review/remediation discovery cadence in seconds (default: 60)
 #   --thread-interval <sec>  Independent thread-status sync cadence in seconds (default: 30)
+#   --mode <daemon|timer>    Run watch.py as a continuous non-blocking daemon (default) or oneshot timer
 #   --user                   Install as user systemd units in ~/.config/systemd/user (default)
 #   --system                 Install as system systemd units in /etc/systemd/system (for servers)
 #   --run-as <user>          Linux user for --system mode (default: cross-review)
@@ -24,7 +26,7 @@ harness_root="$(cd "$(dirname "$0")/../../.." && pwd -P)"
 watch_py="$harness_root/shared/cross-review/watch.py"
 
 usage() {
-  sed -n '2,19s/^# \{0,1\}//p' "$0" >&2
+  sed -n '2,21s/^# \{0,1\}//p' "$0" >&2
   exit 2
 }
 
@@ -33,6 +35,7 @@ work_dir=""
 env_file=""
 interval="60"
 thread_interval="30"
+run_mode="daemon"
 scope="user"
 run_as="cross-review"
 uninstall=0
@@ -45,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --env-file) [[ $# -ge 2 ]] || usage; env_file="$2"; shift 2 ;;
     --interval) [[ $# -ge 2 ]] || usage; interval="$2"; shift 2 ;;
     --thread-interval) [[ $# -ge 2 ]] || usage; thread_interval="$2"; shift 2 ;;
+    --mode) [[ $# -ge 2 ]] || usage; run_mode="$2"; shift 2 ;;
     --user) scope="user"; shift ;;
     --system) scope="system"; shift ;;
     --run-as) [[ $# -ge 2 ]] || usage; run_as="$2"; shift 2 ;;
@@ -55,16 +59,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$run_mode" in
+  daemon | timer) ;;
+  *) echo "error: --mode must be daemon or timer, got: $run_mode" >&2; exit 2 ;;
+esac
+
 unit_name="cross-review-watch"
 threads_unit_name="cross-review-threads"
 if [[ "$scope" == "user" ]]; then
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   ctl=(systemctl --user)
   default_work="${XDG_CACHE_HOME:-$HOME/.cache}/project-harness-cross-review"
+  wanted_by="default.target"
 else
   unit_dir="/etc/systemd/system"
   ctl=(systemctl)
   default_work="/var/cache/cross-review"
+  wanted_by="multi-user.target"
 fi
 work_dir="${work_dir:-$default_work}"
 
@@ -75,10 +86,10 @@ threads_timer_path="$unit_dir/$threads_unit_name.timer"
 
 if ((uninstall)); then
   if ((dry_run)); then
-    echo "dry-run  would disable/stop $unit_name.timer and $threads_unit_name.timer and remove $service_path $timer_path $threads_service_path $threads_timer_path"
+    echo "dry-run  would disable/stop $unit_name.{service,timer} and $threads_unit_name.timer and remove unit files"
     exit 0
   fi
-  "${ctl[@]}" disable --now "$unit_name.timer" "$threads_unit_name.timer" 2>/dev/null || true
+  "${ctl[@]}" disable --now "$unit_name.service" "$unit_name.timer" "$threads_unit_name.timer" 2>/dev/null || true
   rm -f "$service_path" "$timer_path" "$threads_service_path" "$threads_timer_path"
   "${ctl[@]}" daemon-reload
   echo "removed  $unit_name.{service,timer} and $threads_unit_name.{service,timer} ($scope)"
@@ -101,17 +112,43 @@ python_bin="$(command -v python3)"
 current_path="$PATH"
 
 user_line=""
+nnp_line=""
 if [[ "$scope" == "system" ]]; then
   user_line="User=$run_as"
+  nnp_line="NoNewPrivileges=true"
 fi
 env_line=""
 if [[ -n "$env_file" ]]; then
   env_line="EnvironmentFile=-$env_file"
 fi
 
-service_content="$(cat <<EOF
+if [[ "$run_mode" == "daemon" ]]; then
+  service_content="$(cat <<EOF
 [Unit]
-Description=Cross-model PR review watcher (project-harness)
+Description=Cross-model PR review & remediation watcher daemon (project-harness)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+${user_line}
+${env_line}
+Environment="PATH=$current_path"
+ExecStart=$python_bin -I $watch_py --daemon --interval $interval --no-thread-sync --config $config_abs --work-dir $work_dir
+Restart=always
+RestartSec=10
+PrivateTmp=true
+${nnp_line}
+
+[Install]
+WantedBy=$wanted_by
+EOF
+)"
+  timer_content=""
+else
+  service_content="$(cat <<EOF
+[Unit]
+Description=Cross-model PR review & remediation watcher (project-harness)
 After=network-online.target
 Wants=network-online.target
 
@@ -122,13 +159,12 @@ ${env_line}
 Environment="PATH=$current_path"
 ExecStart=$python_bin -I $watch_py --once --no-thread-sync --config $config_abs --work-dir $work_dir
 PrivateTmp=true
-NoNewPrivileges=true
+${nnp_line}
 EOF
 )"
-
-timer_content="$(cat <<EOF
+  timer_content="$(cat <<EOF
 [Unit]
-Description=Run cross-model PR review watcher every ${interval}s
+Description=Run cross-model PR review & remediation watcher every ${interval}s
 
 [Timer]
 OnBootSec=30s
@@ -140,6 +176,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 )"
+fi
 
 threads_service_content="$(cat <<EOF
 [Unit]
@@ -154,7 +191,7 @@ ${env_line}
 Environment="PATH=$current_path"
 ExecStart=$python_bin -I $watch_py --sync-thread-status --config $config_abs --work-dir $work_dir
 PrivateTmp=true
-NoNewPrivileges=true
+${nnp_line}
 EOF
 )"
 
@@ -176,8 +213,10 @@ EOF
 if ((dry_run)); then
   echo "=== $service_path ==="
   printf '%s\n' "$service_content"
-  echo "=== $timer_path ==="
-  printf '%s\n' "$timer_content"
+  if [[ -n "$timer_content" ]]; then
+    echo "=== $timer_path ==="
+    printf '%s\n' "$timer_content"
+  fi
   echo "=== $threads_service_path ==="
   printf '%s\n' "$threads_service_content"
   echo "=== $threads_timer_path ==="
@@ -187,13 +226,26 @@ fi
 
 mkdir -p "$unit_dir" "$work_dir"
 printf '%s\n' "$service_content" | awk 'NF || prev { print } { prev = NF }' >"$service_path"
-printf '%s\n' "$timer_content" >"$timer_path"
+if [[ -n "$timer_content" ]]; then
+  printf '%s\n' "$timer_content" >"$timer_path"
+else
+  "${ctl[@]}" disable --now "$unit_name.timer" 2>/dev/null || true
+  rm -f "$timer_path"
+fi
 printf '%s\n' "$threads_service_content" | awk 'NF || prev { print } { prev = NF }' >"$threads_service_path"
 printf '%s\n' "$threads_timer_content" >"$threads_timer_path"
 
 "${ctl[@]}" daemon-reload
-"${ctl[@]}" enable --now "$unit_name.timer" "$threads_unit_name.timer"
-echo "enabled  $unit_name.timer ($scope, every ${interval}s)"
+if [[ "$run_mode" == "daemon" ]]; then
+  "${ctl[@]}" enable "$unit_name.service"
+  "${ctl[@]}" restart "$unit_name.service"
+  "${ctl[@]}" enable --now "$threads_unit_name.timer"
+  echo "enabled  $unit_name.service ($scope, non-blocking daemon, poll every ${interval}s)"
+else
+  "${ctl[@]}" disable --now "$unit_name.service" 2>/dev/null || true
+  "${ctl[@]}" enable --now "$unit_name.timer" "$threads_unit_name.timer"
+  echo "enabled  $unit_name.timer ($scope, every ${interval}s)"
+fi
 echo "enabled  $threads_unit_name.timer ($scope, every ${thread_interval}s)"
 if [[ "$scope" == "user" ]]; then
   echo "logs     journalctl --user -u $unit_name.service -u $threads_unit_name.service -f"

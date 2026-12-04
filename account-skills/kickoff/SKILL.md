@@ -41,12 +41,15 @@ base branch has it on the remote: `git show origin/<base>:<path>` in that reposi
 application/vnd.github.raw'` for a module that is not cloned here. The file on disk is
 older: a root pins each module to a past commit, and a checkout trails its remote. Then
 the state of the work, in the root and in each module repository a candidate lives in:
-`git status --short`, `gh pr list --state open --json number,title,headRefName,isDraft,body`,
+`git status --short`, `gh pr list --state open --json number,title,headRefName,isDraft,body,labels`,
 `git worktree list`, branches ahead of the base branch, and any sessions or subagents
 already running if your harness exposes a session/subagent list (otherwise skip that
 check and say so). A row that already has a PR, a worktree or a running session is in
 flight, not a candidate; also read each open PR body's `Locks:` line so no new stream
-writes a path already locked by an open PR. Count open ready PRs waiting on the operator:
+writes a path already locked by an open PR. Count open ready PRs waiting on the operator
+(excluding PRs still in automated review or remediation on repositories watched by
+`watch.py`, where unreviewed PRs and `cross-reviewed` PRs without `cross-remediated` or
+`cross-remediation-failed` are still in automated flight):
 when that count meets or exceeds the project's open-PR limit (default **3**, unless
 `AGENTS.md` sets another limit), pause starting new streams and present the waiting PRs
 and operator steps instead. Uncommitted plan edits left by an earlier run are committed
@@ -98,9 +101,11 @@ paths it owns and the streams running alongside, where it stops for the operator
 rule, and these lines: "Commit (with no `Co-Authored-By:` or session attribution trailers)
 and push your own work without asking; run the project checks and pre-PR review; open the
 PR (with `Locks:` and, where cross-model review is configured, `Author-model: <family>` on
-its own line) or push, as the project's rules say; never merge. When cross-model review
-posts findings, answer each once (fix or reply), resolve addressed threads
-(`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the operator.
+its own line) or push, as the project's rules say; never merge. Where `watch.py` watches
+the repository, stop once the ready PR is opened (the watcher runs one read-only review
+and one automated author remediation pass); otherwise wait for `cross-reviewed`, answer
+every finding once (`python3 -I scripts/crossreview.py remediate-pr <PR>` or fix/reply +
+`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the operator.
 When done, close the plan row as the project's rules say. When a step is the operator's,
 write it where the project keeps such steps; commit a script to `scripts/` only when
 reusable across machines, and for any one-off multi-command, setup, or `sudo` action put
@@ -193,13 +198,14 @@ when all five hold on one head commit, checked in this order:
    `hub-merge-gate.sh` (from `shared/hub-merge-gate.sh` or the project's copy) with the
    remote base branch, size limit, and path rules from `AGENTS.md` (read from `origin/<base>`).
    The script fetches PR metadata directly via `gh pr view`, rejects drafts, wrong base
-   branches, oversized diffs, operator-pending markers, dirty or mismatched worktrees,
-   missing base-tip ancestry (`git merge-base --is-ancestor`), and — unconditionally — any
-   PR that touches protected control files (`AGENTS.md`, `CLAUDE.md`, `.github/`,
-   `.githooks/`, build manifests, or check scripts) so PR-controlled code never weakens
-   its own check or runs unchecked under hub credentials. If the script exits non-zero,
-   never run Step 3; either ask the stream to rebase (if only ancestry failed) or send the
-   PR to the operator with the script's exact `REJECT` lines.
+   branches, oversized diffs, unresolved review threads, failure stop labels
+   (`cross-review-failed`, `cross-remediation-failed`), operator-pending markers, dirty or
+   mismatched worktrees, missing base-tip ancestry (`git merge-base --is-ancestor`), and
+   unconditionally any PR that touches protected control files (`AGENTS.md`, `CLAUDE.md`,
+   `.github/`, `.githooks/`, build manifests, or check scripts) so PR-controlled code never
+   weakens its own check or runs unchecked under hub credentials. If the script exits
+   non-zero, never run Step 3; either ask the stream to rebase (if only ancestry failed) or
+   send the PR to the operator with the script's exact `REJECT` lines.
 2. **Green.** Only after Step 1 exits 0, run the project's own check (as `origin/<base>`'s
    `AGENTS.md` states it) in the stream's clean worktree at the verified `headRefOid`. It
    must exit 0.

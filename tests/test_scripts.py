@@ -395,8 +395,16 @@ class TestHubMergeGate(unittest.TestCase):
 
         p_res_arr = self._valid_payload()
         p_res_arr["reviewThreads"] = [{"isResolved": True}]
+        p_res_arr["labels"] = [{"name": "cross-reviewed"}, {"name": "cross-remediated"}]
         r_res_arr = self._run_gate(p_res_arr, ["--skip-git"])
         self.assertEqual(r_res_arr.returncode, 0, r_res_arr.stdout)
+
+        for bad_label in ("cross-review-failed", "cross-remediation-failed"):
+            p_lbl = self._valid_payload()
+            p_lbl["labels"] = [{"name": "cross-reviewed"}, {"name": bad_label}]
+            r_lbl = self._run_gate(p_lbl, ["--skip-git"])
+            self.assertEqual(r_lbl.returncode, 1, f"expected reject for {bad_label}")
+            self.assertIn(f"carries failure stop label: {bad_label}", r_lbl.stdout)
 
     def test_git_worktree_ancestry_and_dirty_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:

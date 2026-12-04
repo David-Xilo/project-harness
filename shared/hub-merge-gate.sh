@@ -112,12 +112,12 @@ else
   [[ -n "$pr_number" ]] || usage
   command -v gh >/dev/null 2>&1 || { echo "error: gh is required without --pr-json" >&2; exit 2; }
   if [[ -n "$repo_dir" ]]; then
-    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body)"
+    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(cd "$repo_dir" && gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   else
-    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body)"
+    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
@@ -221,6 +221,16 @@ else
     reject "PR has $unresolved_threads unresolved review thread(s)"
   fi
 fi
+
+# Reject PRs carrying automated review or remediation failure stop labels.
+while IFS= read -r lbl; do
+  [[ -n "$lbl" ]] || continue
+  case "$lbl" in
+    cross-review-failed | cross-remediation-failed)
+      reject "PR carries failure stop label: $lbl"
+      ;;
+  esac
+done < <(printf '%s' "$payload" | jq -r '(.labels // [])[] | if type == "string" then . else (.name // "") end')
 
 # Reject PR bodies that explicitly leave work or unrun checks to the operator.
 if printf '%s\n' "$body" | grep -qiE 'check(s)? not run|skipped check|waiting on (the )?operator|operator action required|TODO\(operator\)|crosses gate|hard line'; then

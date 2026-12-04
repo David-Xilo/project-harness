@@ -201,6 +201,8 @@ if ((create_labels)); then
     cd "$target"
     gh label create cross-reviewed --color "0E8A16" --description "One cross-model PR review completed" --force
     gh label create cross-review-failed --color "D93F0B" --description "Automated cross-model PR review failed; remove label to retry once" --force
+    gh label create cross-remediated --color "1D76DB" --description "One automated author remediation pass completed" --force
+    gh label create cross-remediation-failed --color "B60205" --description "Automated author remediation escalated; remove label to retry once" --force
   )
 fi
 
@@ -212,6 +214,7 @@ Next one-time repository checks:
 3. Optional: create .github/cross-review-prompt.md for repository-specific hard-line rules.
 4. Add to AGENTS.md:
    - Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in PR bodies.
-   - Answer cross-review findings in one round (fix or reply), then resolve addressed threads:
-     \`python3 -I scripts/crossreview.py resolve-threads <PR>\`.
+   - Where \`watch.py\` runs, author sessions stop once the ready PR is opened; otherwise run
+     \`python3 -I scripts/crossreview.py remediate-pr <PR>\` (or answer findings and run
+     \`python3 -I scripts/crossreview.py resolve-threads <PR>\`).
 EOF
