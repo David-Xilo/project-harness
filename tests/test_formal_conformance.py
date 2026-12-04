@@ -384,10 +384,22 @@ class FormalConformanceTests(unittest.TestCase):
             mock_comment.assert_not_called()
             mock_label.assert_not_called()
 
-        # 2. Subprocess exit 143 (SIGTERM) without shutdown_event set also raises ShutdownInterruptedError
-        self.assertTrue(cr._is_signal_interrupted_rc(-15))
-        self.assertTrue(cr._is_signal_interrupted_rc(143))
-        self.assertFalse(cr._is_signal_interrupted_rc(1))
+        # 2. Subprocess exit 143 WITHOUT shutdown_event set MUST escalate normally (never loop)
+        ws = cr.WorkspaceHandle(
+            checkout=ROOT,
+            local_repo=None,
+            git_common_dir=None,
+            check_spec=cr.CheckSpec("exit 143", cr.CheckSource.WATCH_CONFIG, cr.CheckMode.STRICT),
+            check_lock_path=None,
+            extra_env={},
+            injected_cache_links=[],
+        )
+        with self.assertRaises(cr.RemediationBlockedError):
+            cr._run_authoritative_check(ws, shutdown_event=None)
+
+        # Whereas WITH shutdown_event set, exit 143 raises ShutdownInterruptedError
+        with self.assertRaises(cr.ShutdownInterruptedError):
+            cr._run_authoritative_check(ws, shutdown_event=stop_ev)
 
     def test_stage2_heals_missing_cross_reviewed_label_on_fast_finish(self) -> None:
         snap, policy = _build_snapshot_and_policy(
@@ -426,6 +438,89 @@ class FormalConformanceTests(unittest.TestCase):
         self.assertEqual(len(label_posts), 1)
         self.assertIn(f"labels[]={cr.LABEL}", label_posts[0])
         self.assertIn(f"labels[]={cr.REMEDIATED}", label_posts[0])
+
+        # Concurrent owner label edits (adding cross-review-failed or removing cross-reviewed) block label overwrite
+        reviewed_snap, _ = _build_snapshot_and_policy(
+            {
+                "isOpen": True,
+                "isDraft": False,
+                "sameRepoOwner": True,
+                "baseMatches": True,
+                "notProtectedHead": True,
+                "hasAuthorModel": True,
+                "remediateEnabled": True,
+                "lblReviewed": True,
+                "lblReviewFailed": False,
+                "lblRemediated": False,
+                "lblRemediationFailed": False,
+                "unanswered": 0,
+                "answeredUnresolved": 0,
+                "unaddressedOffDiff": 0,
+                "trustedReviewPosted": True,
+            }
+        )
+        with mock.patch.object(cr, "gh", return_value=json.dumps({"labels": []})):
+            allow, heal = cr._check_remediation_label_guard(
+                42, repo_slug="David-Xilo/demo", initial_snap=reviewed_snap, policy=policy
+            )
+            self.assertFalse(allow)
+            self.assertFalse(heal)
+
+        with mock.patch.object(cr, "gh", return_value=json.dumps({"labels": [{"name": cr.FAILED}, {"name": cr.LABEL}]})):
+            allow2, _ = cr._check_remediation_label_guard(
+                42, repo_slug="David-Xilo/demo", initial_snap=reviewed_snap, policy=policy
+            )
+            self.assertFalse(allow2)
+
+    def test_status_flush_errors_isolated_and_lock_probe_never_calls_flock(self) -> None:
+        from collections import deque
+        import fcntl as _fcntl
+
+        # 1. OSError during status.json flush or phase_cb never raises
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = watch.ActiveJobTracker(Path(tmp), deque(maxlen=5), dry_run=False)
+            with mock.patch.object(watch, "_write_status", side_effect=OSError("disk full")):
+                tracker.flush()  # must not raise
+            cr._safe_emit_phase(lambda *_a: (_ for _ in ()).throw(OSError("ro fs")), "editing", "a" * 40, "desc")
+
+            # 2. _is_lock_held detects held watcher_lock via kernel /proc/locks AND PID fallback without calling flock
+            with watch.watcher_lock(Path(tmp), "watch-daemon.lock"):
+                lock_file = Path(tmp) / "watch-daemon.lock"
+                with mock.patch.object(_fcntl, "flock", side_effect=AssertionError("read-only probe called flock!")):
+                    self.assertTrue(watch._is_lock_held(lock_file))
+                    self.assertTrue(watch._is_lock_held(lock_file, flock_inodes=None))
+                    with mock.patch.object(watch, "_proc_locks_flock_inodes", return_value=None):
+                        self.assertTrue(watch._is_lock_held(lock_file))
+            self.assertFalse(watch._is_lock_held(Path(tmp) / "watch-daemon.lock"))
+
+        # 3. System-scope work_dir resolution & systemd unit fallback
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CROSS_REVIEW_WORK_DIR", None)
+            self.assertEqual(
+                watch.default_work_dir(Path("/etc/cross-review/repos.json")),
+                Path("/var/cache/cross-review"),
+            )
+        with (
+            mock.patch("shutil.which", return_value="/bin/systemctl"),
+            mock.patch.object(
+                watch,
+                "_query_systemd_unit",
+                side_effect=lambda *, user_scope: (
+                    None
+                    if user_scope
+                    else {
+                        "scope": "system",
+                        "systemd_state": "active",
+                        "main_pid": 999,
+                        "kill_mode": "mixed",
+                        "apparmor": "unconfined",
+                    }
+                ),
+            ),
+        ):
+            sysd = watch._inspect_systemd_daemon()
+            self.assertEqual(sysd["scope"], "system")
+            self.assertEqual(sysd["systemd_state"], "active")
 
     def test_install_systemd_uses_killmode_mixed_and_apparmor_safe_user_unit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

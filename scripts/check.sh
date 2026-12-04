@@ -41,13 +41,16 @@ if grep -rnE '\b(sorry|admit|axiom)\b' shared/cross-review/lean --include='*.lea
 fi
 echo "ok       Lean 4 sources free of sorry/admit/axiom"
 
-lake_bin="$(PATH="$HOME/.elan/bin:$PATH" command -v lake || true)"
-if [[ -n "$lake_bin" && -x "$lake_bin" ]]; then
+tc_raw="$(tr -d '[:space:]' < shared/cross-review/lean/lean-toolchain)"
+tc_dir_name="$(printf '%s' "$tc_raw" | sed 's|/|--|g; s|:|---|g')"
+lake_direct="${ELAN_HOME:-$HOME/.elan}/toolchains/$tc_dir_name/bin/lake"
+if [[ -x "$lake_direct" ]]; then
   echo "==> Lean 4 machine-checked proofs & vector parity"
-  PATH="$HOME/.elan/bin:$PATH" "$lake_bin" -d shared/cross-review/lean build
+  tc_bin_dir="$(dirname "$lake_direct")"
+  PATH="$tc_bin_dir:$PATH" "$lake_direct" -d shared/cross-review/lean build
   tmp_vec="$(mktemp)"
   trap 'rm -f "$tmp_vec"' EXIT
-  PATH="$HOME/.elan/bin:$PATH" "$lake_bin" -d shared/cross-review/lean exe export-vectors "$tmp_vec"
+  PATH="$tc_bin_dir:$PATH" "$lake_direct" -d shared/cross-review/lean exe export-vectors "$tmp_vec"
   if ! cmp -s "$tmp_vec" shared/cross-review/lean/spec-vectors.json; then
     echo "FAIL     shared/cross-review/lean/spec-vectors.json is out of sync with ExportVectors.lean" >&2
     rm -f "$tmp_vec"
@@ -56,8 +59,11 @@ if [[ -n "$lake_bin" && -x "$lake_bin" ]]; then
   rm -f "$tmp_vec"
   trap - EXIT
   echo "ok       Lean 4 proofs verified and spec-vectors.json matches byte-for-byte"
+elif [[ "${CI:-}" == "true" && "$(uname -s)" == "Linux" ]]; then
+  echo "FAIL     pinned Lean toolchain ($tc_raw) missing in Linux CI at $lake_direct" >&2
+  exit 1
 else
-  echo "skip     lake toolchain not accessible in current environment (differential vectors still run)"
+  echo "skip     pinned Lean toolchain ($tc_raw) not installed locally (enforced in Linux CI)"
 fi
 
 echo "==> Automated unit and adversarial script tests"

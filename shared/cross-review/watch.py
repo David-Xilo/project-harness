@@ -429,19 +429,76 @@ def discover_reviewed_open_prs(
     return [(t, num) for t, num, _ in items]
 
 
-def _is_lock_held(lock_path: Path) -> bool:
-    """Return True when another open file descriptor currently holds an exclusive flock on `lock_path`."""
-    if not lock_path.is_file():
+def _write_lock_pid(fh) -> None:
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+    except OSError:
+        pass
+
+
+def _clear_lock_pid(fh) -> None:
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.flush()
+    except OSError:
+        pass
+
+
+def _proc_locks_flock_inodes() -> set[tuple[int, int, int]] | None:
+    """Read active kernel `FLOCK` `(major, minor, inode)` entries from `/proc/locks` without locking."""
+    proc_locks = Path("/proc/locks")
+    if not proc_locks.is_file():
+        return None
+    try:
+        raw = proc_locks.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    held: set[tuple[int, int, int]] = set()
+    for ln in raw.splitlines():
+        parts = ln.split()
+        if len(parts) < 6 or parts[1] != "FLOCK":
+            continue
+        dev_ino = parts[5].split(":")
+        if len(dev_ino) != 3:
+            continue
+        try:
+            held.add((int(dev_ino[0], 16), int(dev_ino[1], 16), int(dev_ino[2], 10)))
+        except ValueError:
+            continue
+    return held
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
         return False
     try:
-        with open(lock_path, "a", encoding="utf-8") as fh:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            return False
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
     except OSError:
+        return False
+
+
+def _is_lock_held(lock_path: Path, *, flock_inodes: set[tuple[int, int, int]] | None = None) -> bool:
+    """Read-only lock check that NEVER acquires `flock` (cannot collide with `LOCK_NB` writers)."""
+    try:
+        st = lock_path.stat()
+    except OSError:
+        return False
+    inodes = flock_inodes if flock_inodes is not None else _proc_locks_flock_inodes()
+    if inodes is not None:
+        return (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in inodes
+    try:
+        txt = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+        return _is_pid_alive(int(txt)) if txt else False
+    except (OSError, ValueError):
         return False
 
 
@@ -554,14 +611,16 @@ def clone_pr_head(repo_slug: str, pr_number: int, dest: Path) -> None:
 def watcher_lock(work_dir: Path, lock_name: str = "watch.lock"):
     work_dir.mkdir(parents=True, exist_ok=True)
     lock_path = work_dir / lock_name
-    with open(lock_path, "w", encoding="utf-8") as f:
+    with open(lock_path, "a+", encoding="utf-8") as f:
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise cr.LockBusyError(f"another process holds {lock_name}") from None
+        _write_lock_pid(f)
         try:
             yield
         finally:
+            _clear_lock_pid(f)
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
@@ -580,9 +639,10 @@ class ProviderSlotPool:
         if is_remediate and repo_slug:
             safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "-", repo_slug.lower())
             repo_lock_path = self.locks_dir / f"repo-remediate-{safe_repo}.lock"
-            rf = open(repo_lock_path, "w", encoding="utf-8")
+            rf = open(repo_lock_path, "a+", encoding="utf-8")
             try:
                 fcntl.flock(rf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _write_lock_pid(rf)
                 repo_fh = rf
             except BlockingIOError:
                 rf.close()
@@ -594,9 +654,10 @@ class ProviderSlotPool:
         try:
             for idx in range(self.budget.max_per_provider):
                 slot_path = self.locks_dir / f"slot-{safe_prov}-{idx}.lock"
-                sf = open(slot_path, "w", encoding="utf-8")
+                sf = open(slot_path, "a+", encoding="utf-8")
                 try:
                     fcntl.flock(sf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _write_lock_pid(sf)
                     slot_fh = sf
                     slot_idx = idx
                     break
@@ -606,11 +667,13 @@ class ProviderSlotPool:
         finally:
             if slot_fh is not None:
                 try:
+                    _clear_lock_pid(slot_fh)
                     fcntl.flock(slot_fh.fileno(), fcntl.LOCK_UN)
                 finally:
                     slot_fh.close()
             if repo_fh is not None:
                 try:
+                    _clear_lock_pid(repo_fh)
                     fcntl.flock(repo_fh.fileno(), fcntl.LOCK_UN)
                 finally:
                     repo_fh.close()
@@ -757,7 +820,10 @@ class ActiveJobTracker:
                 "in_flight": list(self._jobs.values()),
                 "recent_results": list(self._recent),
             }
-            _write_status(self._work_dir, payload)
+            try:
+                _write_status(self._work_dir, payload)
+            except OSError as exc:
+                log(f"status.json write error: {exc}", err=True)
 
     def start_job(self, item: FleetWorkItem) -> None:
         key = (item.key.repo_slug.lower(), item.key.pr_number)
@@ -1479,9 +1545,15 @@ def run_daemon(
     return 0
 
 
-def default_work_dir() -> Path:
+def default_work_dir(cfg_path: Path | None = None) -> Path:
     if os.environ.get("CROSS_REVIEW_WORK_DIR"):
         return Path(os.environ["CROSS_REVIEW_WORK_DIR"])
+    if cfg_path is not None:
+        try:
+            if cfg_path.resolve().is_relative_to(Path("/etc")):
+                return Path("/var/cache/cross-review")
+        except (OSError, ValueError):
+            pass
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
         return Path(xdg) / "project-harness-cross-review"
@@ -1536,48 +1608,65 @@ def _read_proc_no_new_privs(pid: int | str = "self") -> int | None:
     return None
 
 
+def _query_systemd_unit(*, user_scope: bool) -> dict[str, Any] | None:
+    cmd = ["systemctl"]
+    if user_scope:
+        cmd.append("--user")
+    cmd.extend(
+        [
+            "show",
+            "cross-review-watch.service",
+            "--property=ActiveState,MainPID,KillMode,LoadState",
+        ]
+    )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    kv: dict[str, str] = {}
+    for ln in proc.stdout.splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            kv[k.strip()] = v.strip()
+    if not kv or kv.get("LoadState") == "not-found":
+        return None
+    try:
+        pid = int(kv.get("MainPID") or "0")
+    except ValueError:
+        pid = 0
+    return {
+        "scope": "user" if user_scope else "system",
+        "systemd_state": kv.get("ActiveState") or "unknown",
+        "main_pid": pid,
+        "kill_mode": kv.get("KillMode") or "",
+        "apparmor": _read_proc_apparmor(pid) if pid > 0 else "unavailable",
+    }
+
+
 def _inspect_systemd_daemon() -> dict[str, Any]:
-    info: dict[str, Any] = {
+    fallback: dict[str, Any] = {
+        "scope": "",
         "systemd_state": "unknown",
         "main_pid": 0,
         "kill_mode": "",
         "apparmor": "unavailable",
     }
     if not shutil.which("systemctl"):
-        return info
-    try:
-        proc = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "show",
-                "cross-review-watch.service",
-                "--property=ActiveState,MainPID,KillMode,LoadState",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return info
-        kv: dict[str, str] = {}
-        for ln in proc.stdout.splitlines():
-            if "=" in ln:
-                k, v = ln.split("=", 1)
-                kv[k.strip()] = v.strip()
-        if kv.get("LoadState") == "not-found":
-            info["systemd_state"] = "not-installed"
-            return info
-        info["systemd_state"] = kv.get("ActiveState") or "unknown"
-        info["kill_mode"] = kv.get("KillMode") or ""
-        pid = int(kv.get("MainPID") or "0")
-        info["main_pid"] = pid
-        if pid > 0:
-            info["apparmor"] = _read_proc_apparmor(pid)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    return info
+        return fallback
+    user_info = _query_systemd_unit(user_scope=True)
+    if user_info and user_info["systemd_state"] == "active":
+        return user_info
+    sys_info = _query_systemd_unit(user_scope=False)
+    if sys_info and sys_info["systemd_state"] == "active":
+        return sys_info
+    if user_info:
+        return user_info
+    if sys_info:
+        return sys_info
+    fallback["systemd_state"] = "not-installed"
+    return fallback
 
 
 def _provider_slot_usage(locks_dir: Path, budget: SchedulerBudget) -> dict[str, dict[str, int]]:
@@ -2083,7 +2172,7 @@ def main(argv: list[str]) -> int:
                 failed = 1
         return failed
 
-    work_dir = Path(args.work_dir) if args.work_dir else default_work_dir()
+    work_dir = Path(args.work_dir) if args.work_dir else default_work_dir(cfg_path)
     only_repo = args.repo.strip() or None
 
     if args.status:
