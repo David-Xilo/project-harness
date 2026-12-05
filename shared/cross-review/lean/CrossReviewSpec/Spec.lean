@@ -147,6 +147,7 @@ def hubMergeAllowed (s : PrState) (allowUnreviewed : Bool) : Bool :=
   && !s.isDraft
   && s.baseMatches
   && !s.unresolvedThreads.isPos
+  && !s.unaddressedOffDiff.isPos
   && !s.lblReviewFailed
   && (allowUnreviewed || !s.hasAuthorModel || s.lblReviewed)
 

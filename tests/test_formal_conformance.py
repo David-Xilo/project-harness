@@ -189,6 +189,50 @@ class FormalConformanceTests(unittest.TestCase):
             self.assertEqual(act_false, vec["plan"], f"vector #{idx} plan mismatch: {vec}")
             self.assertEqual(act_true, vec["planAllowFailed"], f"vector #{idx} planAllowFailed mismatch: {vec}")
 
+            # Also verify REST `route()` + `earlier_review()` (used in `review_pr` & GitHub Actions)
+            rest_pr = {
+                "number": 42,
+                "state": snap.state,
+                "draft": snap.is_draft,
+                "user": {"login": snap.author_login},
+                "base": {"ref": snap.base_ref, "repo": {"full_name": snap.base_repo}},
+                "head": {
+                    "ref": snap.head_ref,
+                    "sha": snap.head_sha,
+                    "repo": {"full_name": snap.head_repo} if vec["sameRepoOwner"] else {"full_name": "fork-user/demo"},
+                },
+                "labels": [{"name": lbl} for lbl in sorted(snap.labels)],
+                "body": snap.body,
+            }
+            for allow_flag, expected_key in ((False, "plan"), (True, "planAllowFailed")):
+                rev, _ = cr.route(
+                    rest_pr, base="development", allow_failed=allow_flag, expected_owner="David-Xilo"
+                )
+                if rev == "none":
+                    rest_tag = "skip"
+                else:
+                    revs_api = [
+                        {
+                            "user": {"login": "mallory"},
+                            "body": f"{cr.REVIEW_MARKS[rev]} forged",
+                            "submitted_at": "2026-12-05T10:00:00Z",
+                        }
+                    ]
+                    if vec["trustedReviewPosted"]:
+                        revs_api.append(
+                            {
+                                "user": {"login": "David-Xilo"},
+                                "body": f"{cr.REVIEW_MARKS[rev]} real",
+                                "submitted_at": "2026-12-05T10:01:00Z",
+                            }
+                        )
+                    with mock.patch.object(cr, "pages", side_effect=[[], revs_api]):
+                        healed = cr.earlier_review(
+                            42, repo_slug="David-Xilo/demo", reviewer=rev, expected_owner="David-Xilo"
+                        )
+                    rest_tag = "heal_reviewed" if healed else "review"
+                self.assertEqual(rest_tag, vec[expected_key], f"vector #{idx} route/earlier_review mismatch: {vec}")
+
             unresolved = vec["unresolvedThreads"]
             pr_meta = {
                 "labels": snap.labels,
@@ -235,6 +279,7 @@ class FormalConformanceTests(unittest.TestCase):
                 vec["lblReviewed"],
                 vec["lblReviewFailed"],
                 vec["unresolvedThreads"] > 0,
+                vec["unaddressedOffDiff"] > 0,
             )
             expected = (bool(vec["hubMerge"]), bool(vec["hubMergeOverride"]))
             if key in projected:
@@ -242,7 +287,7 @@ class FormalConformanceTests(unittest.TestCase):
             else:
                 projected[key] = expected
 
-        self.assertEqual(len(projected), 128)
+        self.assertEqual(len(projected), 256)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -256,12 +301,23 @@ class FormalConformanceTests(unittest.TestCase):
                     l_rev,
                     l_rev_fail,
                     has_unres,
+                    has_off_diff,
                 ) = key
                 labels = []
                 if l_rev:
                     labels.append({"name": cr.LABEL})
                 if l_rev_fail:
                     labels.append({"name": cr.FAILED})
+                reviews = (
+                    [
+                        {
+                            "submittedAt": "2026-12-05T10:00:00Z",
+                            "body": "**Gemini's review** of `bbbbbbbbbbbb`:\n\nNot on a line of the diff:\n- `src/feature.py:1` **high**: off-diff defect",
+                        }
+                    ]
+                    if has_off_diff
+                    else []
+                )
                 payload = {
                     "state": "OPEN" if is_open else "CLOSED",
                     "isDraft": is_draft,
@@ -273,6 +329,7 @@ class FormalConformanceTests(unittest.TestCase):
                     "body": "Summary\n\nAuthor-model: claude\n" if has_author else "Summary\n",
                     "labels": labels,
                     "unresolvedReviewThreads": 2 if has_unres else 0,
+                    "reviews": reviews,
                 }
                 json_path = tmp_dir / f"pr-{idx}.json"
                 json_path.write_text(json.dumps(payload), encoding="utf-8")

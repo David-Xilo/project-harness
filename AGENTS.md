@@ -20,7 +20,8 @@ guard scripts for coding agents.
   local [watch.py](shared/cross-review/watch.py) daemon) and labels it `cross-reviewed` (or
   `cross-review-failed`). When zero findings and zero unresolved threads remain,
   `cross-review/threads` turns `success` immediately. When findings are posted, fix or
-  answer each finding in a checkout, run `python3 -I scripts/crossreview.py resolve-threads <PR>`,
+  answer each finding in a checkout, run `python3 -I scripts/crossreview.py resolve-threads <PR>`
+  (adding `--ack-off-diff "<summary>"` when off-diff findings were posted),
   and stop for the operator to merge. Only the repository owner removes stop labels
   (`cross-reviewed`, `cross-review-failed`).
 - **Operator scripts:** Put multi-command, setup, or `sudo` steps for the operator in

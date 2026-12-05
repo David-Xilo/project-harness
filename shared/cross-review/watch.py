@@ -764,11 +764,13 @@ def _execute_review_item(
 
 def _discover_review_items(
     cfg: WatchConfig,
+    work_dir: Path,
     *,
+    scheduler: WorkScheduler | None = None,
     only_repo: str | None = None,
-    skip_in_flight: set[tuple[str, int]] | None = None,
 ) -> tuple[list[FleetWorkItem], list[dict[str, Any]], list[str], int]:
-    """Discover and pre-route Stage 1 review candidates across the fleet."""
+    """Discover and route Stage 1 review candidates via `fetch_pr_snapshot`, `plan_pr_action`, and `plan_daemon_dispatch`."""
+    locks_dir = work_dir / "locks"
     work_items: list[FleetWorkItem] = []
     early_results: list[dict[str, Any]] = []
     discovery_errors: list[str] = []
@@ -781,22 +783,19 @@ def _discover_review_items(
         raw_rev_candidates = []
 
     for target, pr_num in raw_rev_candidates:
-        if skip_in_flight and (target.repo.lower(), pr_num) in skip_in_flight:
+        if scheduler is not None and scheduler.is_in_flight(target.repo, pr_num):
             continue
+        policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir)
         try:
-            live_pr = json.loads(cr.fetch(f"repos/{target.repo}/pulls/{pr_num}"))
+            snap = cr.fetch_pr_snapshot(target.repo, pr_num, expected_owner=cfg.owner)
         except Exception as exc:  # noqa: BLE001
-            log(f"{target.repo}#{pr_num}: failed to fetch live PR: {exc}", err=True)
+            log(f"{target.repo}#{pr_num}: failed to fetch PR snapshot: {exc}", err=True)
             early_results.append({"repo": target.repo, "pr": pr_num, "stage": "review", "status": "fetch_error"})
             continue
-        reviewer, reason = cr.route(
-            live_pr,
-            base=target.base,
-            review_map=target.review_map,
-            allow_failed=False,
-            expected_owner=cfg.owner,
-        )
-        if reviewer not in ("gemini", "claude"):
+        disp = plan_daemon_dispatch(scheduler, snap, policy) if scheduler is not None else None
+        action = cr.plan_pr_action(snap, policy, allow_failed=False)
+        if (disp is not None and disp != "dispatch_review") or isinstance(action, cr.SkipAction):
+            reason = action.reason if isinstance(action, cr.SkipAction) else (disp or "skipped")
             log(f"{target.repo}#{pr_num}: skip ({reason})")
             early_results.append(
                 {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "skipped", "reason": reason}
@@ -806,9 +805,9 @@ def _discover_review_items(
             FleetWorkItem(
                 key=WorkKey(repo_slug=target.repo, pr_number=pr_num, stage="review"),
                 target=target,
-                provider=reviewer,
-                reason=reason,
-                sort_ts=str(live_pr.get("created_at") or ""),
+                provider=action.reviewer,
+                reason=action.reason,
+                snapshot=snap,
             )
         )
 
@@ -848,7 +847,10 @@ def run_tick(
             summary["thread_status_sync_error"] = str(exc)
             return 0
 
-    work_items, early_results, disc_errors, rev_cnt = _discover_review_items(cfg, only_repo=only_repo)
+    scheduler = WorkScheduler(cfg.budget)
+    work_items, early_results, disc_errors, rev_cnt = _discover_review_items(
+        cfg, work_dir, scheduler=scheduler, only_repo=only_repo
+    )
     if disc_errors:
         summary["discovery_errors"] = disc_errors
     summary["candidates"] = rev_cnt
@@ -865,7 +867,6 @@ def run_tick(
         if sync_threads:
             summary["thread_statuses_updated"] += _run_thread_sync()
 
-        scheduler = WorkScheduler(cfg.budget)
         admitted = scheduler.select_dispatchable(
             work_items,
             now_monotonic=time.monotonic(),
@@ -991,8 +992,9 @@ def run_daemon(
                 try:
                     work_items, _, _, _ = _discover_review_items(
                         cfg,
+                        work_dir,
+                        scheduler=scheduler,
                         only_repo=only_repo,
-                        skip_in_flight=set(scheduler._in_flight.keys()),
                     )
                     admitted = scheduler.select_dispatchable(work_items, now_monotonic=now)
                     for item in admitted:
@@ -1341,16 +1343,21 @@ def collect_fleet_status(
                     rec["blocker"] = cr.FAILED
                     escalated.append(rec)
                 elif cr.LABEL in label_set:
-                    unresolved, st_state, st_desc = thread_info.get((target.repo.lower(), num), (0, "", ""))
-                    rec["unresolved_threads"] = unresolved
-                    if unresolved > 0:
-                        rec["blocker"] = f"{unresolved} unresolved thread{'s' if unresolved != 1 else ''}"
-                        escalated.append(rec)
-                    elif st_state == "failure":
-                        rec["blocker"] = st_desc or "cross-review/threads failing"
+                    info = thread_info.get((target.repo.lower(), num))
+                    if info is None:
+                        rec["blocker"] = "thread count unknown (GraphQL error)"
                         escalated.append(rec)
                     else:
-                        ready.append(rec)
+                        unresolved, st_state, st_desc = info
+                        rec["unresolved_threads"] = unresolved
+                        if unresolved > 0:
+                            rec["blocker"] = f"{unresolved} unresolved thread{'s' if unresolved != 1 else ''}"
+                            escalated.append(rec)
+                        elif st_state == "failure":
+                            rec["blocker"] = st_desc or "cross-review/threads failing"
+                            escalated.append(rec)
+                        else:
+                            ready.append(rec)
                 elif author_fam is None:
                     untracked.append(rec)
                 else:

@@ -72,12 +72,12 @@ DEFAULT_GEMINI_MODEL = "gemini-4-neon-xhigh"
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 DEFAULT_CLAUDE_EFFORT = "xhigh"
 MAX_FINDINGS = 15
-MAX_DIFF_CHARS = 300_000
+MAX_DIFF_CHARS = 1_200_000
 MAX_RULE_FILE_CHARS = 30_000
 MAX_CHANGED_FILE_CHARS = 20_000
 MAX_CHANGED_FILES_TOTAL_CHARS = 60_000
 MAX_CHANGED_FILES_BUNDLED = 12
-MAX_ARGV_PROMPT_BYTES = 115_000
+MAX_ARGV_PROMPT_BYTES = 120_000
 GEMINI_TIMEOUT_S = 1200
 CLAUDE_TIMEOUT_S = 1200
 DETAIL_CHARS = 1500
@@ -950,10 +950,15 @@ def review_payload(
     if outside:
         body += ["", "Not on a line of the diff:", *outside]
     resolve_target = str(pr_number) if pr_number is not None else "<PR>"
+    resolve_cmd = (
+        f'python3 -I scripts/crossreview.py resolve-threads {resolve_target} --ack-off-diff "<summary>"'
+        if outside
+        else f"python3 -I scripts/crossreview.py resolve-threads {resolve_target}"
+    )
     body += [
         "",
         "The author answers each finding once, with a fix or a reply, resolves each addressed "
-        f"review thread (`python3 -I scripts/crossreview.py resolve-threads {resolve_target}`), "
+        f"review thread (`{resolve_cmd}`), "
         "then stops for the operator to review and merge.",
     ]
     payload: dict = {"commit_id": head_sha, "event": "COMMENT", "body": "\n".join(body)}
@@ -1102,7 +1107,6 @@ def collect_rule_contents(
             continue
         stripped = txt.strip()
         if stripped in ("@AGENTS.md", "@../AGENTS.md") or stripped in seen_texts:
-            collected.append((rel, txt))
             continue
         seen_texts.add(stripped)
         collected.append((rel, txt))
@@ -1218,8 +1222,12 @@ def review_prompt(
         f"- `{f.get('filename')}` ({f.get('status')}, +{f.get('additions', 0)}/-{f.get('deletions', 0)})"
         for f in (files or [])
     ]
-    truncated_diff = len(diff) > MAX_DIFF_CHARS
-    diff_text = diff[:MAX_DIFF_CHARS] + ("\n\n[diff truncated at MAX_DIFF_CHARS]\n" if truncated_diff else "")
+    if len(diff) > MAX_DIFF_CHARS:
+        raise ReviewError(
+            f"pull request diff ({len(diff)} chars) exceeds zero-tool bundle limit ({MAX_DIFF_CHARS} chars); "
+            "split the PR or review manually"
+        )
+    diff_text = diff
 
     sections = [
         header,
@@ -1336,6 +1344,26 @@ def ask_gemini(
         repo_slug=repo_slug,
         base_branch=base_branch,
     )
+    if len(prompt.encode("utf-8")) > MAX_ARGV_PROMPT_BYTES and changed_contents:
+        prompt = review_prompt(
+            checkout,
+            rule_files=[p for p, _ in rule_contents],
+            config_root=config_root,
+            extra_prompt_text=extra_prompt_text,
+            pr=pr,
+            diff=diff,
+            files=files,
+            rule_contents=rule_contents,
+            changed_contents=[],
+            repo_slug=repo_slug,
+            base_branch=base_branch,
+        )
+    prompt_bytes = len(prompt.encode("utf-8"))
+    if prompt_bytes > MAX_ARGV_PROMPT_BYTES:
+        raise ReviewError(
+            f"pull request review bundle ({prompt_bytes} bytes) exceeds Gemini CLI argv limit "
+            f"({MAX_ARGV_PROMPT_BYTES} bytes); split the PR or review manually"
+        )
     schema_json = json.dumps(FINDINGS_SCHEMA, separators=(",", ":"))
     settings_json = json.dumps(AGY_ZERO_TOOL_SETTINGS, separators=(",", ":"))
     with tempfile.TemporaryDirectory(prefix="cross-review-empty-") as empty_dir:
@@ -1348,7 +1376,7 @@ def ask_gemini(
             "--print-timeout", f"{GEMINI_TIMEOUT_S}s",
             "--output-format", "json",
             "--json-schema", schema_json,
-            "-p", _truncate_utf8(prompt, MAX_ARGV_PROMPT_BYTES),
+            "-p", prompt,
         ]
         errs: list[str] = []
         try:
@@ -1462,9 +1490,27 @@ def post(
         raise
 
 
-def earlier_review(number: int, *, repo_slug: str | None = None, reviewer: str = "gemini") -> bool:
-    """True when `reviewer` already posted a review newer than the last stop-label removal."""
+def _is_trusted_reviewer_login(login: str, *, owner_lc: str) -> bool:
+    clean = (login or "").strip()
+    if not clean:
+        return False
+    return (
+        clean in BOT_REVIEWERS
+        or clean.endswith("[bot]")
+        or (bool(owner_lc) and clean.lower() == owner_lc)
+    )
+
+
+def earlier_review(
+    number: int,
+    *,
+    repo_slug: str | None = None,
+    reviewer: str = "gemini",
+    expected_owner: str | None = None,
+) -> bool:
+    """True when a trusted author already posted `reviewer`'s review newer than the last stop-label removal."""
     rslug = repo_slug or repo()
+    owner_lc = (expected_owner or (rslug.split("/", 1)[0] if "/" in rslug else "")).strip().lower()
     mark = REVIEW_MARKS.get(reviewer, REVIEW_MARK)
     removed = max(
         (
@@ -1476,7 +1522,9 @@ def earlier_review(number: int, *, repo_slug: str | None = None, reviewer: str =
     )
     reviews = pages(f"repos/{rslug}/pulls/{number}/reviews")
     return any(
-        (r.get("body") or "").startswith(mark) and (r.get("submitted_at") or "") > removed
+        _is_trusted_reviewer_login(str(((r.get("user") or {}).get("login")) or ""), owner_lc=owner_lc)
+        and (r.get("body") or "").startswith(mark)
+        and (r.get("submitted_at") or "") > removed
         for r in reviews
     )
 
@@ -1650,7 +1698,9 @@ def review_pr(
                     return 0
                 active_reviewer = reviewer_mode
 
-            if earlier_review(number, repo_slug=rslug, reviewer=active_reviewer):
+            if earlier_review(
+                number, repo_slug=rslug, reviewer=active_reviewer, expected_owner=expected_owner
+            ):
                 print(f"#{number}: an earlier run already posted {active_reviewer}'s review; skipping")
                 if not dry_run:
                     if apply_labels:
@@ -1721,7 +1771,9 @@ def review_pr(
                 print(f"#{number}: skipped before posting ({live_reason})")
                 _write_output("outcome", "skipped")
                 return 0
-            if earlier_review(number, repo_slug=rslug, reviewer=active_reviewer):
+            if earlier_review(
+                number, repo_slug=rslug, reviewer=active_reviewer, expected_owner=expected_owner
+            ):
                 print(f"#{number}: an earlier run already posted {active_reviewer}'s review; skipping")
                 if apply_labels:
                     apply_stop_label(number, repo_slug=rslug, success=True)
@@ -2149,6 +2201,14 @@ def resolve_threads(
                 f"#{number}: failed to update {THREAD_STATUS_CONTEXT} status: {st_err!r}",
                 file=sys.stderr,
             )
+    unaddressed_od = int(pr_meta.get("unaddressed_off_diff") or 0)
+    if unaddressed_od > 0 and not ack_note and not thread_ids:
+        print(
+            f"#{number}: {unaddressed_od} unaddressed off-diff review finding(s) remain; "
+            'pass --ack-off-diff "<summary>" once addressed',
+            file=sys.stderr,
+        )
+        return 1
     if not selected and not ack_note:
         print(f"#{number}: no unresolved review threads")
     elif not resolved and not thread_ids and not ack_note:

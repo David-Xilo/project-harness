@@ -58,8 +58,10 @@ message style.
   `cross-review-failed` on failure) via `shared/cross-review/watch.py` or GitHub Actions.
   When zero findings and zero unresolved threads remain, `cross-review/threads` turns
   `success` automatically. When findings are posted, address each finding in a checkout,
-  run `python3 -I scripts/crossreview.py resolve-threads <PR>`, and stop for the operator
-  to merge. Never remove stop labels (`cross-reviewed`, `cross-review-failed`) yourself.
+  run `python3 -I scripts/crossreview.py resolve-threads <PR>` (adding
+  `--ack-off-diff "<summary>"` when off-diff findings were posted), and stop for the
+  operator to merge. Never remove stop labels (`cross-reviewed`, `cross-review-failed`)
+  yourself.
 - Project files may add exceptions; for example, a project may land work by pull request.
 
 ## Questions and defaults

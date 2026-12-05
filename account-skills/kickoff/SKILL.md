@@ -102,7 +102,8 @@ and push your own work without asking; run the project checks and pre-PR review;
 PR (with `Locks:` and, where cross-model review is configured, `Author-model: <family>` on
 its own line) or push, as the project's rules say; never merge. Where cross-model review is configured, wait for `cross-reviewed` (unless the brief tells
 you to stop once the PR is opened), answer every finding once, run
-`python3 -I scripts/crossreview.py resolve-threads <PR>`, and stop for the operator.
+`python3 -I scripts/crossreview.py resolve-threads <PR>` (adding `--ack-off-diff "<summary>"`
+when off-diff findings were posted), and stop for the operator.
 When done, close the plan row as the project's rules say. When a step is the operator's,
 write it where the project keeps such steps; commit a script to `scripts/` only when
 reusable across machines, and for any one-off multi-command, setup, or `sudo` action put

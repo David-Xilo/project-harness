@@ -162,21 +162,22 @@ theorem resolution_achieves_green (s : PrState)
   subst hRev hNoFail
   simp [step, desiredGateStatus, CountClass.isPos]
 
-/-- Hub autonomous merge gate is at least as strong as `desiredGateStatus = .success` on idle PRs
-    with zero off-diff findings. -/
+/-- Hub autonomous merge gate is unconditionally at least as strong as `desiredGateStatus = .success`
+    on idle PRs (guaranteeing zero unresolved inline threads and zero unaddressed off-diff findings). -/
 theorem hub_merge_implies_gate_success_and_clean_labels (s : PrState)
     (hw : s.worker = .idle)
-    (hod : s.unaddressedOffDiff = .zero)
     (hcr : s.hasAuthorModel = true ∨ s.lblReviewed = true)
     (hm : hubMergeAllowed s false = true) :
     desiredGateStatus s = .success ∧
     s.lblReviewed = true ∧
-    s.lblReviewFailed = false := by
+    s.lblReviewFailed = false ∧
+    s.unresolvedThreads = .zero ∧
+    s.unaddressedOffDiff = .zero := by
   rcases s with ⟨io, idr, sro, bm, nph, ham, lrev, lrf, u, o, trp, w⟩
-  simp only at hw hod hcr
-  subst hw hod
+  simp only at hw hcr
+  subst hw
   cases io <;> cases idr <;> cases bm <;> cases ham <;> cases lrev <;>
-    cases lrf <;> cases u <;>
+    cases lrf <;> cases u <;> cases o <;>
     simp_all [hubMergeAllowed, desiredGateStatus, CountClass.isPos]
 
 end CrossReviewSpec

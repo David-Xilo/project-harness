@@ -122,12 +122,12 @@ else
   [[ -n "$pr_number" ]] || usage
   command -v gh >/dev/null 2>&1 || { echo "error: gh is required without --pr-json" >&2; exit 2; }
   if [[ -n "$repo_dir" ]]; then
-    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels)"
+    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(cd "$repo_dir" && gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   else
-    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels)"
+    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
@@ -230,6 +230,37 @@ else
   if ((unresolved_threads > 0)); then
     reject "PR has $unresolved_threads unresolved review thread(s)"
   fi
+fi
+
+# Reject PRs with unaddressed off-diff cross-review findings or failing cross-review/threads status.
+off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r '
+  def ack_ts:
+    [
+      ((.comments // [])[] | select((.body // "") | contains("<!-- cross-remediated-summary -->")) | (.createdAt // "")),
+      ((.reviews // [])[] | select((.body // "") | contains("<!-- cross-remediated-summary -->")) | (.submittedAt // ""))
+    ] | max // "";
+  if (.unaddressedOffDiffFindings | type) == "number" and .unaddressedOffDiffFindings > 0 then
+    "PR has \(.unaddressedOffDiffFindings) unaddressed off-diff review finding(s)"
+  elif ([(.statusCheckRollup // [])[] | select((.context // "") == "cross-review/threads" and ((.state // "") == "FAILURE" or (.state // "") == "ERROR"))] | length) > 0 then
+    "PR status check cross-review/threads is failing"
+  else
+    (ack_ts) as $ack |
+    if ([
+      (.reviews // [])[]
+      | select(
+          (((.body // "") | startswith("**Gemini'\''s review** of")) or ((.body // "") | startswith("**Claude'\''s review** of")))
+          and ((.body // "") | contains("Not on a line of the diff:"))
+          and ($ack == "" or (.submittedAt // "") > $ack)
+        )
+    ] | length) > 0 then
+      "PR has unaddressed off-diff review finding(s)"
+    else
+      ""
+    end
+  end
+')"
+if [[ -n "$off_diff_or_gate_failure" ]]; then
+  reject "$off_diff_or_gate_failure"
 fi
 
 # Reject PRs carrying cross-review-failed, and require completed cross-model review
