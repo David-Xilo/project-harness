@@ -118,6 +118,7 @@ CLAUDE_DISALLOWED_TOOLS = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"
 CLAUDE_REMEDIATE_DISALLOWED_TOOLS = (
     "WebFetch,WebSearch,NotebookEdit,"
     "Bash(gh:*),Bash(gh *),Bash(git push:*),Bash(git push *),"
+    "Bash(cargo clean:*),Bash(cargo clean *),"
     "Bash(curl:*),Bash(curl *),Bash(wget:*),Bash(wget *)"
 )
 MAX_FINDINGS = 15
@@ -162,6 +163,7 @@ AGY_REMEDIATE_SETTINGS = {
             "command(gh *)",
             "command(gh)",
             "command(git push*)",
+            "command(cargo clean*)",
             "command(curl *)",
             "command(wget *)",
         ],
@@ -2668,13 +2670,102 @@ def _unlink_injected_caches(links: list[Path], *, wt_root: Path | None = None) -
                 link.unlink()
             elif (
                 link.is_dir()
-                and link.name == "node_modules"
                 and wt_resolved is not None
+                and not link.parent.is_symlink()
                 and link.resolve().is_relative_to(wt_resolved)
             ):
                 shutil.rmtree(link, ignore_errors=True)
         except OSError:
             pass
+
+
+def _lockfiles_clean_and_matching(
+    anchor: Path,
+    pr_sha: str,
+    rel_locks: list[str],
+    *,
+    allow_none: bool = False,
+) -> bool:
+    dirty = subprocess.run(
+        ["git", "-C", str(anchor), "status", "--porcelain", "--", *rel_locks],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    if dirty:
+        return False
+    matched_any = False
+    for rel_lf in rel_locks:
+        anchor_oid = _git_blob_oid(anchor, "HEAD", rel_lf)
+        pr_oid = _git_blob_oid(anchor, pr_sha, rel_lf)
+        if anchor_oid is None and pr_oid is None:
+            continue
+        if anchor_oid != pr_oid:
+            return False
+        matched_any = True
+    return matched_any or allow_none
+
+
+def _hydrate_isolated_venv(
+    src_venv: Path,
+    dst_venv: Path,
+    *,
+    anchor_root: Path,
+    wt_root: Path,
+) -> bool:
+    """Create a shallow isolated worktree `.venv` that reuses `site-packages` via per-entry
+    symlinks and rewrites editable `.pth` / console shebangs so `anchor/.venv` is never mutated."""
+    pyvenv_cfg = src_venv / "pyvenv.cfg"
+    src_bin = src_venv / "bin"
+    if not pyvenv_cfg.is_file() or not src_bin.is_dir():
+        return False
+    try:
+        dst_venv.mkdir(parents=True, exist_ok=False)
+        shutil.copyfile(pyvenv_cfg, dst_venv / "pyvenv.cfg")
+        dst_bin = dst_venv / "bin"
+        dst_bin.mkdir()
+        src_prefix_bytes = str(src_venv).encode("utf-8")
+        dst_prefix_bytes = str(dst_venv).encode("utf-8")
+        for item in src_bin.iterdir():
+            dst_item = dst_bin / item.name
+            if item.is_symlink():
+                raw_target = os.readlink(item)
+                if os.path.isabs(raw_target) or "/" not in raw_target:
+                    os.symlink(raw_target, dst_item)
+                else:
+                    os.symlink(str((item.parent / raw_target).resolve()), dst_item)
+            elif item.is_file():
+                raw_bytes = item.read_bytes()
+                if raw_bytes.startswith(b"#!") and src_prefix_bytes in raw_bytes.splitlines()[0]:
+                    nl = raw_bytes.find(b"\n")
+                    first = raw_bytes[:nl] if nl != -1 else raw_bytes
+                    rest = raw_bytes[nl:] if nl != -1 else b""
+                    dst_item.write_bytes(first.replace(src_prefix_bytes, dst_prefix_bytes) + rest)
+                    dst_item.chmod(item.stat().st_mode & 0o777)
+                else:
+                    dst_item.symlink_to(item)
+        src_lib = src_venv / "lib"
+        if src_lib.is_dir():
+            anc_str = str(anchor_root)
+            wt_str = str(wt_root)
+            for sp in src_lib.glob("python*/site-packages"):
+                if not sp.is_dir():
+                    continue
+                dst_sp = dst_venv / sp.relative_to(src_venv)
+                dst_sp.mkdir(parents=True, exist_ok=True)
+                for pkg_entry in sp.iterdir():
+                    dst_entry = dst_sp / pkg_entry.name
+                    if pkg_entry.is_file() and pkg_entry.suffix == ".pth":
+                        pth_txt = pkg_entry.read_text(encoding="utf-8", errors="replace")
+                        dst_entry.write_text(pth_txt.replace(anc_str, wt_str), encoding="utf-8")
+                    else:
+                        dst_entry.symlink_to(pkg_entry)
+        if (src_venv / "lib64").is_symlink():
+            os.symlink("lib", dst_venv / "lib64")
+        return True
+    except OSError:
+        shutil.rmtree(dst_venv, ignore_errors=True)
+        return False
 
 
 def _run_npm_ci(cwd: Path) -> bool:
@@ -2697,20 +2788,41 @@ def _run_npm_ci(cwd: Path) -> bool:
     return proc.returncode == 0
 
 
-def _run_bootstrap_cmd(wt_dir: Path, check_spec: CheckSpec, extra_env: dict[str, str]) -> None:
+def _run_bootstrap_cmd(
+    wt_dir: Path,
+    check_spec: CheckSpec,
+    extra_env: dict[str, str],
+    *,
+    check_lock_path: Path | None = None,
+) -> None:
     if not check_spec.bootstrap_cmd:
         return
     env = scrub_agent_env(extra_env)
+
+    @contextlib.contextmanager
+    def _maybe_lock():
+        if check_lock_path is None:
+            yield
+            return
+        check_lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(check_lock_path, "w", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
     try:
-        boot = subprocess.run(
-            ["bash", "-c", check_spec.bootstrap_cmd],
-            cwd=str(wt_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=check_spec.timeout_s,
-            check=False,
-        )
+        with _maybe_lock():
+            boot = subprocess.run(
+                ["bash", "-c", check_spec.bootstrap_cmd],
+                cwd=str(wt_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=check_spec.timeout_s,
+                check=False,
+            )
     except subprocess.TimeoutExpired:
         raise RemediationBlockedError(
             f"workspace bootstrap command timed out after {check_spec.timeout_s}s"
@@ -2819,17 +2931,13 @@ def prepare_remediation_workspace(
 
             extra_env: dict[str, str] = {}
             path_prefixes: list[str] = []
-            cargo_target = anchor / "target"
-            if cargo_target.is_dir() and not cargo_target.is_symlink():
-                extra_env["CARGO_TARGET_DIR"] = str(cargo_target)
-            venv_bin = anchor / ".venv" / "bin"
-            if venv_bin.is_dir() and not venv_bin.is_symlink():
-                path_prefixes.append(str(venv_bin))
 
             cache_specs = (
                 ("node_modules", ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")),
                 (".lake", ("lake-manifest.json",)),
             )
+            cargo_locks = ("Cargo.lock", "Cargo.toml")
+            py_locks = ("uv.lock", "poetry.lock", "Pipfile.lock", "requirements.txt", "requirements-dev.txt", "pyproject.toml")
             subroots = _candidate_subroots(wt_dir)
             for rel_sub in subroots:
                 anc_sub = anchor if rel_sub == "." else anchor / rel_sub
@@ -2838,43 +2946,44 @@ def prepare_remediation_workspace(
                     continue
                 if rel_sub != "." and (anc_sub / ".git").exists():
                     continue
-                for env_dir_name in ("target", ".venv"):
-                    src_env_dir = anc_sub / env_dir_name
-                    dst_env_dir = wt_sub / env_dir_name
-                    if (
-                        src_env_dir.is_dir()
-                        and not src_env_dir.is_symlink()
-                        and not dst_env_dir.exists()
-                        and not dst_env_dir.is_symlink()
-                    ):
-                        dst_env_dir.symlink_to(src_env_dir)
-                        injected_links.append(dst_env_dir)
+
+                src_target = anc_sub / "target"
+                dst_target = wt_sub / "target"
+                if (
+                    src_target.is_dir()
+                    and not src_target.is_symlink()
+                    and not dst_target.exists()
+                    and not dst_target.is_symlink()
+                ):
+                    rel_cargo = [lf if rel_sub == "." else f"{rel_sub}/{lf}" for lf in cargo_locks]
+                    if _lockfiles_clean_and_matching(anchor, snapshot.head_sha, rel_cargo, allow_none=True):
+                        dst_target.symlink_to(src_target)
+                        injected_links.append(dst_target)
+                        if rel_sub == ".":
+                            extra_env["CARGO_TARGET_DIR"] = str(src_target)
+
+                src_venv = anc_sub / ".venv"
+                dst_venv = wt_sub / ".venv"
+                if (
+                    src_venv.is_dir()
+                    and not src_venv.is_symlink()
+                    and not dst_venv.exists()
+                    and not dst_venv.is_symlink()
+                ):
+                    rel_py = [lf if rel_sub == "." else f"{rel_sub}/{lf}" for lf in py_locks]
+                    if _lockfiles_clean_and_matching(anchor, snapshot.head_sha, rel_py, allow_none=True):
+                        if _hydrate_isolated_venv(src_venv, dst_venv, anchor_root=anchor, wt_root=wt_dir):
+                            injected_links.append(dst_venv)
+                            if rel_sub == "." and (dst_venv / "bin").is_dir():
+                                path_prefixes.append(str(dst_venv / "bin"))
+
                 for cache_name, lockfiles in cache_specs:
                     src_cache = anc_sub / cache_name
                     dst_cache = wt_sub / cache_name
                     if not src_cache.is_dir() or src_cache.is_symlink() or dst_cache.exists():
                         continue
                     rel_locks = [lf if rel_sub == "." else f"{rel_sub}/{lf}" for lf in lockfiles]
-                    dirty_locks = subprocess.run(
-                        ["git", "-C", str(anchor), "status", "--porcelain", "--", *rel_locks],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    ).stdout.strip()
-                    if dirty_locks:
-                        continue
-                    matched_any = False
-                    mismatch = False
-                    for rel_lf in rel_locks:
-                        anchor_oid = _git_blob_oid(anchor, "HEAD", rel_lf)
-                        pr_oid = _git_blob_oid(anchor, snapshot.head_sha, rel_lf)
-                        if anchor_oid is None and pr_oid is None:
-                            continue
-                        if anchor_oid != pr_oid:
-                            mismatch = True
-                            break
-                        matched_any = True
-                    if matched_any and not mismatch:
+                    if _lockfiles_clean_and_matching(anchor, snapshot.head_sha, rel_locks, allow_none=False):
                         dst_cache.symlink_to(src_cache)
                         injected_links.append(dst_cache)
                         if cache_name == "node_modules" and (src_cache / ".bin").is_dir():
@@ -2885,7 +2994,7 @@ def prepare_remediation_workspace(
             if path_prefixes:
                 extra_env["PATH"] = os.pathsep.join([*path_prefixes, os.environ.get("PATH", "")])
 
-            _run_bootstrap_cmd(wt_dir, check_spec, extra_env)
+            _run_bootstrap_cmd(wt_dir, check_spec, extra_env, check_lock_path=check_lock)
 
             yield WorkspaceHandle(
                 checkout=wt_dir,
@@ -3451,7 +3560,7 @@ def _worktree_changed_paths(checkout: Path, ignored_links: list[Path]) -> tuple[
     ignored_names = {
         p.relative_to(checkout).as_posix()
         for p in ignored_links
-        if p.is_relative_to(checkout) and (p.is_symlink() or p.name == "node_modules")
+        if p.is_relative_to(checkout) and not p.parent.is_symlink()
     }
     stdout = _safe_git(checkout, "status", "--porcelain", "-uall")
     paths: list[str] = []

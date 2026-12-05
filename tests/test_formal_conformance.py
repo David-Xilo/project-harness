@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -595,11 +596,14 @@ class FormalConformanceTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(anchor), "checkout", "-q", "-b", "development"], check=True)
 
             (anchor / "AGENTS.md").write_text("# pokersim\n- **Check command:** `./scripts/check.sh`\n", encoding="utf-8")
+            (anchor / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+            (anchor / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+            (anchor / "uv.lock").write_text("version = 1\n", encoding="utf-8")
             (anchor / "scripts").mkdir()
             (anchor / "scripts/check.sh").write_text(
                 "#!/usr/bin/env bash\nset -euo pipefail\n"
                 "test -f target/wasm32-unknown-unknown/release/pokersim_wasm.wasm\n"
-                "test -f .venv/bin/pokerkit-marker\n"
+                "test -f .venv/bin/pokerkit-runner\n"
                 "test -f subpkg/.venv/bin/sub-marker\n"
                 "test ! -e submod/.venv\n",
                 encoding="utf-8",
@@ -636,51 +640,122 @@ class FormalConformanceTests(unittest.TestCase):
             wasm_out = anchor / "target" / "wasm32-unknown-unknown" / "release"
             wasm_out.mkdir(parents=True)
             (wasm_out / "pokersim_wasm.wasm").write_bytes(b"\0asm")
-            (anchor / ".venv" / "bin").mkdir(parents=True)
-            (anchor / ".venv" / "bin" / "pokerkit-marker").write_text("ok\n", encoding="utf-8")
-            (anchor / "subpkg" / ".venv" / "bin").mkdir(parents=True)
+
+            for vroot in (anchor / ".venv", anchor / "subpkg" / ".venv"):
+                (vroot / "bin").mkdir(parents=True)
+                (vroot / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+                sp = vroot / "lib" / "python3.12" / "site-packages"
+                sp.mkdir(parents=True)
+                (sp / "_editable.pth").write_text(f"{anchor.resolve()}/subpkg\n", encoding="utf-8")
+                (sp / "pkg_mod.py").write_text("VAL = 1\n", encoding="utf-8")
+
+            runner = anchor / ".venv" / "bin" / "pokerkit-runner"
+            runner.write_text(f"#!{anchor.resolve()}/.venv/bin/python\nprint('ok')\n", encoding="utf-8")
+            runner.chmod(0o755)
             (anchor / "subpkg" / ".venv" / "bin" / "sub-marker").write_text("ok\n", encoding="utf-8")
             (anchor / "submod" / ".git").write_text("gitdir: ../.git/modules/submod\n", encoding="utf-8")
             (anchor / "submod" / ".venv").mkdir()
+            (anchor / "submod" / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
 
-            snap, policy = _build_snapshot_and_policy(
-                {
-                    "isOpen": True,
-                    "isDraft": False,
-                    "sameRepoOwner": True,
-                    "baseMatches": True,
-                    "notProtectedHead": True,
-                    "hasAuthorModel": True,
-                    "remediateEnabled": True,
-                    "lblReviewed": True,
-                    "lblReviewFailed": False,
-                    "lblRemediated": False,
-                    "lblRemediationFailed": False,
-                    "unanswered": 1,
-                    "answeredUnresolved": 0,
-                    "unaddressedOffDiff": 0,
-                    "trustedReviewPosted": True,
-                }
-            )
+            base_vec = {
+                "isOpen": True,
+                "isDraft": False,
+                "sameRepoOwner": True,
+                "baseMatches": True,
+                "notProtectedHead": True,
+                "hasAuthorModel": True,
+                "remediateEnabled": True,
+                "lblReviewed": True,
+                "lblReviewFailed": False,
+                "lblRemediated": False,
+                "lblRemediationFailed": False,
+                "unanswered": 1,
+                "answeredUnresolved": 0,
+                "unaddressedOffDiff": 0,
+                "trustedReviewPosted": True,
+            }
+            snap, policy = _build_snapshot_and_policy(base_vec)
             snap = cr.PrSnapshot(**{**snap.__dict__, "number": 79, "head_sha": head_sha})
 
             with mock.patch.object(cr, "_repo_git_url", return_value=str(bare)):
                 with cr.prepare_remediation_workspace(
                     79, snap, policy, local_repo=anchor, work_dir=td / "work"
                 ) as ws:
+                    # 1. target is symlinked; .venv is an ISOLATED directory (not a symlink to anchor/.venv!)
                     self.assertTrue((ws.checkout / "target").is_symlink())
-                    self.assertTrue((ws.checkout / ".venv").is_symlink())
-                    self.assertTrue((ws.checkout / "subpkg" / ".venv").is_symlink())
+                    self.assertTrue((ws.checkout / ".venv").is_dir())
+                    self.assertFalse((ws.checkout / ".venv").is_symlink())
                     self.assertFalse((ws.checkout / "submod" / ".venv").exists())
-                    # Relative-path check (`target/...` + `.venv/...`) succeeds cleanly
+
+                    # Shebang and editable .pth inside worktree .venv rewrite anchor -> ws.checkout
+                    rewritten_shebang = (ws.checkout / ".venv" / "bin" / "pokerkit-runner").read_text(encoding="utf-8")
+                    self.assertTrue(rewritten_shebang.startswith(f"#!{ws.checkout}/.venv/bin/python"))
+                    rewritten_pth = (
+                        ws.checkout / ".venv" / "lib" / "python3.12" / "site-packages" / "_editable.pth"
+                    ).read_text(encoding="utf-8")
+                    self.assertIn(str(ws.checkout), rewritten_pth)
+                    self.assertNotIn(str(anchor.resolve()), rewritten_pth)
+
                     cr._run_authoritative_check(ws)
-                    # Injected symlinks do not appear as changed paths
                     self.assertEqual(cr._worktree_changed_paths(ws.checkout, ws.injected_cache_links), ())
-                    # Unlinking removes symlinks without deleting anchor's real target/.venv artifacts!
-                    cr._unlink_injected_caches(ws.injected_cache_links, wt_root=ws.checkout)
+
+                    # Wiping or overwriting worktree .venv (e.g. `python -m venv --clear .venv`) leaves anchor/.venv untouched!
+                    shutil.rmtree(ws.checkout / ".venv")
+                    (ws.checkout / ".venv").mkdir()
+                    (ws.checkout / ".venv" / "regenerated.txt").write_text("new\n", encoding="utf-8")
+                    self.assertTrue((anchor / ".venv" / "pyvenv.cfg").is_file())
+                    self.assertTrue(runner.is_file())
+
+                    # Replacing target symlink with a real directory inside wt_root IS cleaned up by _unlink_injected_caches
+                    (ws.checkout / "target").unlink()
+                    (ws.checkout / "target").mkdir()
+                    (ws.checkout / "target" / "stale.o").write_text("obj\n", encoding="utf-8")
+
+                    # Parent-symlink escape: swapping subpkg into a symlink to anchor/subpkg must NOT rmtree anchor/subpkg/.venv!
+                    shutil.rmtree(ws.checkout / "subpkg")
+                    (ws.checkout / "subpkg").symlink_to(anchor / "subpkg")
+
+                    cr._unlink_injected_caches(list(ws.injected_cache_links), wt_root=ws.checkout)
                     self.assertFalse((ws.checkout / "target").exists())
+                    self.assertFalse((ws.checkout / ".venv").exists())
                     self.assertTrue((wasm_out / "pokersim_wasm.wasm").is_file())
-                    self.assertTrue((anchor / ".venv" / "bin" / "pokerkit-marker").is_file())
+                    self.assertTrue((anchor / "subpkg" / ".venv" / "bin" / "sub-marker").is_file())
+
+            # 2. Lockfile mismatch on PR branch skips stale target and .venv hydration
+            pr_clone = td / "pr-bump"
+            subprocess.run(["git", "clone", "-q", "-b", "development", str(bare), str(pr_clone)], check=True)
+            (pr_clone / "Cargo.lock").write_text("version = 4\n", encoding="utf-8")
+            (pr_clone / "uv.lock").write_text("version = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(pr_clone), "add", "Cargo.lock", "uv.lock"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(pr_clone),
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "bump locks",
+                ],
+                check=True,
+            )
+            bumped_sha = subprocess.check_output(["git", "-C", str(pr_clone), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(pr_clone), "push", "-q", "origin", f"{bumped_sha}:refs/pull/80/head"], check=True)
+            snap_bumped = cr.PrSnapshot(**{**snap.__dict__, "number": 80, "head_sha": bumped_sha})
+
+            with mock.patch.object(cr, "_repo_git_url", return_value=str(bare)):
+                with cr.prepare_remediation_workspace(
+                    80, snap_bumped, policy, local_repo=anchor, work_dir=td / "work2"
+                ) as ws_bumped:
+                    self.assertFalse((ws_bumped.checkout / "target").exists())
+                    self.assertFalse((ws_bumped.checkout / ".venv").exists())
+                    self.assertNotIn("CARGO_TARGET_DIR", ws_bumped.extra_env)
 
     def test_install_systemd_uses_killmode_mixed_and_apparmor_safe_user_unit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
