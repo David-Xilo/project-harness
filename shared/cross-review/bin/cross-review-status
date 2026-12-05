@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Print live cross-review and author-remediation fleet status across watched repositories.
+# Print live cross-review fleet status across watched repositories.
 # Usage: cross-review-status [--json] [--offline] [--repo OWNER/REPO] [--config PATH] [--work-dir DIR]
 set -euo pipefail
 

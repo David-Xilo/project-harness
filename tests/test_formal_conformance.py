@@ -1,17 +1,19 @@
-"""Differential conformance & formal verification tests against `CrossReviewSpec` (Lean 4).
+"""Exhaustive differential conformance & formal verification tests against `CrossReviewSpec` (Lean 4).
 
-Verifies 100% state-by-state agreement across all 3,196 Lean-exported vectors in
-`shared/cross-review/lean/spec-vectors.json` against:
+Verifies 100% state-space agreement across all 4,096 Lean-exported states in
+`shared/cross-review/lean/spec-vectors.json` (the entire `PrState` universe) against:
   1. `crossreview.plan_pr_action` (`allow_failed=False` and `allow_failed=True`)
   2. `crossreview._desired_gate_status` (idle and active worker `pending` phases)
-  3. `watch.WorkScheduler` + `watch.plan_daemon_dispatch` (including `fast_items` guard)
+  3. `watch.WorkScheduler` + `watch.plan_daemon_dispatch`
   4. `SIGTERM` / `ShutdownInterruptedError` non-poisoning and exact dispatch recovery
   5. `shared/hub-merge-gate.sh` real bash + `jq` evaluation (`--allow-unreviewed` off & on)
-Plus unit tests for crash-recovery label healing, `KillMode=mixed`, `--status`, and `--doctor`.
+Plus unit tests for crash-recovery `cross-reviewed` label healing, `KillMode=mixed`,
+`--status`, and `--doctor`.
 """
 
 import concurrent.futures
 import importlib.util
+import io
 import json
 import os
 import re
@@ -49,9 +51,7 @@ def _strip_lean_comments(src: str) -> str:
     return re.sub(r"--[^\n]*", "", text)
 
 
-def _make_threads(unanswered_n: int, answered_n: int) -> tuple:
-    threads = []
-    idx = 0
+def _make_threads(unresolved_n: int) -> tuple:
     opener = cr.TrustedComment(
         comment_id="C_OPEN",
         author_login="David-Xilo",
@@ -59,38 +59,17 @@ def _make_threads(unanswered_n: int, answered_n: int) -> tuple:
         created_at="2026-12-04T10:00:00Z",
         from_cross_review=True,
     )
-    reply = cr.TrustedComment(
-        comment_id="C_REP",
-        author_login="David-Xilo",
-        body="**Gemini (author)**: addressed",
-        created_at="2026-12-04T10:05:00Z",
-        from_cross_review=False,
+    return tuple(
+        cr.TrustedThread(
+            thread_id=f"T_U_{idx}",
+            path="src/lib.py",
+            line=idx + 1,
+            is_resolved=False,
+            opening_comment=opener,
+            trusted_replies=(),
+        )
+        for idx in range(unresolved_n)
     )
-    for _ in range(unanswered_n):
-        idx += 1
-        threads.append(
-            cr.TrustedThread(
-                thread_id=f"T_U_{idx}",
-                path="src/lib.py",
-                line=idx,
-                is_resolved=False,
-                opening_comment=opener,
-                trusted_replies=(),
-            )
-        )
-    for _ in range(answered_n):
-        idx += 1
-        threads.append(
-            cr.TrustedThread(
-                thread_id=f"T_A_{idx}",
-                path="src/lib.py",
-                line=100 + idx,
-                is_resolved=False,
-                opening_comment=opener,
-                trusted_replies=(reply,),
-            )
-        )
-    return tuple(threads)
 
 
 def _build_snapshot_and_policy(vec: dict) -> tuple:
@@ -99,14 +78,14 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         labels.add(cr.LABEL)
     if vec["lblReviewFailed"]:
         labels.add(cr.FAILED)
-    if vec["lblRemediated"]:
-        labels.add(cr.REMEDIATED)
-    if vec["lblRemediationFailed"]:
-        labels.add(cr.REMEDIATION_FAILED)
 
     body = "Summary\n\nAuthor-model: gemini\n" if vec["hasAuthorModel"] else "Manual change\n"
     off_diff = tuple(
-        cr.OffDiffFinding(review_id=f"R_{i}", submitted_at="2026-12-04T10:00:00Z", body=f"`a.py` **medium**: item {i}")
+        cr.OffDiffFinding(
+            review_id=f"R_{i}",
+            submitted_at="2026-12-04T10:00:00Z",
+            body=f"`a.py` **medium**: item {i}",
+        )
         for i in range(vec["unaddressedOffDiff"])
     )
     snap = cr.PrSnapshot(
@@ -128,7 +107,7 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         changed_files=("src/lib.py",),
         last_stage1_unlabeled_at="",
         trusted_reviews_since_reset=frozenset({"claude"}) if vec["trustedReviewPosted"] else frozenset(),
-        trusted_threads=_make_threads(vec["unanswered"], vec["answeredUnresolved"]),
+        trusted_threads=_make_threads(vec["unresolvedThreads"]),
         other_unresolved_threads=0,
         off_diff_findings=off_diff,
         live_thread_status=None,
@@ -138,7 +117,6 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         repo_slug="David-Xilo/demo",
         expected_owner="David-Xilo",
         base_branch="development",
-        remediate_enabled=bool(vec["remediateEnabled"]),
     )
     return snap, policy
 
@@ -146,12 +124,10 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
 def _action_tag(action) -> str:
     if isinstance(action, cr.SkipAction):
         return "skip"
+    if isinstance(action, cr.HealReviewedAction):
+        return "heal_reviewed"
     if isinstance(action, cr.ReviewAction):
         return "review"
-    if isinstance(action, cr.FastFinishRemediationAction):
-        return "fast_finish_resolve" if action.threads_to_resolve else "fast_finish_clean"
-    if isinstance(action, cr.RemediateAction):
-        return "remediate"
     raise AssertionError(f"unexpected action {action!r}")
 
 
@@ -187,35 +163,77 @@ class FormalConformanceTests(unittest.TestCase):
             "planActionNat_eq_quotient",
             "desiredGateStatusNat_eq_quotient",
             "stop_labels_block_automation",
-            "in_flight_blocks_all_daemon_dispatch",
+            "in_flight_blocks_daemon_dispatch",
             "sigterm_never_poisons_stop_labels",
             "sigterm_after_start_recovers_dispatch",
-            "potential_le_two",
+            "potential_le_one",
             "potential_eq_zero_iff_idleSkip",
             "autonomous_completions_strictly_decrease_potential",
+            "zero_finding_review_achieves_green",
             "gate_success_safety",
-            "manual_resolution_achieves_green_even_after_escalation",
+            "resolution_achieves_green",
             "hub_merge_implies_gate_success_and_clean_labels",
-            "stage2_completion_achieves_ready_and_green",
         )
         for thm in expected_theorems:
             self.assertIn(f"theorem {thm}", proofs_src)
 
-    def test_exhaustive_conformance_plan_gate_and_daemon_dispatch(self) -> None:
-        self.assertGreaterEqual(len(self.vectors), 3100)
+    def test_exhaustive_4096_state_conformance_plan_gate_and_daemon_dispatch(self) -> None:
+        self.assertEqual(len(self.vectors), 4096)
         dummy_target = watch.RepoTarget(repo="David-Xilo/demo", base="development")
 
         for idx, vec in enumerate(self.vectors):
             snap, policy = _build_snapshot_and_policy(vec)
 
-            # 1. Pure planner (`allow_failed=False` and `allow_failed=True`)
             act_false = _action_tag(cr.plan_pr_action(snap, policy, allow_failed=False))
             act_true = _action_tag(cr.plan_pr_action(snap, policy, allow_failed=True))
             self.assertEqual(act_false, vec["plan"], f"vector #{idx} plan mismatch: {vec}")
             self.assertEqual(act_true, vec["planAllowFailed"], f"vector #{idx} planAllowFailed mismatch: {vec}")
 
-            # 2. Commit status gate (`_desired_gate_status`)
-            unresolved = vec["unanswered"] + vec["answeredUnresolved"]
+            # Also verify REST `route()` + `earlier_review()` (used in `review_pr` & GitHub Actions)
+            rest_pr = {
+                "number": 42,
+                "state": snap.state,
+                "draft": snap.is_draft,
+                "user": {"login": snap.author_login},
+                "base": {"ref": snap.base_ref, "repo": {"full_name": snap.base_repo}},
+                "head": {
+                    "ref": snap.head_ref,
+                    "sha": snap.head_sha,
+                    "repo": {"full_name": snap.head_repo} if vec["sameRepoOwner"] else {"full_name": "fork-user/demo"},
+                },
+                "labels": [{"name": lbl} for lbl in sorted(snap.labels)],
+                "body": snap.body,
+            }
+            for allow_flag, expected_key in ((False, "plan"), (True, "planAllowFailed")):
+                rev, _ = cr.route(
+                    rest_pr, base="development", allow_failed=allow_flag, expected_owner="David-Xilo"
+                )
+                if rev == "none":
+                    rest_tag = "skip"
+                else:
+                    revs_api = [
+                        {
+                            "user": {"login": "mallory"},
+                            "body": f"{cr.REVIEW_MARKS[rev]} forged",
+                            "submitted_at": "2026-12-05T10:00:00Z",
+                        }
+                    ]
+                    if vec["trustedReviewPosted"]:
+                        revs_api.append(
+                            {
+                                "user": {"login": "David-Xilo"},
+                                "body": f"{cr.REVIEW_MARKS[rev]} real",
+                                "submitted_at": "2026-12-05T10:01:00Z",
+                            }
+                        )
+                    with mock.patch.object(cr, "pages", side_effect=[[], revs_api]):
+                        healed = cr.earlier_review(
+                            42, repo_slug="David-Xilo/demo", reviewer=rev, expected_owner="David-Xilo"
+                        )
+                    rest_tag = "heal_reviewed" if healed else "review"
+                self.assertEqual(rest_tag, vec[expected_key], f"vector #{idx} route/earlier_review mismatch: {vec}")
+
+            unresolved = vec["unresolvedThreads"]
             pr_meta = {
                 "labels": snap.labels,
                 "body": snap.body,
@@ -223,25 +241,19 @@ class FormalConformanceTests(unittest.TestCase):
                 "isDraft": snap.is_draft,
                 "unaddressed_off_diff": vec["unaddressedOffDiff"],
             }
-            active_desc = (
-                f"{'Reviewing' if vec['worker'] == 'reviewing' else 'Remediating'} via gemini"
-                if vec["worker"] != "idle"
-                else None
-            )
+            active_desc = "Reviewing via claude" if vec["worker"] != "idle" else None
             g_state, g_desc = cr._desired_gate_status(
                 unresolved, pr_meta, base="development", active_phase_desc=active_desc
             )
             self.assertEqual(_gate_tag(g_state, g_desc), vec["gate"], f"vector #{idx} gate mismatch: {vec}")
 
-            # 3. Daemon scheduler + `fast_items` dispatch (`plan_daemon_dispatch`)
             sched = watch.WorkScheduler(watch.SchedulerBudget())
             in_flight_item = None
             if vec["worker"] != "idle":
-                stage = "review" if vec["worker"] == "reviewing" else "remediate"
                 in_flight_item = watch.FleetWorkItem(
-                    key=watch.WorkKey(repo_slug="David-Xilo/demo", pr_number=42, stage=stage),
+                    key=watch.WorkKey(repo_slug="David-Xilo/demo", pr_number=42, stage="review"),
                     target=dummy_target,
-                    provider="gemini",
+                    provider="claude",
                     reason="active",
                 )
                 sched.mark_started(in_flight_item)
@@ -249,7 +261,6 @@ class FormalConformanceTests(unittest.TestCase):
             disp = watch.plan_daemon_dispatch(sched, snap, policy)
             self.assertEqual(disp, vec["dispatch"], f"vector #{idx} dispatch mismatch: {vec}")
 
-            # 4. SIGTERM interruption recovery (`sigtermDispatch`)
             if in_flight_item is not None:
                 sched.mark_finished(in_flight_item, transient_error=False, now_monotonic=10.0)
             after_sig_disp = watch.plan_daemon_dispatch(sched, snap, policy)
@@ -267,9 +278,8 @@ class FormalConformanceTests(unittest.TestCase):
                 vec["hasAuthorModel"],
                 vec["lblReviewed"],
                 vec["lblReviewFailed"],
-                vec["lblRemediated"],
-                vec["lblRemediationFailed"],
-                (vec["unanswered"] + vec["answeredUnresolved"]) > 0,
+                vec["unresolvedThreads"] > 0,
+                vec["unaddressedOffDiff"] > 0,
             )
             expected = (bool(vec["hubMerge"]), bool(vec["hubMergeOverride"]))
             if key in projected:
@@ -277,7 +287,7 @@ class FormalConformanceTests(unittest.TestCase):
             else:
                 projected[key] = expected
 
-        self.assertGreaterEqual(len(projected), 70)
+        self.assertEqual(len(projected), 256)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -290,19 +300,24 @@ class FormalConformanceTests(unittest.TestCase):
                     has_author,
                     l_rev,
                     l_rev_fail,
-                    l_rem,
-                    l_rem_fail,
                     has_unres,
+                    has_off_diff,
                 ) = key
                 labels = []
                 if l_rev:
                     labels.append({"name": cr.LABEL})
                 if l_rev_fail:
                     labels.append({"name": cr.FAILED})
-                if l_rem:
-                    labels.append({"name": cr.REMEDIATED})
-                if l_rem_fail:
-                    labels.append({"name": cr.REMEDIATION_FAILED})
+                reviews = (
+                    [
+                        {
+                            "submittedAt": "2026-12-05T10:00:00Z",
+                            "body": "**Gemini's review** of `bbbbbbbbbbbb`:\n\nNot on a line of the diff:\n- `src/feature.py:1` **high**: off-diff defect",
+                        }
+                    ]
+                    if has_off_diff
+                    else []
+                )
                 payload = {
                     "state": "OPEN" if is_open else "CLOSED",
                     "isDraft": is_draft,
@@ -314,6 +329,7 @@ class FormalConformanceTests(unittest.TestCase):
                     "body": "Summary\n\nAuthor-model: claude\n" if has_author else "Summary\n",
                     "labels": labels,
                     "unresolvedReviewThreads": 2 if has_unres else 0,
+                    "reviews": reviews,
                 }
                 json_path = tmp_dir / f"pr-{idx}.json"
                 json_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -350,148 +366,89 @@ class FormalConformanceTests(unittest.TestCase):
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(_eval_one, tasks))
 
-    def test_sigterm_interrupt_leaves_stop_labels_untouched(self) -> None:
+    def test_sigterm_interrupt_and_crash_recovery_label_healing(self) -> None:
         stop_ev = threading.Event()
         stop_ev.set()
 
-        # 1. Stage 2 remediation interrupted by SIGTERM / shutdown_event
-        snap, policy = _build_snapshot_and_policy(
-            {
-                "isOpen": True,
-                "isDraft": False,
-                "sameRepoOwner": True,
-                "baseMatches": True,
-                "notProtectedHead": True,
-                "hasAuthorModel": True,
-                "remediateEnabled": True,
-                "lblReviewed": True,
-                "lblReviewFailed": False,
-                "lblRemediated": False,
-                "lblRemediationFailed": False,
-                "unanswered": 1,
-                "answeredUnresolved": 0,
-                "unaddressedOffDiff": 0,
-                "trustedReviewPosted": True,
-            }
-        )
+        pr_data = {
+            "number": 42,
+            "title": "Change",
+            "body": "Author-model: claude",
+            "draft": False,
+            "state": "open",
+            "user": {"login": "David-Xilo"},
+            "base": {"ref": "development", "repo": {"full_name": "David-Xilo/demo"}},
+            "head": {"ref": "feat/x", "sha": "a" * 40, "repo": {"full_name": "David-Xilo/demo"}},
+            "labels": [],
+        }
+
+        def _fake_fetch(*args: str) -> str:
+            if args[-1] == "repos/David-Xilo/demo/pulls/42":
+                return json.dumps(pr_data)
+            raise AssertionError(f"unexpected fetch: {args}")
+
         with (
-            mock.patch.object(cr, "_post_remediation_blocked_comment") as mock_comment,
-            mock.patch.object(cr, "apply_remediation_label") as mock_label,
+            mock.patch.object(cr, "fetch", side_effect=_fake_fetch),
+            mock.patch.object(cr, "earlier_review", return_value=False),
+            mock.patch.object(cr, "_post_failure_comment") as mock_comment,
+            mock.patch.object(cr, "apply_stop_label") as mock_label,
+            io.StringIO() as err_buf,
         ):
-            outcome = cr.remediate_pr(42, policy, snapshot=snap, apply_labels=True, shutdown_event=stop_ev)
-            self.assertEqual(outcome.status, "interrupted")
-            self.assertEqual(outcome.exit_code, cr.INTERRUPTED_EXIT_CODE)
+            with mock.patch("sys.stderr", err_buf):
+                rc = cr.review_pr(
+                    42,
+                    None,
+                    base="development",
+                    reviewer_mode="auto",
+                    repo_slug="David-Xilo/demo",
+                    expected_owner="David-Xilo",
+                    apply_labels=True,
+                    shutdown_event=stop_ev,
+                )
+            self.assertEqual(rc, cr.INTERRUPTED_EXIT_CODE)
             mock_comment.assert_not_called()
             mock_label.assert_not_called()
 
-        # 2. Subprocess exit 143 WITHOUT shutdown_event set MUST escalate normally (never loop)
-        ws = cr.WorkspaceHandle(
-            checkout=ROOT,
-            local_repo=None,
-            git_common_dir=None,
-            check_spec=cr.CheckSpec("exit 143", cr.CheckSource.WATCH_CONFIG, cr.CheckMode.STRICT),
-            check_lock_path=None,
-            extra_env={},
-            injected_cache_links=[],
-        )
-        with self.assertRaises(cr.RemediationBlockedError):
-            cr._run_authoritative_check(ws, shutdown_event=None)
-
-        # Whereas WITH shutdown_event set, exit 143 raises ShutdownInterruptedError
-        with self.assertRaises(cr.ShutdownInterruptedError):
-            cr._run_authoritative_check(ws, shutdown_event=stop_ev)
-
-    def test_stage2_heals_missing_cross_reviewed_label_on_fast_finish(self) -> None:
-        snap, policy = _build_snapshot_and_policy(
-            {
-                "isOpen": True,
-                "isDraft": False,
-                "sameRepoOwner": True,
-                "baseMatches": True,
-                "notProtectedHead": True,
-                "hasAuthorModel": True,
-                "remediateEnabled": True,
-                "lblReviewed": False,
-                "lblReviewFailed": False,
-                "lblRemediated": False,
-                "lblRemediationFailed": False,
-                "unanswered": 0,
-                "answeredUnresolved": 0,
-                "unaddressedOffDiff": 0,
-                "trustedReviewPosted": True,
-            }
-        )
-        gh_calls: list[tuple] = []
-
-        def _fake_gh(*args: str, stdin=None) -> str:
-            gh_calls.append(args)
-            return "{}"
-
-        with (
-            mock.patch.object(cr, "gh", side_effect=_fake_gh),
-            mock.patch.object(cr, "sync_thread_status", return_value=("success", "All review threads resolved", 0, True)),
-        ):
-            out = cr.remediate_pr(42, policy, snapshot=snap, apply_labels=True)
-            self.assertEqual(out.status, "fast_remediated")
-
-        label_posts = [c for c in gh_calls if c and c[0].endswith("/issues/42/labels")]
-        self.assertEqual(len(label_posts), 1)
-        self.assertIn(f"labels[]={cr.LABEL}", label_posts[0])
-        self.assertIn(f"labels[]={cr.REMEDIATED}", label_posts[0])
-
-        # Concurrent owner label edits (adding cross-review-failed or removing cross-reviewed) block label overwrite
-        reviewed_snap, _ = _build_snapshot_and_policy(
-            {
-                "isOpen": True,
-                "isDraft": False,
-                "sameRepoOwner": True,
-                "baseMatches": True,
-                "notProtectedHead": True,
-                "hasAuthorModel": True,
-                "remediateEnabled": True,
-                "lblReviewed": True,
-                "lblReviewFailed": False,
-                "lblRemediated": False,
-                "lblRemediationFailed": False,
-                "unanswered": 0,
-                "answeredUnresolved": 0,
-                "unaddressedOffDiff": 0,
-                "trustedReviewPosted": True,
-            }
-        )
-        with mock.patch.object(cr, "gh", return_value=json.dumps({"labels": []})):
-            allow, heal = cr._check_remediation_label_guard(
-                42, repo_slug="David-Xilo/demo", initial_snap=reviewed_snap, policy=policy
-            )
-            self.assertFalse(allow)
-            self.assertFalse(heal)
-
-        with mock.patch.object(cr, "gh", return_value=json.dumps({"labels": [{"name": cr.FAILED}, {"name": cr.LABEL}]})):
-            allow2, _ = cr._check_remediation_label_guard(
-                42, repo_slug="David-Xilo/demo", initial_snap=reviewed_snap, policy=policy
-            )
-            self.assertFalse(allow2)
-
+        # Subprocess exit 143 WITHOUT shutdown_event set MUST raise ReviewError (never loop)
         with mock.patch.object(
-            cr, "gh", return_value=json.dumps({"labels": [{"name": cr.REMEDIATION_FAILED}, {"name": cr.LABEL}]})
+            cr, "run", side_effect=subprocess.CalledProcessError(143, ["agy"], "", "terminated")
         ):
-            allow3, _ = cr._check_remediation_label_guard(
-                42, repo_slug="David-Xilo/demo", initial_snap=reviewed_snap, policy=policy
+            with self.assertRaises(cr.ReviewError):
+                cr.ask_gemini(None, pr_data, "", [], shutdown_event=None)
+            with self.assertRaises(cr.ShutdownInterruptedError):
+                cr.ask_gemini(None, pr_data, "", [], shutdown_event=stop_ev)
+
+        # Crash recovery: when earlier_review is True, review_pr heals cross-reviewed without invoking LLM
+        label_calls: list[bool] = []
+        with (
+            mock.patch.object(cr, "fetch", side_effect=_fake_fetch),
+            mock.patch.object(cr, "earlier_review", return_value=True),
+            mock.patch.object(cr, "apply_stop_label", side_effect=lambda *_a, **kw: label_calls.append(kw["success"])),
+            mock.patch.object(cr, "sync_thread_status", return_value=("success", "All review threads resolved", 0, True)),
+            mock.patch.object(cr, "ask_gemini", side_effect=AssertionError("must not re-run LLM")),
+        ):
+            rc_heal = cr.review_pr(
+                42,
+                None,
+                base="development",
+                reviewer_mode="auto",
+                repo_slug="David-Xilo/demo",
+                expected_owner="David-Xilo",
+                apply_labels=True,
             )
-            self.assertFalse(allow3)
+            self.assertEqual(rc_heal, 0)
+            self.assertEqual(label_calls, [True])
 
     def test_status_flush_errors_isolated_and_lock_probe_never_calls_flock(self) -> None:
         from collections import deque
         import fcntl as _fcntl
 
-        # 1. OSError during status.json flush or phase_cb never raises
         with tempfile.TemporaryDirectory() as tmp:
             tracker = watch.ActiveJobTracker(Path(tmp), deque(maxlen=5), dry_run=False)
             with mock.patch.object(watch, "_write_status", side_effect=OSError("disk full")):
-                tracker.flush()  # must not raise
-            cr._safe_emit_phase(lambda *_a: (_ for _ in ()).throw(OSError("ro fs")), "editing", "a" * 40, "desc")
+                tracker.flush()
+            cr._safe_emit_phase(lambda *_a: (_ for _ in ()).throw(OSError("ro fs")), "reviewing", "a" * 40, "desc")
 
-            # 2. _is_lock_held detects held watcher_lock via kernel /proc/locks AND PID fallback without calling flock
             with watch.watcher_lock(Path(tmp), "watch-daemon.lock"):
                 lock_file = Path(tmp) / "watch-daemon.lock"
                 with mock.patch.object(_fcntl, "flock", side_effect=AssertionError("read-only probe called flock!")):
@@ -501,7 +458,6 @@ class FormalConformanceTests(unittest.TestCase):
                         self.assertTrue(watch._is_lock_held(lock_file))
             self.assertFalse(watch._is_lock_held(Path(tmp) / "watch-daemon.lock"))
 
-        # 3. System-scope work_dir resolution & systemd unit fallback
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CROSS_REVIEW_WORK_DIR", None)
             self.assertEqual(
@@ -529,61 +485,6 @@ class FormalConformanceTests(unittest.TestCase):
             sysd = watch._inspect_systemd_daemon()
             self.assertEqual(sysd["scope"], "system")
             self.assertEqual(sysd["systemd_state"], "active")
-
-    def test_commit_and_push_ff_uses_github_signed_graphql_commit(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            wt = Path(tmp) / "wt"
-            wt.mkdir()
-            subprocess.run(["git", "-C", str(wt), "init", "-q"], check=True)
-            (wt / "a.txt").write_text("v1\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(wt), "add", "a.txt"], check=True)
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(wt),
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@e",
-                    "commit",
-                    "-q",
-                    "-m",
-                    "init",
-                ],
-                check=True,
-            )
-            head_sha = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
-            (wt / "a.txt").write_text("v2\n", encoding="utf-8")
-
-            captured_stdin: list[dict] = []
-
-            def _fake_gh(*args: str, stdin: str | None = None) -> str:
-                if args[0] == "repos/David-Xilo/project-harness/pulls/23":
-                    return json.dumps({"state": "open", "draft": False, "head": {"sha": head_sha}})
-                if args[0] == "graphql":
-                    assert stdin is not None
-                    captured_stdin.append(json.loads(stdin))
-                    return json.dumps({"data": {"createCommitOnBranch": {"commit": {"oid": "c" * 40}}}})
-                raise AssertionError(f"unexpected gh call: {args}")
-
-            with mock.patch.object(cr, "gh", side_effect=_fake_gh):
-                pushed = cr._commit_and_push_ff(
-                    wt,
-                    repo_slug="David-Xilo/project-harness",
-                    pr_number=23,
-                    head_ref="feat/signed",
-                    expected_head_sha=head_sha,
-                    commit_subject="cross-review: signed fix",
-                )
-            self.assertEqual(pushed, "c" * 40)
-            self.assertEqual(len(captured_stdin), 1)
-            inp = captured_stdin[0]["variables"]["input"]
-            self.assertEqual(inp["expectedHeadOid"], head_sha)
-            self.assertEqual(inp["branch"]["branchName"], "feat/signed")
-            self.assertEqual(inp["fileChanges"]["additions"][0]["path"], "a.txt")
 
     def test_install_systemd_uses_killmode_mixed_and_apparmor_safe_user_unit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -614,40 +515,11 @@ class FormalConformanceTests(unittest.TestCase):
     def test_watch_status_and_doctor_cli_offline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            repo_dir = tmp_path / "demo"
-            repo_dir.mkdir()
-            subprocess.run(["git", "-C", str(repo_dir), "init", "-q"], check=True)
-            subprocess.run(
-                ["git", "-C", str(repo_dir), "remote", "add", "origin", "https://github.com/David-Xilo/demo.git"],
-                check=True,
-            )
-            (repo_dir / "AGENTS.md").write_text("# demo\n- **Check command:** `python3 --version`\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo_dir), "add", "AGENTS.md"], check=True)
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(repo_dir),
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@e",
-                    "commit",
-                    "-q",
-                    "-m",
-                    "init",
-                ],
-                check=True,
-            )
-
             cfg_file = tmp_path / "watch-repos.json"
             cfg_file.write_text(
                 json.dumps(
                     {
                         "owner": "David-Xilo",
-                        "local_roots": [str(tmp_path)],
                         "repos": [{"repo": "David-Xilo/demo", "base": "development"}],
                     }
                 ),
@@ -661,17 +533,25 @@ class FormalConformanceTests(unittest.TestCase):
                         "timestamp": "2026-12-04T21:00:00Z",
                         "mode": "daemon",
                         "in_flight": [],
-                        "recent_results": [{"repo": "David-Xilo/demo", "pr": 7, "stage": "remediate", "status": "remediated", "duration_s": 12.3}],
+                        "recent_results": [
+                            {
+                                "repo": "David-Xilo/demo",
+                                "pr": 7,
+                                "stage": "review",
+                                "status": "reviewed",
+                                "duration_s": 12.3,
+                            }
+                        ],
                     }
                 ),
                 encoding="utf-8",
             )
 
-            # 1. `watch.py --status --offline --json`
-            rc = watch.main(["watch.py", "--config", str(cfg_file), "--work-dir", str(work_dir), "--status", "--offline", "--json"])
+            rc = watch.main(
+                ["watch.py", "--config", str(cfg_file), "--work-dir", str(work_dir), "--status", "--offline", "--json"]
+            )
             self.assertEqual(rc, 0)
 
-            # 2. Wrapper script `bin/cross-review-status --offline --json`
             env = dict(os.environ, CROSS_REVIEW_CONFIG=str(cfg_file), CROSS_REVIEW_WORK_DIR=str(work_dir))
             wrap = subprocess.run(
                 ["bash", str(STATUS_BIN_SH), "--offline", "--json"],
@@ -684,13 +564,12 @@ class FormalConformanceTests(unittest.TestCase):
             self.assertEqual(len(parsed["recent_results"]), 1)
             self.assertEqual(parsed["recent_results"][0]["pr"], 7)
 
-            # 3. `run_doctor` offline with stubbed CLIs
             fake_bin = tmp_path / "bin"
             fake_bin.mkdir()
             for tool, flags in (
                 ("gh", "auth status"),
-                ("claude", "--json-schema --permission-mode"),
-                ("agy", "--json-schema --mode"),
+                ("claude", "--tools --json-schema --permission-mode"),
+                ("agy", "--json-schema --settings --disable-slash-commands"),
             ):
                 script = fake_bin / tool
                 script.write_text(f"#!/usr/bin/env bash\necho '{flags}'\nexit 0\n", encoding="utf-8")
@@ -705,7 +584,6 @@ class FormalConformanceTests(unittest.TestCase):
                 self.assertEqual(by_name["gh_cli"]["status"], "ok")
                 self.assertEqual(by_name["claude_cli"]["status"], "ok")
                 self.assertEqual(by_name["agy_cli"]["status"], "ok")
-                self.assertEqual(by_name["repo_check_specs"]["status"], "ok")
 
 
 if __name__ == "__main__":

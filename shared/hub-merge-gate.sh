@@ -122,12 +122,12 @@ else
   [[ -n "$pr_number" ]] || usage
   command -v gh >/dev/null 2>&1 || { echo "error: gh is required without --pr-json" >&2; exit 2; }
   if [[ -n "$repo_dir" ]]; then
-    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels)"
+    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(cd "$repo_dir" && gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   else
-    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels)"
+    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
@@ -232,20 +232,47 @@ else
   fi
 fi
 
-# Reject PRs carrying automated review or remediation failure stop labels, and require
-# completed review + remediation when cross-review applies (unless --allow-unreviewed).
+# Reject PRs with unaddressed off-diff cross-review findings or failing cross-review/threads status.
+off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r '
+  def ack_ts:
+    [
+      ((.comments // [])[] | select((.body // "") | contains("<!-- cross-remediated-summary -->")) | (.createdAt // "")),
+      ((.reviews // [])[] | select((.body // "") | contains("<!-- cross-remediated-summary -->")) | (.submittedAt // ""))
+    ] | max // "";
+  if (.unaddressedOffDiffFindings | type) == "number" and .unaddressedOffDiffFindings > 0 then
+    "PR has \(.unaddressedOffDiffFindings) unaddressed off-diff review finding(s)"
+  elif ([(.statusCheckRollup // [])[] | select((.context // "") == "cross-review/threads" and ((.state // "") == "FAILURE" or (.state // "") == "ERROR"))] | length) > 0 then
+    "PR status check cross-review/threads is failing"
+  else
+    (ack_ts) as $ack |
+    if ([
+      (.reviews // [])[]
+      | select(
+          (((.body // "") | startswith("**Gemini'\''s review** of")) or ((.body // "") | startswith("**Claude'\''s review** of")))
+          and ((.body // "") | contains("Not on a line of the diff:"))
+          and ($ack == "" or (.submittedAt // "") > $ack)
+        )
+    ] | length) > 0 then
+      "PR has unaddressed off-diff review finding(s)"
+    else
+      ""
+    end
+  end
+')"
+if [[ -n "$off_diff_or_gate_failure" ]]; then
+  reject "$off_diff_or_gate_failure"
+fi
+
+# Reject PRs carrying cross-review-failed, and require completed cross-model review
+# when Author-model: or --require-cross-review applies (unless --allow-unreviewed).
 has_cross_reviewed=0
-has_cross_remediated=0
 while IFS= read -r lbl; do
   [[ -n "$lbl" ]] || continue
   case "$lbl" in
     cross-reviewed)
       has_cross_reviewed=1
       ;;
-    cross-remediated)
-      has_cross_remediated=1
-      ;;
-    cross-review-failed | cross-remediation-failed)
+    cross-review-failed)
       reject "PR carries failure stop label: $lbl"
       ;;
   esac
@@ -260,12 +287,8 @@ if printf '%s\n' "$body" | awk '
   body_has_author_model=1
 fi
 
-if ((!allow_unreviewed)) && ((require_cross_review || body_has_author_model || has_cross_reviewed)); then
-  if ((!has_cross_reviewed)); then
-    reject "PR has not completed cross-model review (missing 'cross-reviewed' label)"
-  elif ((!has_cross_remediated)); then
-    reject "PR has not completed post-review remediation/closure (missing 'cross-remediated' label)"
-  fi
+if ((!allow_unreviewed)) && ((require_cross_review || body_has_author_model)) && ((!has_cross_reviewed)); then
+  reject "PR has not completed cross-model review (missing 'cross-reviewed' label)"
 fi
 
 # Reject PR bodies that explicitly leave work or unrun checks to the operator.
