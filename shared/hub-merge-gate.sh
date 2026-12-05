@@ -232,20 +232,16 @@ else
   fi
 fi
 
-# Reject PRs carrying automated review or remediation failure stop labels, and require
-# completed review + remediation when cross-review applies (unless --allow-unreviewed).
+# Reject PRs carrying cross-review-failed, and require completed cross-model review
+# when Author-model: or --require-cross-review applies (unless --allow-unreviewed).
 has_cross_reviewed=0
-has_cross_remediated=0
 while IFS= read -r lbl; do
   [[ -n "$lbl" ]] || continue
   case "$lbl" in
     cross-reviewed)
       has_cross_reviewed=1
       ;;
-    cross-remediated)
-      has_cross_remediated=1
-      ;;
-    cross-review-failed | cross-remediation-failed)
+    cross-review-failed)
       reject "PR carries failure stop label: $lbl"
       ;;
   esac
@@ -260,12 +256,8 @@ if printf '%s\n' "$body" | awk '
   body_has_author_model=1
 fi
 
-if ((!allow_unreviewed)) && ((require_cross_review || body_has_author_model || has_cross_reviewed)); then
-  if ((!has_cross_reviewed)); then
-    reject "PR has not completed cross-model review (missing 'cross-reviewed' label)"
-  elif ((!has_cross_remediated)); then
-    reject "PR has not completed post-review remediation/closure (missing 'cross-remediated' label)"
-  fi
+if ((!allow_unreviewed)) && ((require_cross_review || body_has_author_model)) && ((!has_cross_reviewed)); then
+  reject "PR has not completed cross-model review (missing 'cross-reviewed' label)"
 fi
 
 # Reject PR bodies that explicitly leave work or unrun checks to the operator.

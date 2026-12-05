@@ -47,9 +47,8 @@ already running if your harness exposes a session/subagent list (otherwise skip 
 check and say so). A row that already has a PR, a worktree or a running session is in
 flight, not a candidate; also read each open PR body's `Locks:` line so no new stream
 writes a path already locked by an open PR. Count open ready PRs waiting on the operator
-(excluding PRs still in automated review or remediation on repositories watched by
-`watch.py`, where unreviewed PRs and `cross-reviewed` PRs without `cross-remediated` or
-`cross-remediation-failed` are still in automated flight):
+(excluding unreviewed ready PRs still queued or running in `watch.py` when the review
+daemon is active):
 when that count meets or exceeds the project's open-PR limit (default **3**, unless
 `AGENTS.md` sets another limit), pause starting new streams and present the waiting PRs
 and operator steps instead. Uncommitted plan edits left by an earlier run are committed
@@ -101,11 +100,9 @@ paths it owns and the streams running alongside, where it stops for the operator
 rule, and these lines: "Commit (with no `Co-Authored-By:` or session attribution trailers)
 and push your own work without asking; run the project checks and pre-PR review; open the
 PR (with `Locks:` and, where cross-model review is configured, `Author-model: <family>` on
-its own line) or push, as the project's rules say; never merge. Where `watch.py` watches
-the repository, stop once the ready PR is opened (the watcher runs one read-only review
-and one automated author remediation pass); otherwise wait for `cross-reviewed`, answer
-every finding once (`python3 -I scripts/crossreview.py remediate-pr <PR>` or fix/reply +
-`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the operator.
+its own line) or push, as the project's rules say; never merge. Where cross-model review is configured, wait for `cross-reviewed` (unless the brief tells
+you to stop once the PR is opened), answer every finding once, run
+`python3 -I scripts/crossreview.py resolve-threads <PR>`, and stop for the operator.
 When done, close the plan row as the project's rules say. When a step is the operator's,
 write it where the project keeps such steps; commit a script to `scripts/` only when
 reusable across machines, and for any one-off multi-command, setup, or `sudo` action put
@@ -198,9 +195,9 @@ when all five hold on one head commit, checked in this order:
    `hub-merge-gate.sh` (from `shared/hub-merge-gate.sh` or the project's copy) with the
    remote base branch, size limit, and path rules from `AGENTS.md` (read from `origin/<base>`).
    The script fetches PR metadata directly via `gh pr view`, rejects drafts, wrong base
-   branches, oversized diffs, unreviewed or unremediated cross-review PRs (requiring both
-   `cross-reviewed` and `cross-remediated` when `Author-model:` applies), unresolved review
-   threads, failure stop labels (`cross-review-failed`, `cross-remediation-failed`),
+   branches, oversized diffs, unreviewed cross-review PRs (requiring `cross-reviewed` when
+   `Author-model:` applies), unresolved review threads, failure stop labels
+   (`cross-review-failed`),
    operator-pending markers, dirty or mismatched worktrees, missing base-tip ancestry
    (`git merge-base --is-ancestor`), and unconditionally any PR that touches protected
    control files (`AGENTS.md`, `CLAUDE.md`, `.github/`, `.githooks/`, build manifests, or

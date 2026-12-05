@@ -395,18 +395,17 @@ class TestHubMergeGate(unittest.TestCase):
 
         p_res_arr = self._valid_payload()
         p_res_arr["reviewThreads"] = [{"isResolved": True}]
-        p_res_arr["labels"] = [{"name": "cross-reviewed"}, {"name": "cross-remediated"}]
+        p_res_arr["labels"] = [{"name": "cross-reviewed"}]
         r_res_arr = self._run_gate(p_res_arr, ["--skip-git"])
         self.assertEqual(r_res_arr.returncode, 0, r_res_arr.stdout)
 
-        for bad_label in ("cross-review-failed", "cross-remediation-failed"):
-            p_lbl = self._valid_payload()
-            p_lbl["labels"] = [{"name": "cross-reviewed"}, {"name": bad_label}]
-            r_lbl = self._run_gate(p_lbl, ["--skip-git"])
-            self.assertEqual(r_lbl.returncode, 1, f"expected reject for {bad_label}")
-            self.assertIn(f"carries failure stop label: {bad_label}", r_lbl.stdout)
+        p_lbl = self._valid_payload()
+        p_lbl["labels"] = [{"name": "cross-reviewed"}, {"name": "cross-review-failed"}]
+        r_lbl = self._run_gate(p_lbl, ["--skip-git"])
+        self.assertEqual(r_lbl.returncode, 1)
+        self.assertIn("carries failure stop label: cross-review-failed", r_lbl.stdout)
 
-        # Unreviewed PR with Author-model must be blocked until cross-reviewed + cross-remediated
+        # Unreviewed PR with Author-model must be blocked until cross-reviewed
         p_unrev = self._valid_payload()
         p_unrev["body"] = "Author-model: claude\n\nImplements row R4."
         p_unrev["labels"] = []
@@ -414,13 +413,12 @@ class TestHubMergeGate(unittest.TestCase):
         self.assertEqual(r_unrev.returncode, 1)
         self.assertIn("missing 'cross-reviewed' label", r_unrev.stdout)
 
-        # Reviewed PR still awaiting Stage 2 cross-remediated must also be blocked
-        p_in_rem = self._valid_payload()
-        p_in_rem["body"] = "Author-model: claude\n\nImplements row R4."
-        p_in_rem["labels"] = [{"name": "cross-reviewed"}]
-        r_in_rem = self._run_gate(p_in_rem, ["--skip-git"])
-        self.assertEqual(r_in_rem.returncode, 1)
-        self.assertIn("missing 'cross-remediated' label", r_in_rem.stdout)
+        # Reviewed PR with zero unresolved threads passes immediately
+        p_rev_clean = self._valid_payload()
+        p_rev_clean["body"] = "Author-model: claude\n\nImplements row R4."
+        p_rev_clean["labels"] = [{"name": "cross-reviewed"}]
+        r_rev_clean = self._run_gate(p_rev_clean, ["--skip-git"])
+        self.assertEqual(r_rev_clean.returncode, 0, r_rev_clean.stdout)
 
         # Explicit operator override (--allow-unreviewed) permits manual bypass when clean
         r_override = self._run_gate(p_unrev, ["--skip-git", "--allow-unreviewed"])

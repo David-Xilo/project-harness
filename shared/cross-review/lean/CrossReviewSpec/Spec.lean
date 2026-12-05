@@ -16,25 +16,19 @@ def isPos : CountClass → Bool
   | .zero => false
   | .pos => true
 
-def add : CountClass → CountClass → CountClass
-  | .zero, .zero => .zero
-  | _, _ => .pos
-
 end CountClass
 
 /-- Live daemon worker state for a pull request. -/
 inductive WorkerState where
   | idle
   | reviewing
-  | remediating
   deriving DecidableEq, Repr, Inhabited
 
-/-- Pure planner output corresponding to `crossreview.plan_pr_action`. -/
+/-- Pure Stage-1 planner output corresponding to `crossreview.plan_pr_action`. -/
 inductive PlannedAction where
   | skip
+  | healReviewed
   | review
-  | fastFinish (hasThreadsToResolve : Bool)
-  | remediate
   deriving DecidableEq, Repr, Inhabited
 
 /-- Daemon dispatch decision combining `WorkScheduler` in-flight guard and `planAction`. -/
@@ -42,8 +36,6 @@ inductive DaemonDispatch where
   | inFlightSkip
   | idleSkip
   | dispatchReview
-  | dispatchFastFinish (hasThreadsToResolve : Bool)
-  | dispatchRemediate
   deriving DecidableEq, Repr, Inhabited
 
 /-- GitHub `cross-review/threads` commit status state. -/
@@ -54,7 +46,7 @@ inductive GateStatus where
   | success
   deriving DecidableEq, Repr, Inhabited
 
-/-- Complete abstract state of a pull request across GitHub and the local watcher daemon. -/
+/-- Complete abstract state of a pull request across GitHub and the Stage-1 review daemon. -/
 structure PrState where
   isOpen : Bool
   isDraft : Bool
@@ -62,13 +54,9 @@ structure PrState where
   baseMatches : Bool
   notProtectedHead : Bool
   hasAuthorModel : Bool
-  remediateEnabled : Bool
   lblReviewed : Bool
   lblReviewFailed : Bool
-  lblRemediated : Bool
-  lblRemediationFailed : Bool
-  unanswered : CountClass
-  answeredUnresolved : CountClass
+  unresolvedThreads : CountClass
   unaddressedOffDiff : CountClass
   trustedReviewPosted : Bool
   worker : WorkerState
@@ -79,69 +67,55 @@ structure PrState where
 def ineligible (s : PrState) : Bool :=
   !s.isOpen || !s.sameRepoOwner || !s.baseMatches || !s.notProtectedHead || s.isDraft || !s.hasAuthorModel
 
-/-- Pure lifecycle planner (`crossreview.plan_pr_action`). -/
+/-- Pure Stage-1 planner (`crossreview.plan_pr_action`). -/
 def planAction (s : PrState) (allowFailed : Bool) : PlannedAction :=
   if ineligible s then
     .skip
   else if !allowFailed && s.lblReviewFailed then
     .skip
-  else if !allowFailed && s.lblRemediationFailed then
+  else if s.lblReviewed then
     .skip
-  else if s.lblReviewed && s.lblRemediated then
-    .skip
-  else if !s.lblReviewed && !s.trustedReviewPosted then
-    .review
-  else if !s.remediateEnabled then
-    .skip
+  else if s.trustedReviewPosted then
+    .healReviewed
   else
-    match s.unanswered, s.unaddressedOffDiff with
-    | .zero, .zero => .fastFinish s.answeredUnresolved.isPos
-    | _, _ => .remediate
+    .review
 
-/-- Pure raw-`Nat` planner to prove quotient bisimulation over arbitrary thread counts. -/
+/-- Raw-`Nat` planner to prove quotient bisimulation over arbitrary counts. -/
 def planActionNat
-    (isOpen isDraft sameRepoOwner baseMatches notProtectedHead hasAuthorModel remediateEnabled : Bool)
-    (lblReviewed lblReviewFailed lblRemediated lblRemediationFailed trustedReviewPosted : Bool)
-    (unanswered answeredUnresolved unaddressedOffDiff : Nat)
+    (isOpen isDraft sameRepoOwner baseMatches notProtectedHead hasAuthorModel : Bool)
+    (lblReviewed lblReviewFailed trustedReviewPosted : Bool)
+    (_unresolvedThreads _unaddressedOffDiff : Nat)
     (allowFailed : Bool) : PlannedAction :=
   if !isOpen || !sameRepoOwner || !baseMatches || !notProtectedHead || isDraft || !hasAuthorModel then
     .skip
   else if !allowFailed && lblReviewFailed then
     .skip
-  else if !allowFailed && lblRemediationFailed then
+  else if lblReviewed then
     .skip
-  else if lblReviewed && lblRemediated then
-    .skip
-  else if !lblReviewed && !trustedReviewPosted then
-    .review
-  else if !remediateEnabled then
-    .skip
-  else if unanswered == 0 && unaddressedOffDiff == 0 then
-    .fastFinish (answeredUnresolved != 0)
+  else if trustedReviewPosted then
+    .healReviewed
   else
-    .remediate
+    .review
 
-/-- Daemon scheduler + `fast_items` dispatch guard (`watch.py`). -/
+/-- Daemon scheduler dispatch guard (`watch.py`). -/
 def daemonDispatch (s : PrState) : DaemonDispatch :=
   match s.worker with
-  | .reviewing | .remediating => .inFlightSkip
+  | .reviewing => .inFlightSkip
   | .idle =>
     match planAction s false with
     | .skip => .idleSkip
-    | .review => .dispatchReview
-    | .fastFinish b => .dispatchFastFinish b
-    | .remediate => .dispatchRemediate
+    | .healReviewed | .review => .dispatchReview
 
-/-- Desired `cross-review/threads` commit status (`crossreview._desired_gate_status` + active worker phase). -/
+/-- Desired `cross-review/threads` commit status (`crossreview._desired_gate_status`). -/
 def desiredGateStatus (s : PrState) : GateStatus :=
   match s.worker with
-  | .reviewing | .remediating => .pendingActive
+  | .reviewing => .pendingActive
   | .idle =>
     if s.lblReviewFailed then
       .failure
     else if s.hasAuthorModel && s.baseMatches && !s.lblReviewed then
       .pendingReview
-    else if s.unanswered.isPos || s.answeredUnresolved.isPos then
+    else if s.unresolvedThreads.isPos then
       .failure
     else if s.unaddressedOffDiff.isPos then
       .failure
@@ -151,16 +125,16 @@ def desiredGateStatus (s : PrState) : GateStatus :=
 /-- Raw-`Nat` commit status function for quotient homomorphism proof. -/
 def desiredGateStatusNat
     (hasAuthorModel baseMatches lblReviewed lblReviewFailed : Bool)
-    (unanswered answeredUnresolved unaddressedOffDiff : Nat)
+    (unresolvedThreads unaddressedOffDiff : Nat)
     (worker : WorkerState) : GateStatus :=
   match worker with
-  | .reviewing | .remediating => .pendingActive
+  | .reviewing => .pendingActive
   | .idle =>
     if lblReviewFailed then
       .failure
     else if hasAuthorModel && baseMatches && !lblReviewed then
       .pendingReview
-    else if unanswered + answeredUnresolved != 0 then
+    else if unresolvedThreads != 0 then
       .failure
     else if unaddressedOffDiff != 0 then
       .failure
@@ -172,42 +146,27 @@ def hubMergeAllowed (s : PrState) (allowUnreviewed : Bool) : Bool :=
   s.isOpen
   && !s.isDraft
   && s.baseMatches
-  && !s.unanswered.isPos
-  && !s.answeredUnresolved.isPos
+  && !s.unresolvedThreads.isPos
   && !s.lblReviewFailed
-  && !s.lblRemediationFailed
-  && (allowUnreviewed || !(s.hasAuthorModel || s.lblReviewed) || (s.lblReviewed && s.lblRemediated))
+  && (allowUnreviewed || !s.hasAuthorModel || s.lblReviewed)
 
-/-- Monotone potential function bounded in `{0, 1, 2}` measuring remaining autonomous stages. -/
+/-- Monotone potential function bounded in `{0, 1}` measuring remaining autonomous work. -/
 def potential (s : PrState) : Nat :=
-  if ineligible s then
-    0
-  else if s.lblReviewFailed || s.lblRemediationFailed || (s.lblReviewed && s.lblRemediated) then
-    0
-  else if !s.lblReviewed && !s.trustedReviewPosted then
-    if s.remediateEnabled then 2 else 1
-  else if s.remediateEnabled then
-    1
-  else
-    0
+  if ineligible s || s.lblReviewFailed || s.lblReviewed then 0 else 1
 
-/-- State-machine transition events (autonomous stages, OS signals, and operator actions). -/
+/-- State-machine transition events (autonomous Stage-1 review, OS signals, and author/operator actions). -/
 inductive Event where
   | startReview
   | finishReviewZeroFindings
   | finishReviewWithFindings (inlinePos offDiffPos : Bool)
+  | healAlreadyPosted
   | failReview
-  | startRemediate
-  | finishFast
-  | finishRemediate
-  | escalateRemediate
   | sigtermInterrupt
-  | manualResolveAll
+  | resolveAllFindings
   | operatorClearReviewFailed
-  | operatorClearRemediationFailed
   deriving DecidableEq, Repr
 
-/-- Deterministic transition function modeling the full-duplex review & remediation protocol. -/
+/-- Deterministic transition function modeling the Stage-1 zero-tool review protocol. -/
 def step (s : PrState) (ev : Event) : PrState :=
   match ev with
   | .startReview =>
@@ -216,14 +175,11 @@ def step (s : PrState) (ev : Event) : PrState :=
     | _ => s
   | .finishReviewZeroFindings =>
     if s.worker == .reviewing then
-      let cleanAll := !s.unanswered.isPos && !s.answeredUnresolved.isPos && !s.unaddressedOffDiff.isPos
       { s with
         worker := .idle
         trustedReviewPosted := true
         lblReviewed := true
-        lblReviewFailed := false
-        lblRemediated := cleanAll
-        lblRemediationFailed := false }
+        lblReviewFailed := false }
     else s
   | .finishReviewWithFindings inlinePos offDiffPos =>
     if s.worker == .reviewing then
@@ -232,54 +188,28 @@ def step (s : PrState) (ev : Event) : PrState :=
         trustedReviewPosted := true
         lblReviewed := true
         lblReviewFailed := false
-        lblRemediated := false
-        lblRemediationFailed := false
-        unanswered := if inlinePos then .pos else s.unanswered
+        unresolvedThreads := if inlinePos then .pos else s.unresolvedThreads
         unaddressedOffDiff := if offDiffPos then .pos else s.unaddressedOffDiff }
+    else s
+  | .healAlreadyPosted =>
+    if s.worker == .reviewing && s.trustedReviewPosted then
+      { s with
+        worker := .idle
+        lblReviewed := true
+        lblReviewFailed := false }
     else s
   | .failReview =>
     if s.worker == .reviewing then
       { s with worker := .idle, lblReviewFailed := true }
     else s
-  | .startRemediate =>
-    match daemonDispatch s with
-    | .dispatchRemediate => { s with worker := .remediating }
-    | _ => s
-  | .finishFast =>
-    match daemonDispatch s with
-    | .dispatchFastFinish _ =>
-      { s with
-        answeredUnresolved := .zero
-        lblReviewed := true
-        lblRemediated := true
-        lblRemediationFailed := false }
-    | _ => s
-  | .finishRemediate =>
-    if s.worker == .remediating then
-      { s with
-        worker := .idle
-        unanswered := .zero
-        answeredUnresolved := .zero
-        unaddressedOffDiff := .zero
-        lblReviewed := true
-        lblRemediated := true
-        lblRemediationFailed := false }
-    else s
-  | .escalateRemediate =>
-    if s.worker == .remediating then
-      { s with worker := .idle, lblRemediationFailed := true }
-    else s
   | .sigtermInterrupt =>
     { s with worker := .idle }
-  | .manualResolveAll =>
+  | .resolveAllFindings =>
     { s with
       worker := .idle
-      unanswered := .zero
-      answeredUnresolved := .zero
+      unresolvedThreads := .zero
       unaddressedOffDiff := .zero }
   | .operatorClearReviewFailed =>
     { s with lblReviewFailed := false, trustedReviewPosted := false }
-  | .operatorClearRemediationFailed =>
-    { s with lblRemediationFailed := false }
 
 end CrossReviewSpec
