@@ -2659,13 +2659,19 @@ def _gh_https_fetch(git_dir: Path, repo_slug: str, refspecs: list[str], *, shall
     run(cmd, timeout=300)
 
 
-def _unlink_injected_caches(links: list[Path]) -> None:
+def _unlink_injected_caches(links: list[Path], *, wt_root: Path | None = None) -> None:
+    wt_resolved = wt_root.resolve() if wt_root is not None else None
     while links:
         link = links.pop()
         try:
             if link.is_symlink():
                 link.unlink()
-            elif link.is_dir():
+            elif (
+                link.is_dir()
+                and link.name == "node_modules"
+                and wt_resolved is not None
+                and link.resolve().is_relative_to(wt_resolved)
+            ):
                 shutil.rmtree(link, ignore_errors=True)
         except OSError:
             pass
@@ -2830,6 +2836,19 @@ def prepare_remediation_workspace(
                 wt_sub = wt_dir if rel_sub == "." else wt_dir / rel_sub
                 if not anc_sub.is_dir() or anc_sub.is_symlink() or not wt_sub.is_dir():
                     continue
+                if rel_sub != "." and (anc_sub / ".git").exists():
+                    continue
+                for env_dir_name in ("target", ".venv"):
+                    src_env_dir = anc_sub / env_dir_name
+                    dst_env_dir = wt_sub / env_dir_name
+                    if (
+                        src_env_dir.is_dir()
+                        and not src_env_dir.is_symlink()
+                        and not dst_env_dir.exists()
+                        and not dst_env_dir.is_symlink()
+                    ):
+                        dst_env_dir.symlink_to(src_env_dir)
+                        injected_links.append(dst_env_dir)
                 for cache_name, lockfiles in cache_specs:
                     src_cache = anc_sub / cache_name
                     dst_cache = wt_sub / cache_name
@@ -2913,7 +2932,7 @@ def prepare_remediation_workspace(
                 injected_cache_links=injected_links,
             )
     finally:
-        _unlink_injected_caches(injected_links)
+        _unlink_injected_caches(injected_links, wt_root=wt_dir)
         if anchor is not None:
             subprocess.run(
                 ["git", "-C", str(anchor), "worktree", "remove", "--force", str(wt_dir)],
@@ -3429,7 +3448,11 @@ def _fold_commits_to_initial_head(checkout: Path, initial_head_sha: str) -> None
 
 
 def _worktree_changed_paths(checkout: Path, ignored_links: list[Path]) -> tuple[str, ...]:
-    ignored_names = {p.relative_to(checkout).as_posix() for p in ignored_links if p.is_relative_to(checkout)}
+    ignored_names = {
+        p.relative_to(checkout).as_posix()
+        for p in ignored_links
+        if p.is_relative_to(checkout) and (p.is_symlink() or p.name == "node_modules")
+    }
     stdout = _safe_git(checkout, "status", "--porcelain", "-uall")
     paths: list[str] = []
     for raw_line in stdout.splitlines():
@@ -3940,20 +3963,20 @@ def remediate_pr(
                     workspace, snap, action, policy, shutdown_event=shutdown_event
                 )
                 if _git_control_digest(workspace) != git_digest_before:
-                    _unlink_injected_caches(workspace.injected_cache_links)
+                    _unlink_injected_caches(workspace.injected_cache_links, wt_root=workspace.checkout)
                     raise RemediationBlockedError("remediation modified .git configuration or hooks")
                 _fold_commits_to_initial_head(workspace.checkout, snap.head_sha)
                 if answer.outcome == "escalate" or any(
                     r.disposition is FindingDisposition.ESCALATE for r in answer.responses
                 ):
-                    _unlink_injected_caches(workspace.injected_cache_links)
+                    _unlink_injected_caches(workspace.injected_cache_links, wt_root=workspace.checkout)
                     esc_msg = answer.escalation_reason or answer.summary or "finding requires operator decision"
                     raise RemediationBlockedError(esc_msg)
 
                 changed_paths = _worktree_changed_paths(workspace.checkout, workspace.injected_cache_links)
                 has_fixed_claim = any(r.disposition is FindingDisposition.FIXED for r in answer.responses)
                 if has_fixed_claim and not changed_paths:
-                    _unlink_injected_caches(workspace.injected_cache_links)
+                    _unlink_injected_caches(workspace.injected_cache_links, wt_root=workspace.checkout)
                     raise RemediationBlockedError("author claimed fixed without modifying any files")
 
                 pushed_sha = ""
@@ -3972,7 +3995,7 @@ def remediate_pr(
                         f"Remediating {find_noun} via {active_author} (running check)",
                     )
                     _run_authoritative_check(workspace, shutdown_event=shutdown_event)
-                    _unlink_injected_caches(workspace.injected_cache_links)
+                    _unlink_injected_caches(workspace.injected_cache_links, wt_root=workspace.checkout)
                     _safe_emit_phase(
                         phase_cb,
                         "pushing",
@@ -3988,7 +4011,7 @@ def remediate_pr(
                         commit_subject=answer.commit_subject,
                     )
                 else:
-                    _unlink_injected_caches(workspace.injected_cache_links)
+                    _unlink_injected_caches(workspace.injected_cache_links, wt_root=workspace.checkout)
 
             _safe_emit_phase(
                 phase_cb,

@@ -585,6 +585,103 @@ class FormalConformanceTests(unittest.TestCase):
             self.assertEqual(inp["branch"]["branchName"], "feat/signed")
             self.assertEqual(inp["fileChanges"]["additions"][0]["path"], "a.txt")
 
+    def test_worktree_hydrates_target_and_venv_symlinks_and_skips_submodules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            bare = td / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            anchor = td / "pokersim"
+            subprocess.run(["git", "clone", "-q", str(bare), str(anchor)], check=True)
+            subprocess.run(["git", "-C", str(anchor), "checkout", "-q", "-b", "development"], check=True)
+
+            (anchor / "AGENTS.md").write_text("# pokersim\n- **Check command:** `./scripts/check.sh`\n", encoding="utf-8")
+            (anchor / "scripts").mkdir()
+            (anchor / "scripts/check.sh").write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                "test -f target/wasm32-unknown-unknown/release/pokersim_wasm.wasm\n"
+                "test -f .venv/bin/pokerkit-marker\n"
+                "test -f subpkg/.venv/bin/sub-marker\n"
+                "test ! -e submod/.venv\n",
+                encoding="utf-8",
+            )
+            (anchor / "scripts/check.sh").chmod(0o755)
+            (anchor / "subpkg").mkdir()
+            (anchor / "subpkg/mod.py").write_text("x = 1\n", encoding="utf-8")
+            (anchor / "submod").mkdir()
+            (anchor / "submod/README.md").write_text("stub\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(anchor), "add", "."], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(anchor),
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "base",
+                ],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(anchor), "push", "-q", "-u", "origin", "development"], check=True)
+            head_sha = subprocess.check_output(["git", "-C", str(anchor), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(anchor), "push", "-q", "origin", f"{head_sha}:refs/pull/79/head"], check=True)
+
+            # Populate untracked local caches on anchor (+ simulated submodule .git marker)
+            wasm_out = anchor / "target" / "wasm32-unknown-unknown" / "release"
+            wasm_out.mkdir(parents=True)
+            (wasm_out / "pokersim_wasm.wasm").write_bytes(b"\0asm")
+            (anchor / ".venv" / "bin").mkdir(parents=True)
+            (anchor / ".venv" / "bin" / "pokerkit-marker").write_text("ok\n", encoding="utf-8")
+            (anchor / "subpkg" / ".venv" / "bin").mkdir(parents=True)
+            (anchor / "subpkg" / ".venv" / "bin" / "sub-marker").write_text("ok\n", encoding="utf-8")
+            (anchor / "submod" / ".git").write_text("gitdir: ../.git/modules/submod\n", encoding="utf-8")
+            (anchor / "submod" / ".venv").mkdir()
+
+            snap, policy = _build_snapshot_and_policy(
+                {
+                    "isOpen": True,
+                    "isDraft": False,
+                    "sameRepoOwner": True,
+                    "baseMatches": True,
+                    "notProtectedHead": True,
+                    "hasAuthorModel": True,
+                    "remediateEnabled": True,
+                    "lblReviewed": True,
+                    "lblReviewFailed": False,
+                    "lblRemediated": False,
+                    "lblRemediationFailed": False,
+                    "unanswered": 1,
+                    "answeredUnresolved": 0,
+                    "unaddressedOffDiff": 0,
+                    "trustedReviewPosted": True,
+                }
+            )
+            snap = cr.PrSnapshot(**{**snap.__dict__, "number": 79, "head_sha": head_sha})
+
+            with mock.patch.object(cr, "_repo_git_url", return_value=str(bare)):
+                with cr.prepare_remediation_workspace(
+                    79, snap, policy, local_repo=anchor, work_dir=td / "work"
+                ) as ws:
+                    self.assertTrue((ws.checkout / "target").is_symlink())
+                    self.assertTrue((ws.checkout / ".venv").is_symlink())
+                    self.assertTrue((ws.checkout / "subpkg" / ".venv").is_symlink())
+                    self.assertFalse((ws.checkout / "submod" / ".venv").exists())
+                    # Relative-path check (`target/...` + `.venv/...`) succeeds cleanly
+                    cr._run_authoritative_check(ws)
+                    # Injected symlinks do not appear as changed paths
+                    self.assertEqual(cr._worktree_changed_paths(ws.checkout, ws.injected_cache_links), ())
+                    # Unlinking removes symlinks without deleting anchor's real target/.venv artifacts!
+                    cr._unlink_injected_caches(ws.injected_cache_links, wt_root=ws.checkout)
+                    self.assertFalse((ws.checkout / "target").exists())
+                    self.assertTrue((wasm_out / "pokersim_wasm.wasm").is_file())
+                    self.assertTrue((anchor / ".venv" / "bin" / "pokerkit-marker").is_file())
+
     def test_install_systemd_uses_killmode_mixed_and_apparmor_safe_user_unit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "watch-repos.json"
