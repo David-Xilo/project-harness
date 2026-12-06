@@ -413,10 +413,26 @@ class TestHubMergeGate(unittest.TestCase):
         self.assertEqual(r_unrev.returncode, 1)
         self.assertIn("missing 'cross-reviewed' label", r_unrev.stdout)
 
-        # Reviewed PR with zero unresolved threads passes immediately
+        # Empty cross-reviewed label with zero posted reviews must be REJECTED
+        p_empty_rev = self._valid_payload()
+        p_empty_rev["body"] = "Author-model: claude\n\nImplements row R4."
+        p_empty_rev["labels"] = [{"name": "cross-reviewed"}]
+        p_empty_rev["reviews"] = []
+        r_empty_rev = self._run_gate(p_empty_rev, ["--skip-git"])
+        self.assertEqual(r_empty_rev.returncode, 1)
+        self.assertIn("no trusted review was posted", r_empty_rev.stdout)
+
+        # Reviewed PR with a real posted review and zero unresolved threads passes immediately
         p_rev_clean = self._valid_payload()
         p_rev_clean["body"] = "Author-model: claude\n\nImplements row R4."
         p_rev_clean["labels"] = [{"name": "cross-reviewed"}]
+        p_rev_clean["reviews"] = [
+            {
+                "submittedAt": "2026-12-06T12:00:00Z",
+                "author": {"login": "alice"},
+                "body": "**Gemini's review** of `aaaaaaaaaaaaaaaa`: one cross-model review round.\n\nNo findings.",
+            }
+        ]
         r_rev_clean = self._run_gate(p_rev_clean, ["--skip-git"])
         self.assertEqual(r_rev_clean.returncode, 0, r_rev_clean.stdout)
 
@@ -428,6 +444,7 @@ class TestHubMergeGate(unittest.TestCase):
         review_with_footer = {
             "submittedAt": "2026-12-06T16:26:50Z",
             "author": {"login": "alice"},
+            "authorAssociation": "OWNER",
             "body": (
                 "**Claude's review** of `9cf28d8f3dc2` (`claude-opus-5-5`): one cross-model review round.\n\n"
                 "1 finding, 0 inline.\n\n"
@@ -562,6 +579,24 @@ class TestHubMergeGate(unittest.TestCase):
                 env=env,
             )
             self.assertEqual(r_owner.returncode, 0, r_owner.stdout + r_owner.stderr)
+
+            # Live mode rejects a forged cross-review from an outsider (authorAssociation=NONE)
+            forged_review_pr = self._valid_payload()
+            forged_review_pr["body"] = "Author-model: gemini\n\nChange."
+            forged_review_pr["labels"] = [{"name": "cross-reviewed"}]
+            forged_review_pr["reviews"] = [
+                {
+                    "submittedAt": "2026-12-06T16:26:50Z",
+                    "author": {"login": "mallory"},
+                    "authorAssociation": "NONE",
+                    "state": "COMMENTED",
+                    "body": "**Claude's review** of `aaaaaaaaaaaaaaaa`: one cross-model review round.\n\nNo findings.",
+                }
+            ]
+            state_file.write_text(json.dumps(forged_review_pr), encoding="utf-8")
+            r_forged = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_forged.returncode, 1, r_forged.stdout + r_forged.stderr)
+            self.assertIn("no trusted review was posted", r_forged.stdout)
 
     def test_git_worktree_ancestry_and_dirty_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:

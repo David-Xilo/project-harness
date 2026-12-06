@@ -68,8 +68,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      pull-requests: read
-      issues: read
+      pull-requests: write
+      issues: write
       id-token: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -131,21 +131,39 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       issues: write
       pull-requests: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            __SCRIPT_PATH__
+            .github/cross-review.json
+          sparse-checkout-cone-mode: false
       - env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
           PR: ${{ needs.route.outputs.pr_number }}
+          REVIEWER: ${{ needs.route.outputs.reviewer }}
           CLAUDE_RESULT: ${{ needs.claude.result }}
           GEMINI_RESULT: ${{ needs.gemini.result }}
           GEMINI_OUTCOME: ${{ needs.gemini.outputs.outcome }}
           GEMINI_COMMENTED: ${{ needs.gemini.outputs.commented }}
         run: |
           if [ "$CLAUDE_RESULT" = "success" ] || { [ "$GEMINI_RESULT" = "success" ] && [ "$GEMINI_OUTCOME" = "reviewed" ]; }; then
-            gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=cross-reviewed"
-            gh api --method DELETE "repos/$REPO/issues/$PR/labels/cross-review-failed" >/dev/null 2>&1 || true
+            if python3 -I __SCRIPT_PATH__ verify-review "$PR" --reviewer "$REVIEWER" --repo "$REPO" --expected-owner "$REPO_OWNER"; then
+              gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=cross-reviewed"
+              gh api --method DELETE "repos/$REPO/issues/$PR/labels/cross-review-failed" >/dev/null 2>&1 || true
+            else
+              gh api "repos/$REPO/issues/$PR/comments" --method POST \
+                -f "body=Cross-model review job ($REVIEWER) finished without posting a review. Check the cross-review workflow run logs for details. Remove the \`cross-review-failed\` label to try once more."
+              gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=cross-review-failed"
+              exit 1
+            fi
           elif [ "$CLAUDE_RESULT" = "failure" ] || [ "$GEMINI_RESULT" = "failure" ]; then
             if [ "$CLAUDE_RESULT" = "failure" ]; then
               gh api "repos/$REPO/issues/$PR/comments" --method POST \

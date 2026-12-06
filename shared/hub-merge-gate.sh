@@ -333,8 +333,49 @@ if printf '%s\n' "$body" | awk '
   body_has_author_model=1
 fi
 
-if ((!allow_unreviewed)) && ((require_cross_review || body_has_author_model)) && ((!has_cross_reviewed)); then
-  reject "PR has not completed cross-model review (missing 'cross-reviewed' label)"
+if ((!allow_unreviewed)) && ((require_cross_review || body_has_author_model)); then
+  if ((!has_cross_reviewed)); then
+    reject "PR has not completed cross-model review (missing 'cross-reviewed' label)"
+  else
+    has_trusted_review="$(printf '%s' "$payload" | jq -r --arg expected_owner "$expected_owner" --argjson live_mode "$live_unresolved_checked" '
+      def is_cross_review_body:
+        startswith("**Gemini'\''s review** of") or startswith("**Claude'\''s review** of");
+      def is_bot_reviewer:
+        ((.author.login // "") | (. == "claude" or . == "claude[bot]" or . == "github-actions" or . == "github-actions[bot]"));
+      def is_trusted_review_author:
+        if is_bot_reviewer then
+          true
+        elif $expected_owner != "" then
+          (((.author.login // "") | ascii_downcase) == ($expected_owner | ascii_downcase))
+        elif $live_mode == 1 then
+          (((.authorAssociation // "") == "OWNER")
+           or ((.authorAssociation // "") == "MEMBER")
+           or ((.authorAssociation // "") == "COLLABORATOR"))
+        else
+          ((.authorAssociation // "") != "NONE")
+        end;
+      if (.trustedReviewPosted | type) == "boolean" then
+        .trustedReviewPosted
+      else
+        [
+          (.reviews // [])[]
+          | select(
+              ((.state // "") != "PENDING")
+              and (
+                (is_trusted_review_author and ((.body // "") | is_cross_review_body))
+                or (
+                  ((.author.login // "") | (. == "claude" or . == "claude[bot]"))
+                  and ((((.body // "") | length) > 0) or ((.state // "") | (. == "COMMENTED" or . == "CHANGES_REQUESTED" or . == "APPROVED")))
+                )
+              )
+            )
+        ] | length > 0
+      end
+    ')"
+    if [[ "$has_trusted_review" != "true" ]]; then
+      reject "PR carries 'cross-reviewed' label but no trusted review was posted"
+    fi
+  fi
 fi
 
 # Reject PR bodies that explicitly leave work or unrun checks to the operator.

@@ -31,10 +31,11 @@ RUN useradd --create-home --shell /bin/bash reviewer \
 WORKDIR /app
 COPY --chown=reviewer:reviewer shared/cross-review/crossreview.py /app/shared/cross-review/crossreview.py
 COPY --chown=reviewer:reviewer shared/cross-review/watch.py /app/shared/cross-review/watch.py
+COPY --chown=reviewer:reviewer desk/skills/cross-review/SKILL.md /app/desk/skills/cross-review/SKILL.md
 
 USER reviewer
 ENV CROSS_REVIEW_CONFIG=/config/watch-repos.json
 ENV CROSS_REVIEW_WORK_DIR=/work
-ENV CROSS_REVIEW_INTERVAL=60
+ENV CROSS_REVIEW_INTERVAL=20
 
 ENTRYPOINT ["python3", "-I", "/app/shared/cross-review/watch.py", "--daemon"]

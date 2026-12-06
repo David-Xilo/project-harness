@@ -31,6 +31,7 @@ gives.
 | Catch up on their recent work on a topic | `/desk:recall` |
 | Catch up on this chat since their last message | `/desk:recall this chat` |
 | Know what a small diff could break outside itself | `/desk:blast-radius` |
+| Run a read-only single-pass defect review of a PR or branch diff | `/desk:cross-review` |
 | Settle types and module shape before code | `/desk:architect` |
 | Get several attempts at one brief, merged into the best | `/desk:arena` |
 | Run parallel checks over slices, or race workers | `/desk:swarm` |

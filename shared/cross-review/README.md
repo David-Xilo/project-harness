@@ -1,7 +1,7 @@
 # Cross-Model Pull Request Review
 
-Zero-tool cross-model pull request verification in Python 3 (plus optional GitHub Actions)
-so every ready pull request gets one read-only review from the paired model family before
+Read-only cross-model pull request verification in Python 3 (plus optional GitHub Actions)
+so every ready pull request gets one thorough review from the paired model family before
 merging, backed by an exhaustive Lean 4 formal proof over all 4,096 protocol states.
 
 ## Lifecycle and monotone 2-label state machine
@@ -10,16 +10,23 @@ merging, backed by an exhaustive Lean 4 formal proof over all 4,096 protocol sta
    `Author-model: claude` or `Author-model: gemini`.
 2. **Stage 1 (`cross-reviewed` / `cross-review-failed`):** When the PR is opened ready or
    marked ready against the configured base branch (default `development`), [watch.py](watch.py)
-   (or `.github/workflows/cross-review.yml`) routes against live GitHub PR state, bundles
-   the PR metadata, repository rule files (`AGENTS.md`, `CLAUDE.md`, `extra_rule_files`),
-   unified diff, and changed text files directly from the GitHub API (zero git clones or
-   worktrees), and runs the paired reviewer (`claude` <-> `gemini`) in single-turn
-   zero-tool JSON-schema mode (`claude --tools ""`, `agy` with all tools explicitly denied
-   in `--settings`).
-3. **Zero-finding fast path:** When Stage 1 posts zero findings and zero unresolved review
+   routes against live GitHub PR state, prepares an ephemeral tokenless read-only shallow
+   checkout at the PR's head SHA (removing `.git` and any escaping symlinks), writes the
+   portable [cross-review skill](../../desk/skills/cross-review/SKILL.md), PR manifest,
+   and per-file `patches/*.patch` context (so large PRs and bulk lockfile/doc deletions never
+   hit bundle size limits), and runs a fresh paired reviewer session (`claude` <-> `gemini`)
+   in read-only JSON-schema mode (`claude --restricted --tools Read,Grep,Glob`, `agy --sandbox`
+   with all write/command/network tools denied and GitHub tokens stripped from its environment).
+   `crossreview.py` validates findings against diff hunks, posts inline comments, verifies
+   GitHub returned a real review ID, and only then applies `cross-reviewed`.
+3. **Review-existence invariant:** `cross-review/threads` and
+   [hub-merge-gate.sh](../hub-merge-gate.sh) NEVER pass on a `cross-reviewed` label with zero
+   trusted reviews posted since the last stop-label reset. Watch-mode repos must not also run
+   `.github/workflows/cross-review.yml` (detected automatically by `watch.py --doctor`).
+4. **Zero-finding fast path:** When Stage 1 posts zero findings and zero unresolved review
    threads remain, it applies `cross-reviewed` and sets `cross-review/threads` to `success`
    immediately.
-4. **Findings and author resolution:** When Stage 1 posts inline or off-diff findings, it
+5. **Findings and author resolution:** When Stage 1 posts inline or off-diff findings, it
    applies `cross-reviewed` and sets `cross-review/threads` to `failure`. The author (or
    operator) addresses each finding in a real checkout, replies inline, and runs:
    ```sh
@@ -32,16 +39,17 @@ merging, backed by an exhaustive Lean 4 formal proof over all 4,096 protocol sta
    GitHub Web UI), posting a PR comment containing `Off-diff-ack: <summary>` on its own
    unfenced line clears off-diff findings on the next thread-status sync. Both paths flip
    `cross-review/threads` to `success`.
-5. **Bounded termination (potential in `{0, 1}`):** Pushes never re-trigger review. Once
+6. **Bounded termination (potential in `{0, 1}`):** Pushes never re-trigger review. Once
    `cross-reviewed` or `cross-review-failed` is present, automatic planning always returns
    `skip`. Removing `cross-review-failed` (or `cross-reviewed`) as the repository owner is
    the explicit one-shot retry trigger.
 
-## Deployable watcher mode (zero files or git clones in target repos)
+## Deployable watcher mode (sole runner, zero workflow files in target repos)
 
-Run [watch.py](watch.py) from `project-harness` (on a laptop or server) to supervise many
-repositories and submodules with zero workflow files, zero self-hosted Actions runners,
-zero per-repo secrets, and zero local checkout or build-cache dependencies:
+Run [watch.py](watch.py) from `project-harness` (on a laptop or server) as the **sole**
+review runner across many repositories and submodules with zero workflow files, zero
+self-hosted Actions runners, zero per-repo secrets, and zero build-cache dependencies
+(ephemeral shallow read-only checkouts are deleted immediately after each review):
 
 1. Copy [watch.example.json](watch.example.json) to a gitignored config file (such as
    `local/watch-repos.json` locally, or `/etc/cross-review/repos.json` on a server).
@@ -61,9 +69,10 @@ zero per-repo secrets, and zero local checkout or build-cache dependencies:
    by `install-systemd.sh --user`) for zero-flag fleet status and version-matched thread/off-diff
    resolution across every repository.
 4. **Deploy on a laptop (`systemd --user`, zero `sudo`) or Linux server (`systemd --system`):**
-   installs `cross-review-watch.service` (`Type=simple`, `KillMode=mixed` non-blocking
-   daemon with per-provider `flock` slot pools and round-robin repo fairness) plus an
-   independent `cross-review-threads.timer` (30s thread-status sync):
+   installs `cross-review-watch.service` (`Type=simple`, `KillMode=mixed`, `Restart=always`,
+   `StartLimitIntervalSec=0`, 20s poll interval with per-provider `flock` slot pools and
+   round-robin repo fairness) plus an independent `cross-review-threads.timer` (20s
+   thread-status sync):
    ```sh
    ./shared/cross-review/deploy/install-systemd.sh --config /abs/path/to/watch-repos.json --user
    # Or on a cloud Linux VM:
@@ -71,7 +80,7 @@ zero per-repo secrets, and zero local checkout or build-cache dependencies:
      --config /etc/cross-review/repos.json --env-file /etc/cross-review/env --system
    ```
 
-## Optional per-repository GitHub Actions install
+## Optional per-repository GitHub Actions install (use only on repos NOT watched by `watch.py`)
 
 ```sh
 cd /path/to/project-harness
@@ -81,9 +90,12 @@ cd /path/to/project-harness
   --create-labels
 ```
 
-In GitHub Actions, `.github/workflows/cross-review.yml` reads `.github/cross-review.json`
-and optional `.github/cross-review-prompt.md` from the trusted base-branch checkout
-(`--config-dir tool`), never from the untrusted PR branch.
+Do not combine `.github/workflows/cross-review.yml` with `watch.py` on the same repository;
+`watch.py --doctor` fails when a watched repo also triggers `cross-review.yml`. In GitHub
+Actions, `.github/workflows/cross-review.yml` reads `.github/cross-review.json` and optional
+`.github/cross-review-prompt.md` from the trusted base-branch checkout (`--config-dir tool`),
+grants write permission to post reviews, and runs `crossreview.py verify-review` in the
+`label` job so `cross-reviewed` is never applied unless a trusted review actually landed.
 
 ## Merge-safety layers and Lean 4 formal verification
 
