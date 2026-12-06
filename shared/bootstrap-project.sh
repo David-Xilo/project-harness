@@ -20,7 +20,7 @@
 #   --gemini-model <id>            Override Gemini reviewer model (env: CROSS_REVIEW_GEMINI_MODEL)
 #   --cross-review-prompt <file>   Copy/check project-specific .github/cross-review-prompt.md (env: CROSS_REVIEW_PROMPT)
 #   --extra-rule-file <relpath>    Extra repo rule file listed in cross-review.json (repeatable; env: CROSS_REVIEW_EXTRA_RULE_FILES)
-#   --create-labels                Create cross-review and remediation GitHub labels (env: CREATE_LABELS=1)
+#   --create-labels                Create cross-review GitHub labels (env: CREATE_LABELS=1)
 #   --init-agents                  Scaffold starter AGENTS.md (+ CLAUDE.md pointer) when AGENTS.md is missing
 #   --claude-pointer | --no-claude-pointer   Ensure 1-line CLAUDE.md -> @AGENTS.md when AGENTS.md exists (default: 1)
 #   --install-skills               Run project-harness install.sh --link account desk before bootstrapping
@@ -385,7 +385,7 @@ Shared working rules: \`$working_rules_path\`.
 - **Check:** \`$check_line\`.
 - **Parallelism & queue caps:** Keep written paths disjoint across parallel streams and list written paths on a \`Locks:\` line in each PR body; pause new waves when 3 or more open PRs wait on the operator.
 - **Git & PR rules:** Branch from \`$base\`, open pull requests against \`$base\`, write plain commit subjects with no \`Co-Authored-By:\` or session attribution trailers, and never force-push or rewrite published history.
-- **Cross-model PR review:** Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in every PR body. On repositories watched by \`watch.py\`, stop once the ready PR is opened (the watcher runs one cross-model review and one automated author remediation pass); otherwise answer every finding once, resolve addressed threads (\`python3 -I scripts/crossreview.py resolve-threads <PR>\`), and stop for the operator to merge.
+- **Cross-model PR review:** Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in every PR body. Wait for \`cross-reviewed\`; when review threads are opened, answer each finding once, resolve addressed threads (\`python3 -I scripts/crossreview.py resolve-threads <PR>\`, adding \`--ack-off-diff "<summary>"\` for off-diff findings), and stop for the operator to merge.
 - **Operator scripts:** Put multi-command, setup, or \`sudo\` steps for the operator in gitignored \`.operator/YYYY-MM-DD-<slug>.sh\` at the main checkout root (or the superproject's main checkout for a submodule, splitting root commands into \`-sudo.sh\`); commit reusable project tools in \`$sdir/\`.
 - **Scratch files:** Put throwaway scripts, logs, and fixtures in \`.scratch/<task>/\` at the repository root and delete them once work is pushed.
 EOF
@@ -465,7 +465,7 @@ verify_github_state() {
   local labels_out
   if labels_out="$(gh label list --repo "$slug" --limit 100 --json name --jq '.[].name' 2>/dev/null)"; then
     local lbl
-    for lbl in cross-reviewed cross-review-failed cross-remediated cross-remediation-failed; do
+    for lbl in cross-reviewed cross-review-failed; do
       if grep -qx "$lbl" <<<"$labels_out"; then
         echo "ok       github label '$lbl' on $slug"
       else
@@ -578,8 +578,6 @@ bootstrap_one_repo() {
         if [[ -n "$slug" ]]; then
           gh label create cross-reviewed --repo "$slug" --color "0E8A16" --description "One cross-model PR review completed" --force
           gh label create cross-review-failed --repo "$slug" --color "D93F0B" --description "Automated cross-model PR review failed; remove label to retry once" --force
-          gh label create cross-remediated --repo "$slug" --color "1D76DB" --description "One automated author remediation pass completed" --force
-          gh label create cross-remediation-failed --repo "$slug" --color "B60205" --description "Automated author remediation escalated; remove label to retry once" --force
         fi
       fi
     fi

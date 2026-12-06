@@ -47,16 +47,15 @@ module that cannot be read (an empty submodule folder) gets one line.
 3. **Open pull requests.** Query open PRs in the root repository and each module
    repository (`gh pr list --state open --json number,title,url,headRefName,baseRefName,isDraft,reviewDecision,labels,statusCheckRollup`
    and unresolved review thread counts when `gh` is available). Keep PRs waiting on the
-   operator: ready PRs to review or merge (`cross-remediated` or zero unresolved threads),
-   or PRs escalated with `cross-review-failed`, `cross-remediation-failed`, or remaining
-   human review threads. When `cross-review-status` (or `shared/cross-review/watch.py --status --json`)
-   is available, run it once to read daemon health, active `in_flight` jobs (stage, phase,
-   and elapsed time), and queued or escalated PRs across watched repositories. On
-   repositories watched by `watch.py`, treat unreviewed ready PRs and `cross-reviewed` PRs
-   without `cross-remediated` or `cross-remediation-failed` as in-flight automation
-   (`review pending`, `remediating (<phase>, <elapsed>)`) rather than due-now operator
-   items unless `watch.py` is stopped or stalled. If `git` or `gh` checks cannot run in the
-   current sandbox, note the skipped live checks in one line at the top of the reply.
+   operator or author: ready PRs to review or merge (`cross-reviewed` with zero unresolved
+   threads), or PRs blocked on `cross-review-failed` or unresolved review threads. When
+   `cross-review-status` (or `shared/cross-review/watch.py --status --json`) is available,
+   run it once to read daemon health, active `in_flight` reviews (phase and elapsed time),
+   and queued, blocked, or ready PRs across watched repositories. On repositories watched
+   by `watch.py`, treat unreviewed ready PRs as in-flight automation (`review pending`,
+   `reviewing (<phase>, <elapsed>)`) rather than due-now operator items unless `watch.py`
+   is stopped or stalled. If `git` or `gh` checks cannot run in the current sandbox, note
+   the skipped live checks in one line at the top of the reply.
 4. **Subagents and sessions.** Check active or recent subagents and parallel sessions in
    this conversation or exposed by your harness, plus `git worktree list` branches that
    match open rows or PR `headRefName` values. When surveying several module repositories
@@ -87,8 +86,8 @@ when no subagent or parallel session is involved anywhere in the report).
   waiting on review or merge), `decision` (a question or gate acceptance), `step` (a
   console, account, file, or playtest action), or `others` (waiting on someone else).
 - `When / State`: due, date, or condition from the source, or for a PR its gate state
-  (`ready`, `threads unresolved`, `checks failing`, `review pending`, `remediating`,
-  `cross-review-failed`, `cross-remediation-failed`).
+  (`ready`, `threads unresolved`, `checks failing`, `review pending`, `reviewing`,
+  `cross-review-failed`).
 - `Agent`: clickable link to the subagent or session using your harness's native
   conversation link format, else its session identifier and worktree branch, or `-` for
   rows without one.
@@ -122,8 +121,7 @@ write "see the entry".
 - One block per waiting PR: a clickable markdown link (`#<n> <title>`, with repository name
   when in a module), head branch, subagent or session link when produced by or waiting on
   one, one sentence on what it changes, and its gate state (`CI` checks, lifecycle labels
-  such as `cross-reviewed`, `cross-remediated`, `cross-review-failed`, or
-  `cross-remediation-failed`, and unresolved review threads).
+  such as `cross-reviewed` or `cross-review-failed`, and unresolved review threads).
 - Give what the operator needs to do (merge, review a protected path, inspect an escalation
   note, or unblock a failed check), a `sh` block starting with `cd` for the exact `gh pr`
   command, and a "Done when" line.

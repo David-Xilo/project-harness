@@ -11,7 +11,7 @@
 #   --config <path>          Absolute path to watch-repos.json (required unless --uninstall)
 #   --work-dir <path>        Ephemeral checkout/lock/status dir (default: ~/.cache/project-harness-cross-review or /var/cache/cross-review)
 #   --env-file <path>        Optional systemd EnvironmentFile (for GH_TOKEN / model tokens on servers)
-#   --interval <sec>         Review/remediation discovery cadence in seconds (default: 60)
+#   --interval <sec>         Review discovery cadence in seconds (default: 60)
 #   --thread-interval <sec>  Independent thread-status sync cadence in seconds (default: 30)
 #   --mode <daemon|timer>    Run watch.py as a continuous non-blocking daemon (default) or oneshot timer
 #   --user                   Install as user systemd units in ~/.config/systemd/user (default)
@@ -127,7 +127,7 @@ fi
 if [[ "$run_mode" == "daemon" ]]; then
   service_content="$(cat <<EOF
 [Unit]
-Description=Cross-model PR review & remediation watcher daemon (project-harness)
+Description=Cross-model PR review watcher daemon (project-harness)
 After=network-online.target
 Wants=network-online.target
 
@@ -152,7 +152,7 @@ EOF
 else
   service_content="$(cat <<EOF
 [Unit]
-Description=Cross-model PR review & remediation watcher (project-harness)
+Description=Cross-model PR review watcher (project-harness)
 After=network-online.target
 Wants=network-online.target
 
@@ -168,7 +168,7 @@ EOF
 )"
   timer_content="$(cat <<EOF
 [Unit]
-Description=Run cross-model PR review & remediation watcher every ${interval}s
+Description=Run cross-model PR review watcher every ${interval}s
 
 [Timer]
 OnBootSec=30s

@@ -11,22 +11,16 @@ private def ccNat : CountClass → Nat
 private def workerStr : WorkerState → String
   | .idle => "idle"
   | .reviewing => "reviewing"
-  | .remediating => "remediating"
 
 private def actionStr : PlannedAction → String
   | .skip => "skip"
+  | .healReviewed => "heal_reviewed"
   | .review => "review"
-  | .fastFinish true => "fast_finish_resolve"
-  | .fastFinish false => "fast_finish_clean"
-  | .remediate => "remediate"
 
 private def dispatchStr : DaemonDispatch → String
   | .inFlightSkip => "in_flight_skip"
   | .idleSkip => "idle_skip"
   | .dispatchReview => "dispatch_review"
-  | .dispatchFastFinish true => "dispatch_fast_resolve"
-  | .dispatchFastFinish false => "dispatch_fast_clean"
-  | .dispatchRemediate => "dispatch_remediate"
 
 private def gateStr : GateStatus → String
   | .pendingReview => "pending_review"
@@ -51,13 +45,9 @@ private def renderVector (s : PrState) : String :=
     s!"\"baseMatches\":{bJson s.baseMatches}," ++
     s!"\"notProtectedHead\":{bJson s.notProtectedHead}," ++
     s!"\"hasAuthorModel\":{bJson s.hasAuthorModel}," ++
-    s!"\"remediateEnabled\":{bJson s.remediateEnabled}," ++
     s!"\"lblReviewed\":{bJson s.lblReviewed}," ++
     s!"\"lblReviewFailed\":{bJson s.lblReviewFailed}," ++
-    s!"\"lblRemediated\":{bJson s.lblRemediated}," ++
-    s!"\"lblRemediationFailed\":{bJson s.lblRemediationFailed}," ++
-    s!"\"unanswered\":{ccNat s.unanswered}," ++
-    s!"\"answeredUnresolved\":{ccNat s.answeredUnresolved}," ++
+    s!"\"unresolvedThreads\":{ccNat s.unresolvedThreads}," ++
     s!"\"unaddressedOffDiff\":{ccNat s.unaddressedOffDiff}," ++
     s!"\"trustedReviewPosted\":{bJson s.trustedReviewPosted}," ++
     s!"\"worker\":\"{workerStr s.worker}\"," ++
@@ -74,47 +64,28 @@ private def renderVector (s : PrState) : String :=
 def main (args : List String) : IO Unit := do
   let bools := [false, true]
   let counts := [CountClass.zero, CountClass.pos]
-  let workers := [WorkerState.idle, WorkerState.reviewing, WorkerState.remediating]
+  let workers := [WorkerState.idle, WorkerState.reviewing]
   let mut rows : Array String := #[]
-  -- 1. Exhaustive sweep over all cross-review lifecycle combinations on valid open PRs (2^7 * 2^3 * 3 = 3,072 states)
-  for ham in bools do
-    for re in bools do
-      for lrev in bools do
-        for lrf in bools do
-          for lrem in bools do
-            for lremf in bools do
-              for trp in bools do
-                for u in counts do
-                  for a in counts do
-                    for o in counts do
-                      for w in workers do
-                        rows := rows.push (renderVector {
-                          isOpen := true, isDraft := false, sameRepoOwner := true,
-                          baseMatches := true, notProtectedHead := true,
-                          hasAuthorModel := ham, remediateEnabled := re,
-                          lblReviewed := lrev, lblReviewFailed := lrf,
-                          lblRemediated := lrem, lblRemediationFailed := lremf,
-                          unanswered := u, answeredUnresolved := a, unaddressedOffDiff := o,
-                          trustedReviewPosted := trp, worker := w
-                        })
-  -- 2. Boundary guard sweep over closed, draft, fork/stranger, wrong-base, and protected-head PRs
   for io in bools do
     for idr in bools do
       for sro in bools do
         for bm in bools do
           for nph in bools do
-            if !(io && !idr && sro && bm && nph) then
+            for ham in bools do
               for lrev in bools do
-                for u in counts do
-                  rows := rows.push (renderVector {
-                    isOpen := io, isDraft := idr, sameRepoOwner := sro,
-                    baseMatches := bm, notProtectedHead := nph,
-                    hasAuthorModel := true, remediateEnabled := true,
-                    lblReviewed := lrev, lblReviewFailed := false,
-                    lblRemediated := false, lblRemediationFailed := false,
-                    unanswered := u, answeredUnresolved := .zero, unaddressedOffDiff := .zero,
-                    trustedReviewPosted := false, worker := .idle
-                  })
+                for lrf in bools do
+                  for trp in bools do
+                    for u in counts do
+                      for o in counts do
+                        for w in workers do
+                          rows := rows.push (renderVector {
+                            isOpen := io, isDraft := idr, sameRepoOwner := sro,
+                            baseMatches := bm, notProtectedHead := nph,
+                            hasAuthorModel := ham,
+                            lblReviewed := lrev, lblReviewFailed := lrf,
+                            unresolvedThreads := u, unaddressedOffDiff := o,
+                            trustedReviewPosted := trp, worker := w
+                          })
   let payload := "[\n  " ++ String.intercalate ",\n  " rows.toList ++ "\n]\n"
   match args with
   | outPath :: _ => IO.FS.writeFile outPath payload
