@@ -7,7 +7,8 @@
 # Usage:
 #   hub-merge-gate.sh [--pr-json <file>] [--repo-dir <dir>] [--base <branch>]
 #                     [--max-lines <N>] [--allow-path <glob>]... [--deny-path <glob>]...
-#                     [--require-cross-review] [--allow-unreviewed] [--skip-git] [<pr-number>]
+#                     [--expected-owner <login>] [--require-cross-review] [--allow-unreviewed]
+#                     [--skip-git] [<pr-number>]
 #
 # Exit 0 on PASS (prints "PASS <headRefOid>"), exit 1 on REJECT (prints reasons),
 # exit 2 on usage or missing tool error.
@@ -28,6 +29,7 @@ max_lines=400
 skip_git=0
 require_cross_review=0
 allow_unreviewed=0
+expected_owner=""
 allow_paths=()
 deny_paths=()
 pr_number=""
@@ -62,6 +64,11 @@ while [[ $# -gt 0 ]]; do
     --deny-path)
       [[ $# -ge 2 ]] || usage
       deny_paths+=("$2")
+      shift 2
+      ;;
+    --expected-owner)
+      [[ $# -ge 2 ]] || usage
+      expected_owner="$2"
       shift 2
       ;;
     --require-cross-review)
@@ -233,11 +240,50 @@ else
 fi
 
 # Reject PRs with unaddressed off-diff cross-review findings or failing cross-review/threads status.
-off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r '
+off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r --arg expected_owner "$expected_owner" --argjson live_mode "$live_unresolved_checked" '
+  def is_cross_review_body:
+    startswith("**Gemini'\''s review** of") or startswith("**Claude'\''s review** of");
+  def unfenced_lines:
+    split("\n")
+    | reduce .[] as $line ({fence: null, flen: 0, out: []};
+        . as $st |
+        if $st.fence != null then
+          ($line | gsub("^[ \t\r]+|[ \t\r]+$"; "")) as $s |
+          if (($s | length) >= $st.flen) and ($s | test("^" + $st.fence + "+$")) then
+            .fence = null | .flen = 0
+          else . end
+        elif ($line | test("^[ \t]*(`{3,}|~{3,})")) then
+          ($line | capture("^[ \t]*(?<m>`{3,}|~{3,})(?<info>.*)$")) as $c |
+          if ($c.m[0:1] == "`") and ($c.info | contains("`")) then
+            .out += [$line]
+          else
+            .fence = $c.m[0:1] | .flen = ($c.m | length)
+          end
+        else
+          .out += [$line]
+        end
+      )
+    | .out;
+  def is_off_diff_ack:
+    unfenced_lines
+    | any(
+        ((gsub("(`+)(?:(?!\\1).)*?\\1"; "") | contains("<!-- cross-remediated-summary -->")))
+        or ((gsub("^[ \t\r]+|[ \t\r]+$"; "")) | test("^([-*+][ \t]+)?[*_]*Off-diff-ack[*_]*[ \t]*:[*_ \t]*[^ \t\r*_]"; "i"))
+      );
+  def is_trusted_ack_author:
+    if $expected_owner != "" then
+      (((.author.login // "") | ascii_downcase) == ($expected_owner | ascii_downcase))
+    elif $live_mode == 1 then
+      (((.authorAssociation // "") == "OWNER")
+       or ((.authorAssociation // "") == "MEMBER")
+       or ((.authorAssociation // "") == "COLLABORATOR"))
+    else
+      true
+    end;
   def ack_ts:
     [
-      ((.comments // [])[] | select((.body // "") | contains("<!-- cross-remediated-summary -->")) | (.createdAt // "")),
-      ((.reviews // [])[] | select((.body // "") | contains("<!-- cross-remediated-summary -->")) | (.submittedAt // ""))
+      ((.comments // [])[] | select(is_trusted_ack_author and ((.body // "") | is_off_diff_ack)) | (.createdAt // "")),
+      ((.reviews // [])[] | select(is_trusted_ack_author and (((.body // "") | is_cross_review_body) | not) and ((.body // "") | is_off_diff_ack)) | (.submittedAt // ""))
     ] | max // "";
   if (.unaddressedOffDiffFindings | type) == "number" and .unaddressedOffDiffFindings > 0 then
     "PR has \(.unaddressedOffDiffFindings) unaddressed off-diff review finding(s)"
@@ -248,7 +294,7 @@ off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r '
     if ([
       (.reviews // [])[]
       | select(
-          (((.body // "") | startswith("**Gemini'\''s review** of")) or ((.body // "") | startswith("**Claude'\''s review** of")))
+          ((.body // "") | is_cross_review_body)
           and ((.body // "") | contains("Not on a line of the diff:"))
           and ($ack == "" or (.submittedAt // "") > $ack)
         )

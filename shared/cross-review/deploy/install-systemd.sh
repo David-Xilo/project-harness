@@ -68,11 +68,13 @@ unit_name="cross-review-watch"
 threads_unit_name="cross-review-threads"
 if [[ "$scope" == "user" ]]; then
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
   ctl=(systemctl --user)
   default_work="${XDG_CACHE_HOME:-$HOME/.cache}/project-harness-cross-review"
   wanted_by="default.target"
 else
   unit_dir="/etc/systemd/system"
+  bin_dir=""
   ctl=(systemctl)
   default_work="/var/cache/cross-review"
   wanted_by="multi-user.target"
@@ -84,14 +86,50 @@ timer_path="$unit_dir/$unit_name.timer"
 threads_service_path="$unit_dir/$threads_unit_name.service"
 threads_timer_path="$unit_dir/$threads_unit_name.timer"
 
+link_helper_bins() {
+  [[ -n "$bin_dir" ]] || return 0
+  mkdir -p "$bin_dir"
+  local helper src dst
+  for helper in cross-review-status cross-review-resolve; do
+    src="$harness_root/shared/cross-review/bin/$helper"
+    dst="$bin_dir/$helper"
+    if [[ -e "$dst" && ! -L "$dst" ]]; then
+      echo "kept     $dst (not a symlink; remove manually to link $src)" >&2
+      continue
+    fi
+    ln -sfn "$src" "$dst"
+    echo "linked   $dst -> $src"
+  done
+}
+
+unlink_helper_bins() {
+  [[ -n "$bin_dir" ]] || return 0
+  local helper src dst cur
+  for helper in cross-review-status cross-review-resolve; do
+    src="$harness_root/shared/cross-review/bin/$helper"
+    dst="$bin_dir/$helper"
+    if [[ -L "$dst" ]]; then
+      cur="$(readlink "$dst" 2>/dev/null || true)"
+      if [[ "$cur" == "$src" ]]; then
+        rm -f "$dst"
+        echo "unlinked $dst"
+      fi
+    fi
+  done
+}
+
 if ((uninstall)); then
   if ((dry_run)); then
     echo "dry-run  would disable/stop $unit_name.{service,timer} and $threads_unit_name.timer and remove unit files"
+    if [[ -n "$bin_dir" ]]; then
+      echo "dry-run  would unlink cross-review-status and cross-review-resolve in $bin_dir"
+    fi
     exit 0
   fi
   "${ctl[@]}" disable --now "$unit_name.service" "$unit_name.timer" "$threads_unit_name.timer" 2>/dev/null || true
   rm -f "$service_path" "$timer_path" "$threads_service_path" "$threads_timer_path"
   "${ctl[@]}" daemon-reload
+  unlink_helper_bins
   echo "removed  $unit_name.{service,timer} and $threads_unit_name.{service,timer} ($scope)"
   exit 0
 fi
@@ -225,6 +263,11 @@ if ((dry_run)); then
   printf '%s\n' "$threads_service_content"
   echo "=== $threads_timer_path ==="
   printf '%s\n' "$threads_timer_content"
+  if [[ -n "$bin_dir" ]]; then
+    echo "=== helper symlinks ($bin_dir) ==="
+    echo "cross-review-status -> $harness_root/shared/cross-review/bin/cross-review-status"
+    echo "cross-review-resolve -> $harness_root/shared/cross-review/bin/cross-review-resolve"
+  fi
   exit 0
 fi
 
@@ -251,6 +294,7 @@ else
   echo "enabled  $unit_name.timer ($scope, every ${interval}s)"
 fi
 echo "enabled  $threads_unit_name.timer ($scope, every ${thread_interval}s)"
+link_helper_bins
 if [[ "$scope" == "user" ]]; then
   echo "logs     journalctl --user -u $unit_name.service -u $threads_unit_name.service -f"
 else

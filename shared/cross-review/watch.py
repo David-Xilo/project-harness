@@ -426,6 +426,7 @@ def sync_open_pr_thread_statuses(
                 base=target.base,
                 dry_run=dry_run,
                 active_phase_desc=active_desc,
+                expected_owner=cfg.owner,
             )
             if changed:
                 prefix = "would set" if dry_run else "set"
@@ -757,7 +758,7 @@ def _execute_review_item(
     finally:
         if need_status_recovery:
             try:
-                cr.sync_thread_status(pr_num, repo_slug=target.repo, base=target.base)
+                cr.sync_thread_status(pr_num, repo_slug=target.repo, base=target.base, expected_owner=cfg.owner)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1527,6 +1528,14 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
                 _add(f"{default_bin}_cli", "ok", f"{resolved} supports {', '.join(req_flags)}")
         except (OSError, subprocess.TimeoutExpired) as exc:
             _add(f"{default_bin}_cli", "fail", f"{resolved} --help failed: {exc}")
+
+    missing_helpers = [h for h in ("cross-review-status", "cross-review-resolve") if not shutil.which(h)]
+    if missing_helpers:
+        bin_dir = HERE / "bin"
+        cmds = " && ".join(f"ln -sfn {bin_dir / h} ~/.local/bin/{h}" for h in missing_helpers)
+        _add("helper_bins", "warn", f"not on PATH: {', '.join(missing_helpers)} ({cmds})")
+    else:
+        _add("helper_bins", "ok", "cross-review-status and cross-review-resolve on PATH")
 
     ok = not any(c["status"] == "fail" for c in checks)
     return {"ok": ok, "timestamp": _now_iso(), "checks": checks}

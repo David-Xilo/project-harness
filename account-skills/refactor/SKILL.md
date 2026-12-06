@@ -87,8 +87,9 @@ stop. Reply with the ranking.
    review, the before and after table, each move in plain words (what moved where and
    why), the guards, the plan rows written, what was reverted and why. If automated
    cross-model review posts findings, answer each once (fix or reply), resolve addressed
-   threads (`python3 -I scripts/crossreview.py resolve-threads <PR>`), and stop for the
-   operator. Where the project leaves the merge to the operator, add it where the project
+   threads (`cross-review-resolve <PR>` or `python3 -I scripts/crossreview.py resolve-threads <PR>`,
+   adding `--ack-off-diff "<summary>"` or commenting `Off-diff-ack: <summary>` on its own line
+   for off-diff findings), and stop for the operator. Where the project leaves the merge to the operator, add it where the project
    lists their steps. Reply with the numbers that moved, the commits, the PR and the plan
    rows.
 

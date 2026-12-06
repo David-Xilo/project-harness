@@ -31,6 +31,7 @@ VECTORS_PATH = LEAN_DIR / "spec-vectors.json"
 HUB_GATE_SH = ROOT / "shared" / "hub-merge-gate.sh"
 INSTALL_SYSTEMD_SH = ROOT / "shared" / "cross-review" / "deploy" / "install-systemd.sh"
 STATUS_BIN_SH = ROOT / "shared" / "cross-review" / "bin" / "cross-review-status"
+RESOLVE_BIN_SH = ROOT / "shared" / "cross-review" / "bin" / "cross-review-resolve"
 
 
 def _load_mod(name: str, path: Path):
@@ -501,6 +502,8 @@ class FormalConformanceTests(unittest.TestCase):
             self.assertIn("TimeoutStopSec=1500", user_out)
             self.assertNotIn("PrivateTmp=true", user_out)
             self.assertNotIn("NoNewPrivileges=true", user_out)
+            self.assertIn("cross-review-status ->", user_out)
+            self.assertIn("cross-review-resolve ->", user_out)
 
             sys_out = subprocess.run(
                 ["bash", str(INSTALL_SYSTEMD_SH), "--config", str(cfg), "--system", "--dry-run"],
@@ -564,6 +567,20 @@ class FormalConformanceTests(unittest.TestCase):
             self.assertEqual(len(parsed["recent_results"]), 1)
             self.assertEqual(parsed["recent_results"][0]["pr"], 7)
 
+            # Verify symlinked cross-review-resolve wrapper delegates to crossreview.py resolve-threads
+            link_dir = tmp_path / "links"
+            link_dir.mkdir()
+            resolve_link = link_dir / "cross-review-resolve"
+            resolve_link.symlink_to(RESOLVE_BIN_SH)
+            res_usage = subprocess.run(
+                [str(resolve_link)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_usage.returncode, 2)
+            self.assertIn("resolve-threads", res_usage.stderr)
+
             fake_bin = tmp_path / "bin"
             fake_bin.mkdir()
             for tool, flags in (
@@ -576,7 +593,7 @@ class FormalConformanceTests(unittest.TestCase):
                 script.chmod(0o755)
             with mock.patch.dict(
                 os.environ,
-                {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}", "GH": str(fake_bin / "gh")},
+                {"PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin", "GH": str(fake_bin / "gh")},
             ):
                 cfg_obj = watch.load_watch_config(cfg_file)
                 doc = watch.run_doctor(cfg_obj, work_dir, offline=True)
@@ -584,6 +601,18 @@ class FormalConformanceTests(unittest.TestCase):
                 self.assertEqual(by_name["gh_cli"]["status"], "ok")
                 self.assertEqual(by_name["claude_cli"]["status"], "ok")
                 self.assertEqual(by_name["agy_cli"]["status"], "ok")
+                self.assertEqual(by_name["helper_bins"]["status"], "warn")
+                self.assertIn("cross-review-resolve", by_name["helper_bins"]["detail"])
+
+            (fake_bin / "cross-review-status").symlink_to(STATUS_BIN_SH)
+            (fake_bin / "cross-review-resolve").symlink_to(RESOLVE_BIN_SH)
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin", "GH": str(fake_bin / "gh")},
+            ):
+                doc_ok = watch.run_doctor(watch.load_watch_config(cfg_file), work_dir, offline=True)
+                by_name_ok = {c["name"]: c for c in doc_ok["checks"]}
+                self.assertEqual(by_name_ok["helper_bins"]["status"], "ok")
 
 
 if __name__ == "__main__":

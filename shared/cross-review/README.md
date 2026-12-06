@@ -23,11 +23,15 @@ merging, backed by an exhaustive Lean 4 formal proof over all 4,096 protocol sta
    applies `cross-reviewed` and sets `cross-review/threads` to `failure`. The author (or
    operator) addresses each finding in a real checkout, replies inline, and runs:
    ```sh
-   python3 -I scripts/crossreview.py resolve-threads <PR>
+   cross-review-resolve <PR>
    # Or when acknowledging off-diff findings:
-   python3 -I scripts/crossreview.py resolve-threads <PR> --ack-off-diff "Fixed in <sha>"
+   cross-review-resolve <PR> --ack-off-diff "Fixed in <sha>"
    ```
-   which resolves addressed threads and flips `cross-review/threads` to `success`.
+   (or `python3 -I scripts/crossreview.py resolve-threads <PR> ...` in repositories that commit
+   the script). When no local script is installed (zero-file repos, cloud containers, or the
+   GitHub Web UI), posting a PR comment containing `Off-diff-ack: <summary>` on its own
+   unfenced line clears off-diff findings on the next thread-status sync. Both paths flip
+   `cross-review/threads` to `success`.
 5. **Bounded termination (potential in `{0, 1}`):** Pushes never re-trigger review. Once
    `cross-reviewed` or `cross-review-failed` is present, automatic planning always returns
    `skip`. Removing `cross-review-failed` (or `cross-reviewed`) as the repository owner is
@@ -52,8 +56,10 @@ zero per-repo secrets, and zero local checkout or build-cache dependencies:
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --dry-run
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --once
    ```
-   Symlink [bin/cross-review-status](bin/cross-review-status) to `~/.local/bin/cross-review-status`
-   for a zero-flag terminal dashboard (`cross-review-status` or `cross-review-status --json`).
+   Symlink [bin/cross-review-status](bin/cross-review-status) and
+   [bin/cross-review-resolve](bin/cross-review-resolve) to `~/.local/bin/` (done automatically
+   by `install-systemd.sh --user`) for zero-flag fleet status and version-matched thread/off-diff
+   resolution across every repository.
 4. **Deploy on a laptop (`systemd --user`, zero `sudo`) or Linux server (`systemd --system`):**
    installs `cross-review-watch.service` (`Type=simple`, `KillMode=mixed` non-blocking
    daemon with per-provider `flock` slot pools and round-robin repo fairness) plus an
