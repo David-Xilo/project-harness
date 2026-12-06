@@ -41,6 +41,11 @@ FAILED = "cross-review-failed"
 STOP_LABELS = (LABEL, FAILED)
 OFF_DIFF_ACK_MARKER = "<!-- cross-remediated-summary -->"
 REMEDIATION_SUMMARY_MARKER = OFF_DIFF_ACK_MARKER
+OFF_DIFF_ACK_LINE = re.compile(
+    r"^(?:[-*+]\s+)?[*_]*Off-diff-ack[*_]*\s*:[*_\s]*([^\s*_].*)$",
+    re.IGNORECASE,
+)
+_INLINE_CODE_SPAN_RE = re.compile(r"(`+)(?:(?!\1).)*?\1")
 PROTECTED_HEAD_REFS = frozenset({"main", "master", "development", "production"})
 _OFF_DIFF_ITEM_RE = re.compile(r"^- `[^`]+` \*\*(?:high|medium|low)\*\*:\s*")
 _REVIEW_FOOTER_MARKER = "\n\nThe author answers each finding once"
@@ -950,17 +955,29 @@ def review_payload(
     if outside:
         body += ["", "Not on a line of the diff:", *outside]
     resolve_target = str(pr_number) if pr_number is not None else "<PR>"
-    resolve_cmd = (
-        f'python3 -I scripts/crossreview.py resolve-threads {resolve_target} --ack-off-diff "<summary>"'
-        if outside
-        else f"python3 -I scripts/crossreview.py resolve-threads {resolve_target}"
-    )
-    body += [
-        "",
-        "The author answers each finding once, with a fix or a reply, resolves each addressed "
-        f"review thread (`{resolve_cmd}`), "
-        "then stops for the operator to review and merge.",
-    ]
+    if outside:
+        resolve_hint = (
+            f'`cross-review-resolve {resolve_target} --ack-off-diff "<summary>"`, '
+            f'`python3 -I scripts/crossreview.py resolve-threads {resolve_target} --ack-off-diff "<summary>"`, '
+            "or a PR comment with `Off-diff-ack: <summary>` on its own line"
+        )
+        body += [
+            "",
+            "The author answers each finding once, with a fix or a reply, resolves each addressed "
+            f"review thread and acknowledges off-diff findings ({resolve_hint}), "
+            "then stops for the operator to review and merge.",
+        ]
+    else:
+        resolve_hint = (
+            f"`cross-review-resolve {resolve_target}` or "
+            f"`python3 -I scripts/crossreview.py resolve-threads {resolve_target}`"
+        )
+        body += [
+            "",
+            "The author answers each finding once, with a fix or a reply, resolves each addressed "
+            f"review thread ({resolve_hint}), "
+            "then stops for the operator to review and merge.",
+        ]
     payload: dict = {"commit_id": head_sha, "event": "COMMENT", "body": "\n".join(body)}
     if comments:
         payload["comments"] = comments
@@ -2011,7 +2028,8 @@ def _desired_gate_status(
     if unaddressed_off_diff > 0:
         return (
             "failure",
-            f"{unaddressed_off_diff} unaddressed off-diff review finding{'s' if unaddressed_off_diff != 1 else ''}",
+            f"{unaddressed_off_diff} unaddressed off-diff finding{'s' if unaddressed_off_diff != 1 else ''} "
+            "(comment 'Off-diff-ack: <summary>' or run cross-review-resolve --ack-off-diff)",
         )
     return "success", "All review threads resolved"
 
@@ -2205,7 +2223,7 @@ def resolve_threads(
     if unaddressed_od > 0 and not ack_note and not thread_ids:
         print(
             f"#{number}: {unaddressed_od} unaddressed off-diff review finding(s) remain; "
-            'pass --ack-off-diff "<summary>" once addressed',
+            'pass --ack-off-diff "<summary>" (or comment "Off-diff-ack: <summary>" on its own line) once addressed',
             file=sys.stderr,
         )
         return 1
@@ -2214,6 +2232,22 @@ def resolve_threads(
     elif not resolved and not thread_ids and not ack_note:
         print(f"#{number}: 0 threads resolved")
     return 0
+
+
+def _is_cross_review_body(body: str) -> bool:
+    return any(body.startswith(mark) for mark in REVIEW_MARKS.values())
+
+
+def _is_off_diff_ack_body(body: str, *, is_review: bool = False) -> bool:
+    """True when `body` explicitly acknowledges off-diff findings outside fenced/inline code."""
+    if is_review and _is_cross_review_body(body):
+        return False
+    for line in _unfenced_lines(body):
+        if OFF_DIFF_ACK_MARKER in _INLINE_CODE_SPAN_RE.sub("", line):
+            return True
+        if OFF_DIFF_ACK_LINE.match(line.strip()):
+            return True
+    return False
 
 
 def _is_trusted_cross_review_opener(
@@ -2229,7 +2263,7 @@ def _is_trusted_cross_review_opener(
     if expected_owner and opener.lower() == expected_owner.strip().lower():
         rev = comment_node.get("pullRequestReview") or {}
         rev_body = str(rev.get("body") or "")
-        return any(rev_body.startswith(mark) for mark in REVIEW_MARKS.values())
+        return _is_cross_review_body(rev_body)
     return False
 
 
@@ -2244,7 +2278,7 @@ def _extract_off_diff_findings(
     summary_timestamps = [
         str(c.get("createdAt") or "")
         for c in issue_comments
-        if OFF_DIFF_ACK_MARKER in str(c.get("body") or "")
+        if _is_off_diff_ack_body(str(c.get("body") or ""), is_review=False)
         and (
             not owner_lc
             or (((c.get("author") or {}).get("login") or "").strip().lower() == owner_lc)
@@ -2252,7 +2286,7 @@ def _extract_off_diff_findings(
     ] + [
         str(r.get("submittedAt") or "")
         for r in reviews
-        if OFF_DIFF_ACK_MARKER in str(r.get("body") or "")
+        if _is_off_diff_ack_body(str(r.get("body") or ""), is_review=True)
         and (
             not owner_lc
             or (((r.get("author") or {}).get("login") or "").strip().lower() == owner_lc)
@@ -2268,7 +2302,7 @@ def _extract_off_diff_findings(
         if not is_trusted:
             continue
         r_body = str(rev.get("body") or "")
-        if not any(r_body.startswith(mark) for mark in REVIEW_MARKS.values()):
+        if not _is_cross_review_body(r_body):
             continue
         submitted = str(rev.get("submittedAt") or "")
         if submitted <= since_ts or (latest_summary_ts and submitted <= latest_summary_ts):

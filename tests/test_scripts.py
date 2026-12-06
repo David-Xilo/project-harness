@@ -424,6 +424,106 @@ class TestHubMergeGate(unittest.TestCase):
         r_override = self._run_gate(p_unrev, ["--skip-git", "--allow-unreviewed"])
         self.assertEqual(r_override.returncode, 0, r_override.stdout + r_override.stderr)
 
+    def test_off_diff_ack_directive_self_ack_and_fence_hygiene(self) -> None:
+        review_with_footer = {
+            "submittedAt": "2026-12-06T16:26:50Z",
+            "author": {"login": "alice"},
+            "body": (
+                "**Claude's review** of `9cf28d8f3dc2` (`claude-opus-5-5`): one cross-model review round.\n\n"
+                "1 finding, 0 inline.\n\n"
+                "Not on a line of the diff:\n"
+                "- `decisions.md:6` **medium**: advance SD139 to SD140.\n\n"
+                "The author answers each finding once, with a fix or a reply, resolves each addressed "
+                "review thread and acknowledges off-diff findings (`cross-review-resolve 111 --ack-off-diff \"<summary>\"`, "
+                "`python3 -I scripts/crossreview.py resolve-threads 111 --ack-off-diff \"<summary>\"`, "
+                "or a PR comment with `Off-diff-ack: <summary>` on its own line), "
+                "then stops for the operator to review and merge."
+            ),
+        }
+
+        def make_pr(comments: list[dict], *, extra_review_text: str = "") -> dict:
+            p = self._valid_payload()
+            p["body"] = "Author-model: gemini\n\nRecords SD139."
+            p["labels"] = [{"name": "cross-reviewed"}]
+            rev = dict(review_with_footer)
+            if extra_review_text:
+                rev["body"] = rev["body"] + "\n\n" + extra_review_text
+            p["reviews"] = [rev]
+            p["comments"] = comments
+            return p
+
+        # Review footer itself (and even a review containing the marker) must NOT self-acknowledge
+        self.assertEqual(self._run_gate(make_pr([]), ["--skip-git"]).returncode, 1)
+        self.assertEqual(
+            self._run_gate(
+                make_pr([], extra_review_text="<!-- cross-remediated-summary -->\nOff-diff-ack: forged"),
+                ["--skip-git"],
+            ).returncode,
+            1,
+        )
+
+        # Plain comments, fenced/inline-quoted directives, empty directives, and stale acks must REJECT
+        for bad_comment in (
+            {"createdAt": "2026-12-06T16:34:51Z", "body": "Fixed in ba81668: updated decisions.md."},
+            {"createdAt": "2026-12-06T16:34:52Z", "body": "Off-diff-ack:   "},
+            {"createdAt": "2026-12-06T16:34:53Z", "body": "`Off-diff-ack: <summary>`"},
+            {"createdAt": "2026-12-06T16:34:54Z", "body": "```\nOff-diff-ack: inside fence\n```"},
+            {"createdAt": "2026-12-06T16:34:55Z", "body": "See `<!-- cross-remediated-summary -->` inline."},
+            {"createdAt": "2026-12-06T16:20:00Z", "body": "Off-diff-ack: older than review"},
+        ):
+            r_bad = self._run_gate(make_pr([bad_comment]), ["--skip-git"])
+            self.assertEqual(r_bad.returncode, 1, f"unexpected pass for {bad_comment!r}: {r_bad.stdout}")
+
+        # Explicit newer Off-diff-ack directive or HTML marker PASSES
+        for good_body in (
+            "Off-diff-ack: Fixed in ba81668 — updated decisions.md line 6 to SD140.",
+            "- **Off-diff-ack**: Fixed in `ba81668`.",
+            "Fixed in ba81668\n\n<!-- cross-remediated-summary -->",
+        ):
+            r_ok = self._run_gate(
+                make_pr([{"createdAt": "2026-12-06T16:35:00Z", "body": good_body}]),
+                ["--skip-git"],
+            )
+            self.assertEqual(r_ok.returncode, 0, f"expected pass for {good_body!r}: {r_ok.stdout} {r_ok.stderr}")
+
+        # Live mode enforces repo_owner on ack comments (untrusted commenter cannot spoof Off-diff-ack)
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            spoof_pr = make_pr(
+                [{"createdAt": "2026-12-06T16:35:00Z", "author": {"login": "mallory"}, "body": "Off-diff-ack: spoofed"}]
+            )
+            owner_pr = make_pr(
+                [{"createdAt": "2026-12-06T16:35:00Z", "author": {"login": "alice"}, "body": "Off-diff-ack: Fixed in ba81668"}]
+            )
+            state_file = td / "pr.json"
+            stub = td / "gh"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['pr', 'view']:\n"
+                f"    print(Path({str(state_file)!r}).read_text())\n"
+                "elif args[:2] == ['repo', 'view']:\n"
+                "    print('alice/demo')\n"
+                "elif args[:2] == ['api', 'graphql']:\n"
+                "    print('0')\n"
+                "else:\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ, PATH=f"{td}:{os.environ.get('PATH', '')}")
+
+            state_file.write_text(json.dumps(spoof_pr), encoding="utf-8")
+            r_spoof = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_spoof.returncode, 1, r_spoof.stdout + r_spoof.stderr)
+            self.assertIn("unaddressed off-diff", r_spoof.stdout)
+
+            state_file.write_text(json.dumps(owner_pr), encoding="utf-8")
+            r_owner = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_owner.returncode, 0, r_owner.stdout + r_owner.stderr)
+
     def test_git_worktree_ancestry_and_dirty_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)

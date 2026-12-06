@@ -93,14 +93,10 @@ done
 live_unresolved_checked=0
 live_unresolved_count=0
 live_unresolved_error=0
+live_repo_owner=""
 
 query_live_unresolved_threads() {
-  local nwo owner name raw
-  if [[ -n "$repo_dir" ]]; then
-    nwo="$(cd "$repo_dir" && gh repo view --json nameWithOwner --jq '.nameWithOwner')" || return 1
-  else
-    nwo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner')" || return 1
-  fi
+  local nwo="$1" owner name raw
   [[ "$nwo" == */* ]] || return 1
   owner="${nwo%%/*}"
   name="${nwo#*/}"
@@ -123,17 +119,22 @@ else
   command -v gh >/dev/null 2>&1 || { echo "error: gh is required without --pr-json" >&2; exit 2; }
   if [[ -n "$repo_dir" ]]; then
     payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
+    live_nwo="$(cd "$repo_dir" && gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || true)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(cd "$repo_dir" && gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   else
     payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
+    live_nwo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || true)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   fi
+  if [[ "$live_nwo" == */* ]]; then
+    live_repo_owner="${live_nwo%%/*}"
+  fi
   live_unresolved_checked=1
-  if ! live_unresolved_count="$(query_live_unresolved_threads 2>/dev/null)"; then
+  if ! live_unresolved_count="$(query_live_unresolved_threads "$live_nwo" 2>/dev/null)"; then
     live_unresolved_error=1
   fi
 fi
@@ -233,11 +234,46 @@ else
 fi
 
 # Reject PRs with unaddressed off-diff cross-review findings or failing cross-review/threads status.
-off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r '
+off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r --arg repo_owner "$live_repo_owner" '
+  def is_cross_review_body:
+    startswith("**Gemini'\''s review** of") or startswith("**Claude'\''s review** of");
+  def unfenced_lines:
+    split("\n")
+    | reduce .[] as $line ({fence: null, flen: 0, out: []};
+        . as $st |
+        if $st.fence != null then
+          ($line | gsub("^[ \t\r]+|[ \t\r]+$"; "")) as $s |
+          if (($s | length) >= $st.flen) and ($s | test("^" + $st.fence + "+$")) then
+            .fence = null | .flen = 0
+          else . end
+        elif ($line | test("^[ \t]*(`{3,}|~{3,})")) then
+          ($line | capture("^[ \t]*(?<m>`{3,}|~{3,})(?<info>.*)$")) as $c |
+          if ($c.m[0:1] == "`") and ($c.info | contains("`")) then
+            .out += [$line]
+          else
+            .fence = $c.m[0:1] | .flen = ($c.m | length)
+          end
+        else
+          .out += [$line]
+        end
+      )
+    | .out;
+  def is_off_diff_ack:
+    unfenced_lines
+    | any(
+        ((gsub("(`+)(?:(?!\\1).)*?\\1"; "") | contains("<!-- cross-remediated-summary -->")))
+        or ((gsub("^[ \t\r]+|[ \t\r]+$"; "")) | test("^([-*+][ \t]+)?[*_]*Off-diff-ack[*_]*[ \t]*:[*_ \t]*[^ \t\r*_]"; "i"))
+      );
+  def is_trusted_ack_author:
+    if $repo_owner == "" then
+      true
+    else
+      (((.author.login // "") | ascii_downcase) == ($repo_owner | ascii_downcase))
+    end;
   def ack_ts:
     [
-      ((.comments // [])[] | select((.body // "") | contains("<!-- cross-remediated-summary -->")) | (.createdAt // "")),
-      ((.reviews // [])[] | select((.body // "") | contains("<!-- cross-remediated-summary -->")) | (.submittedAt // ""))
+      ((.comments // [])[] | select(is_trusted_ack_author and ((.body // "") | is_off_diff_ack)) | (.createdAt // "")),
+      ((.reviews // [])[] | select(is_trusted_ack_author and (((.body // "") | is_cross_review_body) | not) and ((.body // "") | is_off_diff_ack)) | (.submittedAt // ""))
     ] | max // "";
   if (.unaddressedOffDiffFindings | type) == "number" and .unaddressedOffDiffFindings > 0 then
     "PR has \(.unaddressedOffDiffFindings) unaddressed off-diff review finding(s)"
@@ -248,7 +284,7 @@ off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r '
     if ([
       (.reviews // [])[]
       | select(
-          (((.body // "") | startswith("**Gemini'\''s review** of")) or ((.body // "") | startswith("**Claude'\''s review** of")))
+          ((.body // "") | is_cross_review_body)
           and ((.body // "") | contains("Not on a line of the diff:"))
           and ($ack == "" or (.submittedAt // "") > $ack)
         )

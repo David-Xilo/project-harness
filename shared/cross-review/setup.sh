@@ -213,6 +213,7 @@ Next one-time repository checks:
 4. Add to AGENTS.md:
    - Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in PR bodies.
    - Wait for \`cross-reviewed\`; when review threads are opened, address each finding in a
-     checkout, run \`python3 -I scripts/crossreview.py resolve-threads <PR>\` (adding
-     \`--ack-off-diff "<summary>"\` for off-diff findings), and stop for the operator to merge.
+     checkout, run \`cross-review-resolve <PR>\` (or \`python3 -I scripts/crossreview.py resolve-threads <PR>\`,
+     adding \`--ack-off-diff "<summary>"\` or commenting \`Off-diff-ack: <summary>\` on its own line
+     for off-diff findings), and stop for the operator to merge.
 EOF

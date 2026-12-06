@@ -153,7 +153,12 @@ class TestDiffParsingAndOutput(unittest.TestCase):
         self.assertEqual(len(payload["comments"]), 1)
         self.assertEqual(payload["comments"][0]["line"], 11)
         self.assertIn("Not on a line of the diff:", payload["body"])
+        self.assertIn('cross-review-resolve 7 --ack-off-diff "<summary>"', payload["body"])
         self.assertIn('resolve-threads 7 --ack-off-diff "<summary>"', payload["body"])
+        self.assertIn("`Off-diff-ack: <summary>`", payload["body"])
+        self.assertNotIn(cr.OFF_DIFF_ACK_MARKER, payload["body"])
+        self.assertFalse(cr._is_off_diff_ack_body(payload["body"], is_review=True))
+        self.assertFalse(cr._is_off_diff_ack_body(payload["body"], is_review=False))
 
     def test_parse_agy_output_rejects_error_status(self) -> None:
         with self.assertRaises(cr.ReviewError):
@@ -259,6 +264,61 @@ class TestPostingIdempotencyAndThreads(unittest.TestCase):
             self.assertEqual(resolved_ids, ["T_ANSWERED"])
             self.assertEqual(len(issue_comments), 1)
             self.assertIn(cr.OFF_DIFF_ACK_MARKER, issue_comments[0])
+
+    def test_off_diff_ack_directive_fences_self_ack_and_untrusted_authors(self) -> None:
+        ans = {
+            "summary": "One off-diff defect.",
+            "findings": [{"path": "decisions.md", "line": 6, "severity": "medium", "body": "Advance SD139 to SD140."}],
+        }
+        payload = cr.review_payload(ans, "", "a" * 40, inline=True, model="claude-opus-5-5", pr_number=111, reviewer="claude")
+        review_node = {
+            "id": "PRR_1",
+            "author": {"login": "alice"},
+            "submittedAt": "2026-12-06T16:26:50Z",
+            "body": payload["body"],
+        }
+
+        # Review footer itself must never self-acknowledge (nor a cross-review containing the HTML marker)
+        self.assertEqual(len(cr._extract_off_diff_findings([review_node], [], expected_owner="alice", since_ts="")), 1)
+        poisoned_review = dict(review_node, body=review_node["body"] + f"\n\n{cr.OFF_DIFF_ACK_MARKER}\nOff-diff-ack: forged")
+        self.assertEqual(len(cr._extract_off_diff_findings([poisoned_review], [], expected_owner="alice", since_ts="")), 1)
+
+        # Plain comment, empty directive, fenced/backtick-quoted directives, stale acks, and non-owner comments must NOT clear
+        non_clearing_comments = [
+            {"author": {"login": "alice"}, "createdAt": "2026-12-06T16:34:51Z", "body": "Fixed in ba81668: updated decisions.md."},
+            {"author": {"login": "alice"}, "createdAt": "2026-12-06T16:34:52Z", "body": "Off-diff-ack:   "},
+            {"author": {"login": "alice"}, "createdAt": "2026-12-06T16:34:53Z", "body": "Off-diff-ack: **"},
+            {"author": {"login": "alice"}, "createdAt": "2026-12-06T16:34:54Z", "body": "`Off-diff-ack: <summary>`"},
+            {"author": {"login": "alice"}, "createdAt": "2026-12-06T16:34:55Z", "body": "```md\nOff-diff-ack: inside fence\n```"},
+            {"author": {"login": "alice"}, "createdAt": "2026-12-06T16:34:56Z", "body": f"Mentions `{cr.OFF_DIFF_ACK_MARKER}` inline"},
+            {"author": {"login": "mallory"}, "createdAt": "2026-12-06T16:34:57Z", "body": "Off-diff-ack: spoofed by outsider"},
+            {"author": {"login": "alice"}, "createdAt": "2026-12-06T16:20:00Z", "body": "Off-diff-ack: older than review"},
+        ]
+        self.assertEqual(
+            len(cr._extract_off_diff_findings([review_node], non_clearing_comments, expected_owner="alice", since_ts="")),
+            1,
+        )
+
+        # Actionable failure status description stays within GitHub's 140-char limit
+        st, desc = cr._desired_gate_status(
+            0,
+            {"labels": frozenset({cr.LABEL}), "body": "Author-model: gemini", "baseRefName": "development", "unaddressed_off_diff": 1},
+            base="development",
+        )
+        self.assertEqual(st, "failure")
+        self.assertLessEqual(len(desc), 140)
+        self.assertIn("Off-diff-ack:", desc)
+        self.assertIn("cross-review-resolve", desc)
+
+        # Explicit owner Off-diff-ack directive (plain or bulleted/emphasized) clears off-diff findings
+        for ack_body in (
+            "Off-diff-ack: Fixed in ba81668 — updated decisions.md line 6 to SD140.",
+            "- **Off-diff-ack**: Fixed in `ba81668`.",
+            f"Fixed in ba81668\n\n{cr.OFF_DIFF_ACK_MARKER}",
+        ):
+            ack_comment = {"author": {"login": "alice"}, "createdAt": "2026-12-06T16:35:00Z", "body": ack_body}
+            remaining = cr._extract_off_diff_findings([review_node], [ack_comment], expected_owner="alice", since_ts="")
+            self.assertEqual(remaining, (), f"expected ack to clear off-diff finding: {ack_body!r}")
 
 
 class TestSetupScript(unittest.TestCase):

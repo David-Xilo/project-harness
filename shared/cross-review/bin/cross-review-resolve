@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Resolve addressed PR review threads and acknowledge off-diff findings using project-harness.
+# Usage: cross-review-resolve PR_NUMBER [THREAD_ID ...] [--repo OWNER/REPO] [--expected-owner LOGIN] [--ack-off-diff NOTE] [--dry-run]
+set -euo pipefail
+
+src="${BASH_SOURCE[0]}"
+while [[ -L "$src" ]]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+bin_dir="$(cd -P "$(dirname "$src")" && pwd)"
+harness_root="$(cd -P "$bin_dir/../../.." && pwd)"
+crossreview_py="$harness_root/shared/cross-review/crossreview.py"
+
+exec python3 -I "$crossreview_py" resolve-threads "$@"

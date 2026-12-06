@@ -1528,6 +1528,14 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
         except (OSError, subprocess.TimeoutExpired) as exc:
             _add(f"{default_bin}_cli", "fail", f"{resolved} --help failed: {exc}")
 
+    missing_helpers = [h for h in ("cross-review-status", "cross-review-resolve") if not shutil.which(h)]
+    if missing_helpers:
+        bin_dir = HERE / "bin"
+        cmds = " && ".join(f"ln -sfn {bin_dir / h} ~/.local/bin/{h}" for h in missing_helpers)
+        _add("helper_bins", "warn", f"not on PATH: {', '.join(missing_helpers)} ({cmds})")
+    else:
+        _add("helper_bins", "ok", "cross-review-status and cross-review-resolve on PATH")
+
     ok = not any(c["status"] == "fail" for c in checks)
     return {"ok": ok, "timestamp": _now_iso(), "checks": checks}
 
