@@ -486,14 +486,39 @@ class TestHubMergeGate(unittest.TestCase):
             )
             self.assertEqual(r_ok.returncode, 0, f"expected pass for {good_body!r}: {r_ok.stdout} {r_ok.stderr}")
 
-        # Live mode enforces repo_owner on ack comments (untrusted commenter cannot spoof Off-diff-ack)
+        # Live mode enforces trusted authorAssociation (so org members work while outsiders fail),
+        # and --expected-owner enforces a specific login.
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)
             spoof_pr = make_pr(
-                [{"createdAt": "2026-12-06T16:35:00Z", "author": {"login": "mallory"}, "body": "Off-diff-ack: spoofed"}]
+                [
+                    {
+                        "createdAt": "2026-12-06T16:35:00Z",
+                        "author": {"login": "mallory"},
+                        "authorAssociation": "NONE",
+                        "body": "Off-diff-ack: spoofed",
+                    }
+                ]
+            )
+            org_member_pr = make_pr(
+                [
+                    {
+                        "createdAt": "2026-12-06T16:35:00Z",
+                        "author": {"login": "bob"},
+                        "authorAssociation": "MEMBER",
+                        "body": "Off-diff-ack: Fixed in ba81668",
+                    }
+                ]
             )
             owner_pr = make_pr(
-                [{"createdAt": "2026-12-06T16:35:00Z", "author": {"login": "alice"}, "body": "Off-diff-ack: Fixed in ba81668"}]
+                [
+                    {
+                        "createdAt": "2026-12-06T16:35:00Z",
+                        "author": {"login": "alice"},
+                        "authorAssociation": "OWNER",
+                        "body": "Off-diff-ack: Fixed in ba81668",
+                    }
+                ]
             )
             state_file = td / "pr.json"
             stub = td / "gh"
@@ -505,7 +530,7 @@ class TestHubMergeGate(unittest.TestCase):
                 "if args[:2] == ['pr', 'view']:\n"
                 f"    print(Path({str(state_file)!r}).read_text())\n"
                 "elif args[:2] == ['repo', 'view']:\n"
-                "    print('alice/demo')\n"
+                "    print('acme-org/demo')\n"
                 "elif args[:2] == ['api', 'graphql']:\n"
                 "    print('0')\n"
                 "else:\n"
@@ -520,8 +545,22 @@ class TestHubMergeGate(unittest.TestCase):
             self.assertEqual(r_spoof.returncode, 1, r_spoof.stdout + r_spoof.stderr)
             self.assertIn("unaddressed off-diff", r_spoof.stdout)
 
+            state_file.write_text(json.dumps(org_member_pr), encoding="utf-8")
+            r_org = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_org.returncode, 0, r_org.stdout + r_org.stderr)
+
+            r_wrong_owner = run(
+                ["bash", self.script, "--base", "development", "--expected-owner", "alice", "--skip-git", "111"],
+                env=env,
+            )
+            self.assertEqual(r_wrong_owner.returncode, 1, r_wrong_owner.stdout + r_wrong_owner.stderr)
+            self.assertIn("unaddressed off-diff", r_wrong_owner.stdout)
+
             state_file.write_text(json.dumps(owner_pr), encoding="utf-8")
-            r_owner = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            r_owner = run(
+                ["bash", self.script, "--base", "development", "--expected-owner", "alice", "--skip-git", "111"],
+                env=env,
+            )
             self.assertEqual(r_owner.returncode, 0, r_owner.stdout + r_owner.stderr)
 
     def test_git_worktree_ancestry_and_dirty_checks(self) -> None:

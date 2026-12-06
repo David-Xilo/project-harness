@@ -1723,7 +1723,9 @@ def review_pr(
                     if apply_labels:
                         apply_stop_label(number, repo_slug=rslug, success=True)
                         try:
-                            sync_thread_status(number, repo_slug=rslug, base=target_base)
+                            sync_thread_status(
+                                number, repo_slug=rslug, base=target_base, expected_owner=expected_owner
+                            )
                         except Exception:  # noqa: BLE001
                             pass
                     _write_output("outcome", "reviewed")
@@ -1795,7 +1797,9 @@ def review_pr(
                 if apply_labels:
                     apply_stop_label(number, repo_slug=rslug, success=True)
                     try:
-                        sync_thread_status(number, repo_slug=rslug, base=target_base)
+                        sync_thread_status(
+                            number, repo_slug=rslug, base=target_base, expected_owner=expected_owner
+                        )
                     except Exception:  # noqa: BLE001
                         pass
                 _write_output("outcome", "reviewed")
@@ -1811,7 +1815,9 @@ def review_pr(
             if apply_labels:
                 apply_stop_label(number, repo_slug=rslug, success=True)
                 try:
-                    sync_thread_status(number, repo_slug=rslug, base=target_base)
+                    sync_thread_status(
+                        number, repo_slug=rslug, base=target_base, expected_owner=expected_owner
+                    )
                 except Exception as st_err:  # noqa: BLE001
                     print(
                         f"#{number}: failed to sync {THREAD_STATUS_CONTEXT} status: {st_err!r}",
@@ -1832,7 +1838,9 @@ def review_pr(
             if apply_labels and rslug:
                 try:
                     apply_stop_label(number, repo_slug=rslug, success=False)
-                    sync_thread_status(number, repo_slug=rslug, base=target_base)
+                    sync_thread_status(
+                        number, repo_slug=rslug, base=target_base, expected_owner=expected_owner
+                    )
                 except Exception as lbl_err:  # noqa: BLE001
                     print(f"#{number}: failed to apply {FAILED} label: {lbl_err!r}", file=sys.stderr)
         print(f"#{number}: {e}: {e.detail}", file=sys.stderr)
@@ -1849,7 +1857,9 @@ def review_pr(
             if apply_labels and rslug:
                 try:
                     apply_stop_label(number, repo_slug=rslug, success=False)
-                    sync_thread_status(number, repo_slug=rslug, base=target_base)
+                    sync_thread_status(
+                        number, repo_slug=rslug, base=target_base, expected_owner=expected_owner
+                    )
                 except Exception as lbl_err:  # noqa: BLE001
                     print(f"#{number}: failed to apply {FAILED} label: {lbl_err!r}", file=sys.stderr)
         print(f"#{number}: review failed: {e!r} {detail}", file=sys.stderr)
@@ -1885,9 +1895,10 @@ def thread_has_reply(thread: dict, *, expected_owner: str | None = None) -> bool
 
 
 def _review_threads_full_state(
-    number: int, *, repo_slug: str | None = None
+    number: int, *, repo_slug: str | None = None, expected_owner: str | None = None
 ) -> tuple[list[dict], str, tuple[str, str] | None, dict[str, Any]]:
     owner, name = (repo_slug or repo()).split("/", 1)
+    effective_owner = expected_owner if expected_owner is not None else owner
     threads: list[dict] = []
     head_sha = ""
     live_status: tuple[str, str] | None = None
@@ -1925,7 +1936,7 @@ def _review_threads_full_state(
             off_diff = _extract_off_diff_findings(
                 revs_raw,
                 coms_raw,
-                expected_owner=owner,
+                expected_owner=effective_owner,
                 since_ts=last_unlabeled,
             )
             pr_meta = {
@@ -2041,10 +2052,13 @@ def sync_thread_status(
     base: str | None = None,
     dry_run: bool = False,
     active_phase_desc: str | None = None,
+    expected_owner: str | None = None,
 ) -> tuple[str, str, int, bool]:
     """Sync `cross-review/threads` status (`pending` pre-review/active, `failure` on blockers, `success` when clean)."""
     rslug = repo_slug or repo()
-    threads, head_sha, live_status, pr_meta = _review_threads_full_state(number, repo_slug=rslug)
+    threads, head_sha, live_status, pr_meta = _review_threads_full_state(
+        number, repo_slug=rslug, expected_owner=expected_owner
+    )
     unresolved = sum(1 for t in threads if not t.get("isResolved"))
     if not head_sha:
         return "skipped", "", unresolved, False
@@ -2145,7 +2159,9 @@ def resolve_threads(
 ) -> int:
     """Resolve addressed PR review threads on GitHub (never resolves unanswered comments)."""
     rslug = repo_slug or repo()
-    threads, head_sha, live_status, pr_meta = _review_threads_full_state(number, repo_slug=rslug)
+    threads, head_sha, live_status, pr_meta = _review_threads_full_state(
+        number, repo_slug=rslug, expected_owner=expected_owner
+    )
     if expected_owner:
         _hydrate_paginated_thread_comments(threads)
     by_id = {t["id"]: t for t in threads}
@@ -2209,7 +2225,7 @@ def resolve_threads(
             minimize_stale_failure_comments(number, repo_slug=rslug, expected_owner=expected_owner)
         try:
             if resolved or ack_note:
-                sync_thread_status(number, repo_slug=rslug)
+                sync_thread_status(number, repo_slug=rslug, expected_owner=expected_owner)
             else:
                 expected_state, expected_desc = _desired_gate_status(remaining_unresolved, pr_meta)
                 if live_status != (expected_state, expected_desc):

@@ -7,7 +7,8 @@
 # Usage:
 #   hub-merge-gate.sh [--pr-json <file>] [--repo-dir <dir>] [--base <branch>]
 #                     [--max-lines <N>] [--allow-path <glob>]... [--deny-path <glob>]...
-#                     [--require-cross-review] [--allow-unreviewed] [--skip-git] [<pr-number>]
+#                     [--expected-owner <login>] [--require-cross-review] [--allow-unreviewed]
+#                     [--skip-git] [<pr-number>]
 #
 # Exit 0 on PASS (prints "PASS <headRefOid>"), exit 1 on REJECT (prints reasons),
 # exit 2 on usage or missing tool error.
@@ -28,6 +29,7 @@ max_lines=400
 skip_git=0
 require_cross_review=0
 allow_unreviewed=0
+expected_owner=""
 allow_paths=()
 deny_paths=()
 pr_number=""
@@ -64,6 +66,11 @@ while [[ $# -gt 0 ]]; do
       deny_paths+=("$2")
       shift 2
       ;;
+    --expected-owner)
+      [[ $# -ge 2 ]] || usage
+      expected_owner="$2"
+      shift 2
+      ;;
     --require-cross-review)
       require_cross_review=1
       shift
@@ -93,10 +100,14 @@ done
 live_unresolved_checked=0
 live_unresolved_count=0
 live_unresolved_error=0
-live_repo_owner=""
 
 query_live_unresolved_threads() {
-  local nwo="$1" owner name raw
+  local nwo owner name raw
+  if [[ -n "$repo_dir" ]]; then
+    nwo="$(cd "$repo_dir" && gh repo view --json nameWithOwner --jq '.nameWithOwner')" || return 1
+  else
+    nwo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner')" || return 1
+  fi
   [[ "$nwo" == */* ]] || return 1
   owner="${nwo%%/*}"
   name="${nwo#*/}"
@@ -119,22 +130,17 @@ else
   command -v gh >/dev/null 2>&1 || { echo "error: gh is required without --pr-json" >&2; exit 2; }
   if [[ -n "$repo_dir" ]]; then
     payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
-    live_nwo="$(cd "$repo_dir" && gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || true)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(cd "$repo_dir" && gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   else
     payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
-    live_nwo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>/dev/null || true)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   fi
-  if [[ "$live_nwo" == */* ]]; then
-    live_repo_owner="${live_nwo%%/*}"
-  fi
   live_unresolved_checked=1
-  if ! live_unresolved_count="$(query_live_unresolved_threads "$live_nwo" 2>/dev/null)"; then
+  if ! live_unresolved_count="$(query_live_unresolved_threads 2>/dev/null)"; then
     live_unresolved_error=1
   fi
 fi
@@ -234,7 +240,7 @@ else
 fi
 
 # Reject PRs with unaddressed off-diff cross-review findings or failing cross-review/threads status.
-off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r --arg repo_owner "$live_repo_owner" '
+off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r --arg expected_owner "$expected_owner" --argjson live_mode "$live_unresolved_checked" '
   def is_cross_review_body:
     startswith("**Gemini'\''s review** of") or startswith("**Claude'\''s review** of");
   def unfenced_lines:
@@ -265,10 +271,14 @@ off_diff_or_gate_failure="$(printf '%s' "$payload" | jq -r --arg repo_owner "$li
         or ((gsub("^[ \t\r]+|[ \t\r]+$"; "")) | test("^([-*+][ \t]+)?[*_]*Off-diff-ack[*_]*[ \t]*:[*_ \t]*[^ \t\r*_]"; "i"))
       );
   def is_trusted_ack_author:
-    if $repo_owner == "" then
-      true
+    if $expected_owner != "" then
+      (((.author.login // "") | ascii_downcase) == ($expected_owner | ascii_downcase))
+    elif $live_mode == 1 then
+      (((.authorAssociation // "") == "OWNER")
+       or ((.authorAssociation // "") == "MEMBER")
+       or ((.authorAssociation // "") == "COLLABORATOR"))
     else
-      (((.author.login // "") | ascii_downcase) == ($repo_owner | ascii_downcase))
+      true
     end;
   def ack_ts:
     [

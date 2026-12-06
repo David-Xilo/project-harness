@@ -426,6 +426,7 @@ def sync_open_pr_thread_statuses(
                 base=target.base,
                 dry_run=dry_run,
                 active_phase_desc=active_desc,
+                expected_owner=cfg.owner,
             )
             if changed:
                 prefix = "would set" if dry_run else "set"
@@ -757,7 +758,7 @@ def _execute_review_item(
     finally:
         if need_status_recovery:
             try:
-                cr.sync_thread_status(pr_num, repo_slug=target.repo, base=target.base)
+                cr.sync_thread_status(pr_num, repo_slug=target.repo, base=target.base, expected_owner=cfg.owner)
             except Exception:  # noqa: BLE001
                 pass
 
