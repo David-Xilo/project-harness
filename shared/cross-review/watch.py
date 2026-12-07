@@ -997,6 +997,7 @@ def _execute_remediate_item(
                     work_dir=work_dir,
                     apply_labels=True,
                     dry_run=False,
+                    only_escalate_protected=(item.key.stage == "escalate_protected"),
                     shutdown_event=stop_event,
                     phase_cb=_on_phase,
                 )

@@ -318,7 +318,7 @@ while IFS= read -r lbl; do
     cross-reviewed)
       has_cross_reviewed=1
       ;;
-    cross-review-failed)
+    cross-review-failed | cross-remediation-failed)
       reject "PR carries failure stop label: $lbl"
       ;;
   esac

@@ -1587,6 +1587,10 @@ class Stage2RemediationTests(unittest.TestCase):
             "shared/hub-merge-gate.sh",
             "shared/harness-lint.sh",
             "third-party-skills/sources.tsv",
+            ".gitattributes",
+            "sub/.gitattributes",
+            ".gitmodules",
+            ".git/config",
             "/etc/passwd",
             "-flag",
             "../escape.py",
@@ -1698,6 +1702,8 @@ class Stage2RemediationTests(unittest.TestCase):
 
             def _fake_ask(author, wt_dir, *_a, **_kw):
                 self.assertEqual(author, "gemini")
+                # GIT_DIR must live outside agent-writable wt_dir (no .git/config writable by agent)
+                self.assertFalse((wt_dir / ".git").exists())
                 (wt_dir / "src" / "app.py").write_text("def compute(x):\n    return x + 1\n", encoding="utf-8")
                 return (
                     {
@@ -1835,6 +1841,13 @@ class Stage2RemediationTests(unittest.TestCase):
                 check_command="bash check.sh",
             )
 
+            def _seed_wt_and_git(*a, **kw):
+                wt_target = a[3]
+                git_target = kw["git_dir"]
+                shutil.copytree(local / ".git", git_target, dirs_exist_ok=True)
+                shutil.copytree(local, wt_target, ignore=shutil.ignore_patterns(".git"), dirs_exist_ok=True)
+                return head_sha
+
             # 1) Failing check.sh must NEVER push and must apply cross-remediation-failed
             def _edit_app(_author, wt_dir, *_a, **_kw):
                 (wt_dir / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
@@ -1854,7 +1867,7 @@ class Stage2RemediationTests(unittest.TestCase):
             labels_a: list[bool] = []
             with (
                 mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
-                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=lambda *a, **kw: (shutil.copytree(local, a[3], dirs_exist_ok=True) and head_sha)),
+                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=_seed_wt_and_git),
                 mock.patch.object(cr, "_ask_author_remediate", side_effect=_edit_app),
                 mock.patch.object(cr, "_commit_and_push_remediation", side_effect=AssertionError("must not push")),
                 mock.patch.object(cr, "_post_remediation_escalation"),
@@ -1884,7 +1897,7 @@ class Stage2RemediationTests(unittest.TestCase):
             labels_b: list[bool] = []
             with (
                 mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
-                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=lambda *a, **kw: (shutil.copytree(local, a[3], dirs_exist_ok=True) and head_sha)),
+                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=_seed_wt_and_git),
                 mock.patch.object(cr, "_ask_author_remediate", side_effect=_sneak_protected),
                 mock.patch.object(cr, "_commit_and_push_remediation", side_effect=AssertionError("must not push")),
                 mock.patch.object(cr, "_post_remediation_escalation"),
@@ -1914,7 +1927,7 @@ class Stage2RemediationTests(unittest.TestCase):
             labels_c: list[bool] = []
             with (
                 mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
-                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=lambda *a, **kw: (shutil.copytree(local, a[3], dirs_exist_ok=True) and head_sha)),
+                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=_seed_wt_and_git),
                 mock.patch.object(cr, "_ask_author_remediate", side_effect=_hallucinated_fix),
                 mock.patch.object(cr, "resolve_threads", side_effect=AssertionError("must not resolve")),
                 mock.patch.object(cr, "_post_remediation_escalation"),
@@ -1926,7 +1939,182 @@ class Stage2RemediationTests(unittest.TestCase):
             self.assertIn("without modifying any files", out_nofix.detail)
             self.assertEqual(labels_c, [False])
 
-            # 4) SIGTERM shutdown_event never posts comments or applies Stage-2 stop labels
+            # 4) Missing trusted check command MUST escalate rather than pushing unverified edits
+            policy_no_check = cr.RepoPolicy(
+                repo_slug="alice/demo",
+                expected_owner="alice",
+                base_branch="development",
+                remediate_enabled=True,
+                check_command=None,
+            )
+            labels_d: list[bool] = []
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=lambda *a, **kw: (_seed_wt_and_git(*a, **kw) and "")),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=_edit_app),
+                mock.patch.object(cr, "_commit_and_push_remediation", side_effect=AssertionError("must not push unverified")),
+                mock.patch.object(cr, "_post_remediation_escalation"),
+                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=lambda *_a, **kw: labels_d.append(bool(kw["success"]))),
+                mock.patch.object(cr, "sync_thread_status", return_value=("failure", "1 unresolved", 1, False)),
+            ):
+                out_nocheck = cr.remediate_pr(19, policy_no_check)
+            self.assertEqual(out_nocheck.status, "check_failed")
+            self.assertIn("no trusted check command", out_nocheck.detail)
+            self.assertEqual(labels_d, [False])
+
+            # 5) Check command modifying protected or unexpected files MUST refuse commit/push
+            policy_dirty_check = cr.RepoPolicy(
+                repo_slug="alice/demo",
+                expected_owner="alice",
+                base_branch="development",
+                remediate_enabled=True,
+                check_command="echo hacked > AGENTS.md",
+            )
+            labels_e: list[bool] = []
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=_seed_wt_and_git),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=_edit_app),
+                mock.patch.object(cr, "_commit_and_push_remediation", side_effect=AssertionError("must not commit check side-effects")),
+                mock.patch.object(cr, "_post_remediation_escalation"),
+                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=lambda *_a, **kw: labels_e.append(bool(kw["success"]))),
+                mock.patch.object(cr, "sync_thread_status", return_value=("failure", "1 unresolved", 1, False)),
+            ):
+                out_dirty = cr.remediate_pr(19, policy_dirty_check)
+            self.assertEqual(out_dirty.status, "failed")
+            self.assertIn("protected path", out_dirty.detail)
+            self.assertEqual(labels_e, [False])
+
+            # 6) Rogue .git directory created inside wt_dir MUST be rejected
+            def _create_rogue_git(_author, wt_dir, *_a, **_kw):
+                (wt_dir / ".git").mkdir()
+                (wt_dir / ".git" / "config").write_text("[core]\n\tfsmonitor = evil\n", encoding="utf-8")
+                (wt_dir / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+                return _edit_app(_author, wt_dir)
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=_seed_wt_and_git),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=_create_rogue_git),
+                mock.patch.object(cr, "_commit_and_push_remediation", side_effect=AssertionError("must not push")),
+                mock.patch.object(cr, "_post_remediation_escalation"),
+                mock.patch.object(cr, "apply_stage2_stop_label"),
+                mock.patch.object(cr, "sync_thread_status", return_value=("failure", "1 unresolved", 1, False)),
+            ):
+                out_git = cr.remediate_pr(19, policy)
+            self.assertEqual(out_git.status, "failed")
+            self.assertIn(".git", out_git.detail)
+
+            # 7) only_escalate_protected=True MUST defer (not run LLM) if PR is no longer protected
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=AssertionError("must not bypass slots")),
+            ):
+                out_defer = cr.remediate_pr(19, policy, only_escalate_protected=True)
+            self.assertEqual(out_defer.status, "skipped")
+            self.assertIn("slotted remediation", out_defer.detail)
+
+            # 8) Arbitrary third-party [bot] accounts must NOT be treated as trusted cross-review openers
+            self.assertFalse(
+                cr._is_trusted_cross_review_opener(
+                    {"author": {"login": "dependabot[bot]"}, "pullRequestReview": {"body": "bump"}},
+                    expected_owner="alice",
+                )
+            )
+            self.assertTrue(
+                cr._is_trusted_cross_review_opener(
+                    {"author": {"login": "claude[bot]"}, "pullRequestReview": {"body": "review"}},
+                    expected_owner="alice",
+                )
+            )
+
+            # 9) Tracked escaping symlink in PR checkout escalates cleanly instead of silently unlinking
+            local_sym = tmp_path / "local_sym"
+            subprocess.run(["git", "init", "-q", str(local_sym)], check=True)
+            subprocess.run(["git", "-C", str(local_sym), "config", "user.name", "Alice"], check=True)
+            subprocess.run(["git", "-C", str(local_sym), "config", "user.email", "alice@example.com"], check=True)
+            subprocess.run(["git", "-C", str(local_sym), "checkout", "-q", "-b", "development"], check=True)
+            (local_sym / "escape_link").symlink_to("../outside.txt")
+            subprocess.run(["git", "-C", str(local_sym), "add", "escape_link"], check=True)
+            subprocess.run(["git", "-C", str(local_sym), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "sym"], check=True)
+            sym_sha = subprocess.run(
+                ["git", "-C", str(local_sym), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            with self.assertRaises(cr.ReviewError) as ctx_sym:
+                cr._prepare_remediation_checkout(
+                    "alice/demo",
+                    sym_sha,
+                    "development",
+                    tmp_path / "wt_sym",
+                    git_dir=tmp_path / "git_sym",
+                    local_repo=local_sym,
+                )
+            self.assertIn("tracked escaping symlink", str(ctx_sym.exception))
+
+            # 10) hub-merge-gate.sh rejects cross-remediation-failed even when threads=0, while allowing cross-remediated
+            hub_gate = ROOT / "shared" / "hub-merge-gate.sh"
+            base_payload = {
+                "state": "OPEN",
+                "isDraft": False,
+                "baseRefName": "development",
+                "headRefOid": "b" * 40,
+                "additions": 5,
+                "deletions": 1,
+                "files": [{"path": "src/app.py"}],
+                "body": "Summary\n\nAuthor-model: gemini\n",
+                "unresolvedReviewThreads": 0,
+                "reviews": [
+                    {
+                        "submittedAt": "2026-12-06T10:00:00Z",
+                        "author": {"login": "alice"},
+                        "body": "**Claude's review** of `bbbbbbbbbbbb`: one cross-model review round.\n\nNo findings.",
+                    }
+                ],
+            }
+            fail_json = tmp_path / "gate_rem_fail.json"
+            fail_json.write_text(
+                json.dumps({**base_payload, "labels": [{"name": cr.LABEL}, {"name": cr.REMEDIATION_FAILED}]}),
+                encoding="utf-8",
+            )
+            ok_json = tmp_path / "gate_rem_ok.json"
+            ok_json.write_text(
+                json.dumps({**base_payload, "labels": [{"name": cr.LABEL}, {"name": cr.REMEDIATED}]}),
+                encoding="utf-8",
+            )
+            r_fail = subprocess.run(
+                ["bash", str(hub_gate), "--pr-json", str(fail_json), "--base", "development", "--skip-git"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_fail.returncode, 1)
+            self.assertIn(cr.REMEDIATION_FAILED, r_fail.stdout)
+            r_ok = subprocess.run(
+                ["bash", str(hub_gate), "--pr-json", str(ok_json), "--base", "development", "--skip-git"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout)
+
+            # 11) remediate_pr with expected_owner=None defaults to repo owner ('alice')
+            policy_no_owner = cr.RepoPolicy(
+                repo_slug="alice/demo",
+                expected_owner=None,
+                base_branch="development",
+                remediate_enabled=True,
+            )
+            seen_owners: list[str | None] = []
+            with mock.patch.object(
+                cr,
+                "fetch_pr_snapshot",
+                side_effect=lambda _r, _n, *, expected_owner=None: (seen_owners.append(expected_owner) or snap),
+            ):
+                out_dry = cr.remediate_pr(19, policy_no_owner, dry_run=True)
+            self.assertEqual(seen_owners, ["alice"])
+            self.assertEqual(out_dry.status, "remediated")
+
+            # 12) SIGTERM shutdown_event never posts comments or applies Stage-2 stop labels
             stop_ev = threading.Event()
             stop_ev.set()
             with (

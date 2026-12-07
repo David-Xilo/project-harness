@@ -644,9 +644,11 @@ _PROTECTED_BASENAMES = frozenset(
         "Cargo.toml",
         "go.mod",
         "check.sh",
+        ".gitattributes",
+        ".gitmodules",
     }
 )
-_PROTECTED_DIR_PARTS = frozenset({".github", ".githooks", ".claude", ".agents", ".claude-plugin"})
+_PROTECTED_DIR_PARTS = frozenset({".git", ".github", ".githooks", ".claude", ".agents", ".claude-plugin"})
 _PROTECTED_SUBSTRINGS = ("doc-budget", "hub-merge-gate", "harness-lint", "crossreview")
 
 
@@ -1900,7 +1902,10 @@ def sweep_stale_remediations(work_dir: Path) -> int:
         return 0
     removed = 0
     for child in rem_dir.iterdir():
-        if child.is_dir() and child.name.startswith("cross-review-remediate-"):
+        if child.is_dir() and (
+            child.name.startswith("cross-review-remediate-")
+            or child.name.startswith("cross-remediate-git-")
+        ):
             shutil.rmtree(child, ignore_errors=True)
             removed += 1
     return removed
@@ -2318,11 +2323,7 @@ def _is_trusted_reviewer_login(login: str, *, owner_lc: str) -> bool:
     clean = (login or "").strip()
     if not clean:
         return False
-    return (
-        clean in BOT_REVIEWERS
-        or clean.endswith("[bot]")
-        or (bool(owner_lc) and clean.lower() == owner_lc)
-    )
+    return clean in BOT_REVIEWERS or (bool(owner_lc) and clean.lower() == owner_lc)
 
 
 def _is_trusted_posted_review(
@@ -3170,7 +3171,7 @@ def minimize_stale_failure_comments(
             c_body = str(c.get("body") or "").lstrip()
             if not cid or not any(c_body.startswith(p) for p in stale_prefixes):
                 continue
-            trusted = c_author in BOT_REVIEWERS or c_author.endswith("[bot]") or (
+            trusted = c_author in BOT_REVIEWERS or (
                 not owner_lc or c_author.lower() == owner_lc
             )
             if not trusted:
@@ -3308,7 +3309,7 @@ def _is_trusted_cross_review_opener(
     opener = (((comment_node.get("author") or {}).get("login")) or "").strip()
     if not opener:
         return False
-    if opener in BOT_REVIEWERS or opener.endswith("[bot]"):
+    if opener in BOT_REVIEWERS:
         return True
     if expected_owner and opener.lower() == expected_owner.strip().lower():
         rev = comment_node.get("pullRequestReview") or {}
@@ -3346,7 +3347,7 @@ def _extract_off_diff_findings(
     out: list[OffDiffFinding] = []
     for rev in reviews:
         r_author = (((rev.get("author") or {}).get("login")) or "").strip()
-        is_trusted = r_author in BOT_REVIEWERS or r_author.endswith("[bot]") or (
+        is_trusted = r_author in BOT_REVIEWERS or (
             bool(owner_lc) and r_author.lower() == owner_lc
         )
         if not is_trusted:
@@ -3664,6 +3665,7 @@ def _remediate_exec_env() -> dict[str, str]:
             parts.append(extra_s)
     if parts:
         env["PATH"] = os.pathsep.join(parts)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
@@ -3927,7 +3929,29 @@ def _sanitize_commit_subject(raw: str, *, pr_number: int) -> str:
     return f"review: address PR #{pr_number} findings"
 
 
-def _hydrate_offline_lean_packages(local_repo: Path | None, checkout_dir: Path) -> None:
+def _git_remediate_base(git_dir: Path, work_tree: Path) -> list[str]:
+    """Safe git base arguments pinning `GIT_DIR` outside the agent worktree and neutralizing local hooks/fsmonitor."""
+    return [
+        "git",
+        "--git-dir",
+        str(git_dir),
+        "--work-tree",
+        str(work_tree),
+        "-c",
+        "core.fsmonitor=",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.attributesfile=/dev/null",
+    ]
+
+
+def _hydrate_offline_lean_packages(
+    local_repo: Path | None,
+    checkout_dir: Path,
+    *,
+    git_dir: Path,
+) -> None:
     """Copy read-only `.lake/packages` caches from `local_repo` into `checkout_dir` for offline Lean builds."""
     if local_repo is None:
         return
@@ -3943,7 +3967,7 @@ def _hydrate_offline_lean_packages(local_repo: Path | None, checkout_dir: Path) 
             except OSError:
                 shutil.rmtree(dst, ignore_errors=True)
     if hydrated:
-        exclude = checkout_dir / ".git" / "info" / "exclude"
+        exclude = git_dir / "info" / "exclude"
         try:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
@@ -3959,31 +3983,31 @@ def _prepare_remediation_checkout(
     base_branch: str,
     checkout_dir: Path,
     *,
+    git_dir: Path,
     local_repo: Path | None = None,
     pr_number: int | None = None,
     shutdown_event: Any = None,
 ) -> str:
-    """Create a self-contained git checkout at `head_sha` (seeded from `local_repo` if available).
+    """Create a gitless working tree at `checkout_dir` backed by an external `git_dir` (outside agent write scope).
 
     Returns the resolved commit SHA of the trusted `base_branch` (or `""` if unavailable).
-    Never mutates `local_repo`.
+    Never mutates `local_repo`, and escalates rather than deleting tracked escaping symlinks.
     """
     checkout_dir.mkdir(parents=True, exist_ok=True)
+    git_dir.mkdir(parents=True, exist_ok=True)
     remote_url = f"https://github.com/{repo_slug}.git"
     cred = _git_credential_args()
+    gbase = _git_remediate_base(git_dir, checkout_dir)
+    safe_env = _remediate_exec_env()
     base_oid = ""
     try:
-        run(["git", "-C", str(checkout_dir), "init", "-q"], timeout=30)
+        run(["git", "init", "-q", "--bare", str(git_dir)], timeout=30, env=safe_env)
         have_head = False
         if local_repo is not None and local_repo.is_dir() and (local_repo / ".git").exists():
             try:
                 run(
                     [
-                        "git",
-                        "-C",
-                        str(checkout_dir),
-                        "-c",
-                        "core.hooksPath=/dev/null",
+                        *gbase,
                         "fetch",
                         "--no-tags",
                         "--no-recurse-submodules",
@@ -3991,60 +4015,37 @@ def _prepare_remediation_checkout(
                         head_sha,
                     ],
                     timeout=CHECKOUT_TIMEOUT_S,
+                    env=safe_env,
                 )
                 have_head = True
             except subprocess.CalledProcessError:
                 pass
             if base_branch:
-                try:
-                    run(
-                        [
-                            "git",
-                            "-C",
-                            str(checkout_dir),
-                            "-c",
-                            "core.hooksPath=/dev/null",
-                            "fetch",
-                            "--depth=1",
-                            "--no-tags",
-                            "--no-recurse-submodules",
-                            str(local_repo),
-                            f"refs/remotes/origin/{base_branch}",
-                        ],
-                        timeout=CHECKOUT_TIMEOUT_S,
-                    )
-                    base_oid = run(["git", "-C", str(checkout_dir), "rev-parse", "FETCH_HEAD"], timeout=30).strip()
-                except subprocess.CalledProcessError:
+                for ref_cand in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
                     try:
                         run(
                             [
-                                "git",
-                                "-C",
-                                str(checkout_dir),
-                                "-c",
-                                "core.hooksPath=/dev/null",
+                                *gbase,
                                 "fetch",
                                 "--depth=1",
                                 "--no-tags",
                                 "--no-recurse-submodules",
                                 str(local_repo),
-                                f"refs/heads/{base_branch}",
+                                ref_cand,
                             ],
                             timeout=CHECKOUT_TIMEOUT_S,
+                            env=safe_env,
                         )
-                        base_oid = run(
-                            ["git", "-C", str(checkout_dir), "rev-parse", "FETCH_HEAD"], timeout=30
-                        ).strip()
+                        base_oid = run([*gbase, "rev-parse", "FETCH_HEAD"], timeout=30, env=safe_env).strip()
+                        break
                     except subprocess.CalledProcessError:
-                        pass
+                        continue
 
         if not have_head:
             try:
                 run(
                     [
-                        "git",
-                        "-C",
-                        str(checkout_dir),
+                        *gbase,
                         *cred,
                         "fetch",
                         "--depth=1",
@@ -4062,9 +4063,7 @@ def _prepare_remediation_checkout(
         if not have_head and pr_number is not None:
             run(
                 [
-                    "git",
-                    "-C",
-                    str(checkout_dir),
+                    *gbase,
                     *cred,
                     "fetch",
                     "--depth=1",
@@ -4080,27 +4079,16 @@ def _prepare_remediation_checkout(
             raise ReviewError("unable to fetch pull request head commit for remediation checkout")
 
         run(
-            [
-                "git",
-                "-C",
-                str(checkout_dir),
-                "-c",
-                "core.hooksPath=/dev/null",
-                "checkout",
-                "--detach",
-                "--force",
-                head_sha,
-            ],
+            [*gbase, "checkout", "--detach", "--force", head_sha],
             timeout=CHECKOUT_TIMEOUT_S,
+            env=safe_env,
         )
 
         if base_branch:
             try:
                 run(
                     [
-                        "git",
-                        "-C",
-                        str(checkout_dir),
+                        *gbase,
                         *cred,
                         "fetch",
                         "--depth=1",
@@ -4111,7 +4099,7 @@ def _prepare_remediation_checkout(
                     ],
                     timeout=CHECKOUT_TIMEOUT_S,
                 )
-                base_oid = run(["git", "-C", str(checkout_dir), "rev-parse", "FETCH_HEAD"], timeout=30).strip()
+                base_oid = run([*gbase, "rev-parse", "FETCH_HEAD"], timeout=30, env=safe_env).strip()
             except subprocess.CalledProcessError:
                 if _is_shutdown_interrupted(shutdown_event):
                     raise ShutdownInterruptedError("git base fetch interrupted by daemon shutdown") from None
@@ -4130,13 +4118,19 @@ def _prepare_remediation_checkout(
             "failed to prepare remediation checkout", (e.stderr or e.stdout or "").strip()
         ) from None
 
-    _strip_escaping_symlinks(checkout_dir)
-    _hydrate_offline_lean_packages(local_repo, checkout_dir)
+    escaping = _find_escaping_symlinks(checkout_dir)
+    if escaping:
+        raise ReviewError(
+            f"checkout contains tracked escaping symlink(s): {', '.join(escaping[:5])}; "
+            "refusing automated remediation"
+        )
+    _hydrate_offline_lean_packages(local_repo, checkout_dir, git_dir=git_dir)
     return base_oid
 
 
 def _resolve_trusted_check_command(
     checkout_dir: Path,
+    git_dir: Path,
     base_oid: str,
     policy: RepoPolicy,
 ) -> str | None:
@@ -4145,15 +4139,18 @@ def _resolve_trusted_check_command(
         return policy.check_command.strip()
     if not base_oid:
         return None
+    gbase = _git_remediate_base(git_dir, checkout_dir)
+    safe_env = _remediate_exec_env()
     for candidate in ("scripts/check.sh", "check.sh"):
         cand_path = checkout_dir / candidate
         if not cand_path.is_file() or cand_path.is_symlink():
             continue
         try:
-            run(["git", "-C", str(checkout_dir), "cat-file", "-e", f"{base_oid}:{candidate}"], timeout=15)
+            run([*gbase, "cat-file", "-e", f"{base_oid}:{candidate}"], timeout=15, env=safe_env)
             run(
-                ["git", "-C", str(checkout_dir), "diff", "--quiet", base_oid, "HEAD", "--", candidate],
+                [*gbase, "diff", "--quiet", base_oid, "HEAD", "--", candidate],
                 timeout=15,
+                env=safe_env,
             )
             return f"bash {candidate}"
         except subprocess.CalledProcessError:
@@ -4161,25 +4158,18 @@ def _resolve_trusted_check_command(
     return None
 
 
-def _collect_worktree_changes(checkout_dir: Path, initial_head: str) -> list[str]:
-    """Collapse any agent-created commits back to staged changes on `initial_head` and list all touched paths."""
-    current_head = run(["git", "-C", str(checkout_dir), "rev-parse", "HEAD"], timeout=30).strip()
+def _collect_worktree_changes(checkout_dir: Path, git_dir: Path, initial_head: str) -> list[str]:
+    """Verify `git_dir` HEAD matches `initial_head` and list all touched working-tree paths with tokens stripped."""
+    if (checkout_dir / ".git").exists():
+        raise ReviewError("remediation created a .git entry inside the working tree")
+    gbase = _git_remediate_base(git_dir, checkout_dir)
+    safe_env = _remediate_exec_env()
+    current_head = run([*gbase, "rev-parse", "HEAD"], timeout=30, env=safe_env).strip()
     if current_head != initial_head:
-        anc = subprocess.run(
-            ["git", "-C", str(checkout_dir), "merge-base", "--is-ancestor", initial_head, current_head],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if anc.returncode != 0:
-            raise ReviewError("remediation agent rewrote or reset git history in checkout")
-        run(
-            ["git", "-C", str(checkout_dir), "-c", "core.hooksPath=/dev/null", "reset", "--soft", initial_head],
-            timeout=30,
-        )
+        raise ReviewError("remediation git HEAD changed unexpectedly")
     raw = subprocess.run(
-        ["git", "-C", str(checkout_dir), "status", "--porcelain=v1", "-z", "-uall"],
+        [*gbase, "status", "--porcelain=v1", "-z", "-uall"],
+        env=safe_env,
         capture_output=True,
         timeout=30,
         check=True,
@@ -4465,12 +4455,15 @@ def _post_remediation_escalation(
         print(f"#{number}: failed to post remediation escalation comment: {comment_err!r}", file=sys.stderr)
 
 
-def _git_commit_identity_args(checkout_dir: Path) -> list[str]:
+def _git_commit_identity_args(git_dir: Path, checkout_dir: Path) -> list[str]:
     """Use operator's configured git user.name / user.email, falling back only when unset."""
     args: list[str] = []
+    gbase = _git_remediate_base(git_dir, checkout_dir)
+    safe_env = _remediate_exec_env()
     for key, fallback in (("user.name", "cross-review"), ("user.email", "cross-review@localhost")):
         proc = subprocess.run(
-            ["git", "-C", str(checkout_dir), "config", "--get", key],
+            [*gbase, "config", "--get", key],
+            env=safe_env,
             capture_output=True,
             text=True,
             timeout=10,
@@ -4483,7 +4476,9 @@ def _git_commit_identity_args(checkout_dir: Path) -> list[str]:
 
 def _commit_and_push_remediation(
     checkout_dir: Path,
+    git_dir: Path,
     *,
+    vetted_paths: list[str],
     repo_slug: str,
     pr_number: int,
     expected_head_sha: str,
@@ -4492,30 +4487,36 @@ def _commit_and_push_remediation(
     commit_subject: str,
     shutdown_event: Any = None,
 ) -> str:
-    """Commit verified edits without GPG signing and fast-forward push to `head_ref` (never `--force`)."""
+    """Stage only `vetted_paths`, commit with tokens stripped and no GPG signing, and fast-forward push."""
     if not head_ref or head_ref in PROTECTED_HEAD_REFS or head_ref == base_branch:
         raise ReviewError(f"refusing to push to protected head branch {head_ref!r}")
+    if not vetted_paths:
+        raise ReviewError("refusing to commit empty vetted path list")
 
+    gbase = _git_remediate_base(git_dir, checkout_dir)
+    safe_env = _remediate_exec_env()
     subject = _sanitize_commit_subject(commit_subject, pr_number=pr_number)
-    id_args = _git_commit_identity_args(checkout_dir)
-    run(["git", "-C", str(checkout_dir), "add", "-A"], timeout=60)
+    id_args = _git_commit_identity_args(git_dir, checkout_dir)
+    run(
+        [*gbase, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+        stdin="\0".join(vetted_paths),
+        timeout=60,
+        env=safe_env,
+    )
     run(
         [
-            "git",
-            "-C",
-            str(checkout_dir),
+            *gbase,
             "-c",
             "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
             *id_args,
             "commit",
             "-m",
             subject,
         ],
         timeout=60,
+        env=safe_env,
     )
-    new_sha = run(["git", "-C", str(checkout_dir), "rev-parse", "HEAD"], timeout=30).strip()
+    new_sha = run([*gbase, "rev-parse", "HEAD"], timeout=30, env=safe_env).strip()
 
     live = json.loads(gh(f"repos/{repo_slug}/pulls/{pr_number}"))
     live_labels = {str(lbl.get("name") or "") for lbl in (live.get("labels") or []) if isinstance(lbl, dict)}
@@ -4534,8 +4535,10 @@ def _commit_and_push_remediation(
         run(
             [
                 "git",
-                "-C",
-                str(checkout_dir),
+                "--git-dir",
+                str(git_dir),
+                "-c",
+                "core.fsmonitor=",
                 *cred,
                 "push",
                 remote_url,
@@ -4561,15 +4564,19 @@ def remediate_pr(
     work_dir: Path | None = None,
     apply_labels: bool = True,
     dry_run: bool = False,
+    only_escalate_protected: bool = False,
     shutdown_event: Any = None,
     phase_cb: Any = None,
 ) -> RemediationOutcome:
     """Run one bounded Stage-2 author remediation pass (or escalate protected paths without calling an LLM)."""
     rslug = policy.repo_slug
+    effective_owner = (policy.expected_owner or "").strip() or (
+        rslug.split("/", 1)[0] if "/" in rslug else None
+    )
     active_author = "gemini"
     try:
         with pr_lock(number, rslug, lock_dir=policy.lock_dir):
-            snap = fetch_pr_snapshot(rslug, number, expected_owner=policy.expected_owner)
+            snap = fetch_pr_snapshot(rslug, number, expected_owner=effective_owner)
 
             # Guard against GraphQL `files(first: 100)` truncation on >100-file PRs.
             extra_protected: tuple[str, ...] = ()
@@ -4609,7 +4616,7 @@ def remediate_pr(
                             number,
                             repo_slug=rslug,
                             base=policy.base_branch,
-                            expected_owner=policy.expected_owner,
+                            expected_owner=effective_owner,
                         )
                     except Exception:  # noqa: BLE001
                         pass
@@ -4620,12 +4627,26 @@ def remediate_pr(
                     detail=action.reason,
                 )
 
+            if only_escalate_protected:
+                reason = "PR no longer touches protected paths; deferring to slotted remediation"
+                print(f"#{number}: {reason}")
+                return RemediationOutcome(status="skipped", detail=reason)
+
             if not isinstance(action, RemediateAction):
                 print(f"#{number}: remediation skipped ({action.reason})")
                 return RemediationOutcome(status="skipped", detail=action.reason)
 
             active_author = action.author
-            unresolved_trusted = [t for t in snap.trusted_threads if not t.is_resolved]
+            owner_lc = effective_owner.lower() if effective_owner else ""
+            unresolved_trusted = [
+                t
+                for t in snap.trusted_threads
+                if not t.is_resolved
+                and (
+                    t.opening_comment.author_login in BOT_REVIEWERS
+                    or (bool(owner_lc) and t.opening_comment.author_login.lower() == owner_lc)
+                )
+            ]
             off_diff = list(snap.off_diff_findings)
             if not unresolved_trusted and not off_diff:
                 reason = "only non-cross-review threads remain; leaving for human/operator"
@@ -4664,6 +4685,14 @@ def remediate_pr(
                         )
                     )
                 )
+                git_dir = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(
+                            prefix="cross-remediate-git-",
+                            dir=str(rem_parent) if rem_parent is not None else None,
+                        )
+                    )
+                )
                 ctx_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="cross-remediate-ctx-")))
 
                 base_oid = _prepare_remediation_checkout(
@@ -4671,12 +4700,14 @@ def remediate_pr(
                     snap.head_sha,
                     policy.base_branch,
                     wt_dir,
+                    git_dir=git_dir,
                     local_repo=local_repo,
                     pr_number=number,
                     shutdown_event=shutdown_event,
                 )
-                initial_head = run(["git", "-C", str(wt_dir), "rev-parse", "HEAD"], timeout=30).strip()
-                check_cmd = _resolve_trusted_check_command(wt_dir, base_oid, policy)
+                gbase = _git_remediate_base(git_dir, wt_dir)
+                initial_head = run([*gbase, "rev-parse", "HEAD"], timeout=30, env=_remediate_exec_env()).strip()
+                check_cmd = _resolve_trusted_check_command(wt_dir, git_dir, base_oid, policy)
                 file_dicts = [{"filename": p} for p in snap.changed_files]
                 rule_files = touched_rule_files(wt_dir, file_dicts, list(policy.extra_rule_files))
                 skill_path, context_path = _write_remediation_context(
@@ -4719,7 +4750,7 @@ def remediate_pr(
                                 number,
                                 repo_slug=rslug,
                                 base=policy.base_branch,
-                                expected_owner=policy.expected_owner,
+                                expected_owner=effective_owner,
                             )
                         except Exception:  # noqa: BLE001
                             pass
@@ -4731,7 +4762,7 @@ def remediate_pr(
                         f"remediation created escaping symlink(s): {', '.join(escaping[:5])}"
                     )
 
-                changed_paths = _collect_worktree_changes(wt_dir, initial_head)
+                changed_paths = _collect_worktree_changes(wt_dir, git_dir, initial_head)
                 protected_edits = [p for p in changed_paths if is_protected_remediation_path(p)]
                 if protected_edits:
                     raise ReviewError(
@@ -4746,61 +4777,107 @@ def remediate_pr(
 
                 new_sha = ""
                 if changed_paths:
-                    if check_cmd:
-                        _safe_emit_phase(
-                            phase_cb,
-                            "verifying",
-                            snap.head_sha,
-                            f"Running trusted check ({check_cmd})",
+                    if not check_cmd:
+                        msg = (
+                            "no trusted check command resolved for this repository "
+                            "(configure `check_command` or add a base-branch `check.sh` / `scripts/check.sh`); "
+                            "refusing to push unverified edits."
                         )
-                        try:
-                            chk = subprocess.run(
-                                ["bash", "-lc", check_cmd],
-                                cwd=str(wt_dir),
-                                env=_remediate_exec_env(),
-                                capture_output=True,
-                                text=True,
-                                timeout=policy.check_timeout_s,
-                                check=False,
-                            )
-                        except subprocess.TimeoutExpired:
-                            msg = f"trusted check `{check_cmd}` timed out after {policy.check_timeout_s}s; nothing pushed"
-                            _post_remediation_escalation(number, active_author, msg, repo_slug=rslug)
-                            if apply_labels:
-                                apply_stage2_stop_label(number, repo_slug=rslug, success=False)
-                                try:
-                                    sync_thread_status(
-                                        number,
-                                        repo_slug=rslug,
-                                        base=policy.base_branch,
-                                        expected_owner=policy.expected_owner,
-                                    )
-                                except Exception:  # noqa: BLE001
-                                    pass
-                            return RemediationOutcome(status="check_failed", author=active_author, detail=msg)
-                        if chk.returncode != 0:
-                            if _is_shutdown_interrupted(shutdown_event):
-                                raise ShutdownInterruptedError(
-                                    f"trusted check interrupted by daemon shutdown ({chk.returncode})"
+                        _post_remediation_escalation(number, active_author, msg, repo_slug=rslug)
+                        if apply_labels:
+                            apply_stage2_stop_label(number, repo_slug=rslug, success=False)
+                            try:
+                                sync_thread_status(
+                                    number,
+                                    repo_slug=rslug,
+                                    base=policy.base_branch,
+                                    expected_owner=effective_owner,
                                 )
-                            tail = ((chk.stderr or "") + "\n" + (chk.stdout or "")).strip()[-500:]
-                            msg = f"trusted check `{check_cmd}` failed (exit {chk.returncode}); nothing pushed."
-                            bullets = [f"Output tail: `{tail.splitlines()[-1][:160]}`"] if tail else None
-                            _post_remediation_escalation(
-                                number, active_author, msg, repo_slug=rslug, bullets=bullets
+                            except Exception:  # noqa: BLE001
+                                pass
+                        return RemediationOutcome(status="check_failed", author=active_author, detail=msg)
+
+                    _safe_emit_phase(
+                        phase_cb,
+                        "verifying",
+                        snap.head_sha,
+                        f"Running trusted check ({check_cmd})",
+                    )
+                    try:
+                        chk = subprocess.run(
+                            ["bash", "-lc", check_cmd],
+                            cwd=str(wt_dir),
+                            env=_remediate_exec_env(),
+                            capture_output=True,
+                            text=True,
+                            timeout=policy.check_timeout_s,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        msg = f"trusted check `{check_cmd}` timed out after {policy.check_timeout_s}s; nothing pushed"
+                        _post_remediation_escalation(number, active_author, msg, repo_slug=rslug)
+                        if apply_labels:
+                            apply_stage2_stop_label(number, repo_slug=rslug, success=False)
+                            try:
+                                sync_thread_status(
+                                    number,
+                                    repo_slug=rslug,
+                                    base=policy.base_branch,
+                                    expected_owner=effective_owner,
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+                        return RemediationOutcome(status="check_failed", author=active_author, detail=msg)
+                    if chk.returncode != 0:
+                        if _is_shutdown_interrupted(shutdown_event):
+                            raise ShutdownInterruptedError(
+                                f"trusted check interrupted by daemon shutdown ({chk.returncode})"
                             )
-                            if apply_labels:
-                                apply_stage2_stop_label(number, repo_slug=rslug, success=False)
-                                try:
-                                    sync_thread_status(
-                                        number,
-                                        repo_slug=rslug,
-                                        base=policy.base_branch,
-                                        expected_owner=policy.expected_owner,
-                                    )
-                                except Exception:  # noqa: BLE001
-                                    pass
-                            return RemediationOutcome(status="check_failed", author=active_author, detail=msg)
+                        tail = ((chk.stderr or "") + "\n" + (chk.stdout or "")).strip()[-500:]
+                        msg = f"trusted check `{check_cmd}` failed (exit {chk.returncode}); nothing pushed."
+                        bullets = [f"Output tail: `{tail.splitlines()[-1][:160]}`"] if tail else None
+                        _post_remediation_escalation(
+                            number, active_author, msg, repo_slug=rslug, bullets=bullets
+                        )
+                        if apply_labels:
+                            apply_stage2_stop_label(number, repo_slug=rslug, success=False)
+                            try:
+                                sync_thread_status(
+                                    number,
+                                    repo_slug=rslug,
+                                    base=policy.base_branch,
+                                    expected_owner=effective_owner,
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+                        return RemediationOutcome(status="check_failed", author=active_author, detail=msg)
+
+                    post_escaping = _find_escaping_symlinks(wt_dir)
+                    if post_escaping:
+                        raise ReviewError(
+                            f"check command created escaping symlink(s): {', '.join(post_escaping[:5])}"
+                        )
+                    post_check_paths = _collect_worktree_changes(wt_dir, git_dir, initial_head)
+                    post_protected = [p for p in post_check_paths if is_protected_remediation_path(p)]
+                    if post_protected:
+                        raise ReviewError(
+                            f"check command modified protected path(s): {', '.join(post_protected[:5])}"
+                        )
+                    tracked_post = [
+                        p
+                        for p in run(
+                            [*gbase, "diff", "--name-only", initial_head],
+                            timeout=30,
+                            env=_remediate_exec_env(),
+                        ).splitlines()
+                        if p.strip()
+                    ]
+                    unexpected_tracked = sorted(set(tracked_post) - set(changed_paths))
+                    if unexpected_tracked:
+                        raise ReviewError(
+                            "trusted check modified tracked file(s) outside vetted edits "
+                            f"({', '.join(unexpected_tracked[:5])}); refusing to commit"
+                        )
 
                     _safe_emit_phase(
                         phase_cb,
@@ -4810,6 +4887,8 @@ def remediate_pr(
                     )
                     new_sha = _commit_and_push_remediation(
                         wt_dir,
+                        git_dir,
+                        vetted_paths=changed_paths,
                         repo_slug=rslug,
                         pr_number=number,
                         expected_head_sha=snap.head_sha,
@@ -4843,7 +4922,7 @@ def remediate_pr(
                     number,
                     thread_ids=[t.thread_id for t in unresolved_trusted],
                     repo_slug=rslug,
-                    expected_owner=policy.expected_owner,
+                    expected_owner=effective_owner,
                     ack_off_diff=ack_note,
                 )
                 if res_rc != 0:
@@ -4857,7 +4936,7 @@ def remediate_pr(
                     f"body={ack_note}\n\n{OFF_DIFF_ACK_MARKER}",
                 )
                 minimize_stale_failure_comments(
-                    number, repo_slug=rslug, expected_owner=policy.expected_owner
+                    number, repo_slug=rslug, expected_owner=effective_owner
                 )
 
             if apply_labels:
@@ -4867,7 +4946,7 @@ def remediate_pr(
                         number,
                         repo_slug=rslug,
                         base=policy.base_branch,
-                        expected_owner=policy.expected_owner,
+                        expected_owner=effective_owner,
                     )
                 except Exception as st_err:  # noqa: BLE001
                     print(
@@ -4903,7 +4982,7 @@ def remediate_pr(
                         number,
                         repo_slug=rslug,
                         base=policy.base_branch,
-                        expected_owner=policy.expected_owner,
+                        expected_owner=effective_owner,
                     )
                 except Exception:  # noqa: BLE001
                     pass
@@ -4924,7 +5003,7 @@ def remediate_pr(
                         number,
                         repo_slug=rslug,
                         base=policy.base_branch,
-                        expected_owner=policy.expected_owner,
+                        expected_owner=effective_owner,
                     )
                 except Exception:  # noqa: BLE001
                     pass
@@ -5077,9 +5156,10 @@ def main(argv: list[str]) -> int:
         if not rest:
             rslug = repo_opt or repo(config_dir or (Path(local_repo_opt) if local_repo_opt else None))
             target_base = configured_base(base_opt, config_dir)
+            effective_owner = (owner_opt or "").strip() or (rslug.split("/", 1)[0] if "/" in rslug else None)
             pol = RepoPolicy(
                 repo_slug=rslug,
-                expected_owner=owner_opt,
+                expected_owner=effective_owner,
                 base_branch=target_base,
                 review_map=configured_review_map(config_dir),
                 extra_rule_files=tuple(configured_extra_rule_files(config_dir)),
