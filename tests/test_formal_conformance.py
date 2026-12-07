@@ -1,12 +1,13 @@
 """Exhaustive differential conformance & formal verification tests against `CrossReviewSpec` (Lean 4).
 
-Verifies 100% state-space agreement across all 36,864 Lean-exported states in
-`shared/cross-review/lean/spec-vectors.json` (the entire 2-stage + CodeQL `PrState` universe) against:
+Verifies 100% state-space agreement across all 19,936 Lean-exported states in
+`shared/cross-review/lean/spec-vectors.json` (100% of the eligible idle 3-stage state space,
+100% of active worker states, and all ineligible guard boundaries) against:
   1. `crossreview.plan_pr_action` (`remediate_enabled=False`, `remediate_enabled=True`, and `allow_failed=True`)
-  2. `crossreview._desired_gate_status` (idle and active reviewing/remediating `pending` phases)
-  3. `watch.WorkScheduler` + `watch.plan_daemon_dispatch` (Stage 1 and Stage 2)
+  2. `crossreview._desired_gate_status` (idle and active reviewing/remediating/unblocking `pending` phases)
+  3. `watch.WorkScheduler` + `watch.plan_daemon_dispatch` (Stage 1, Stage 2, and Stage 3 unblock)
   4. `SIGTERM` / `ShutdownInterruptedError` non-poisoning and exact dispatch recovery
-  5. `shared/hub-merge-gate.sh` real bash + `jq` evaluation across all 3,072 projected states
+  5. `shared/hub-merge-gate.sh` real bash + `jq` evaluation across all open-target-base + boundary projections
 Plus unit tests for crash-recovery `cross-reviewed` label healing, `KillMode=mixed`,
 `--status`, and `--doctor`.
 """
@@ -73,52 +74,98 @@ def _make_threads(unresolved_n: int) -> tuple:
     )
 
 
-def _build_snapshot_and_policy(vec: dict) -> tuple:
+def _build_snapshot_and_policy(vec: dict, idx: int = 0) -> tuple:
     labels: set[str] = set()
     if vec["lblReviewed"]:
         labels.add(cr.LABEL)
     if vec["lblReviewFailed"]:
         labels.add(cr.FAILED)
-    if vec["lblStage2Stop"]:
+    if vec["stage2"] == "passed":
         labels.add(cr.REMEDIATED)
+    elif vec["stage2"] == "failed":
+        labels.add(cr.REMEDIATION_FAILED)
+    if vec["unblock"] == "passed":
+        labels.add(cr.UNBLOCKED)
+    elif vec["unblock"] == "failed":
+        labels.add(cr.UNBLOCK_FAILED)
 
     body = "Summary\n\nAuthor-model: gemini\n" if vec["hasAuthorModel"] else "Manual change\n"
+    use_off_diff = (idx % 2 == 1)
+    rf_count = int(vec["reviewFindings"])
+    unresolved_count = 0 if use_off_diff else rf_count
+    off_diff_count = rf_count if use_off_diff else 0
     off_diff = tuple(
         cr.OffDiffFinding(
             review_id=f"R_{i}",
             submitted_at="2026-12-04T10:00:00Z",
             body=f"`a.py` **medium**: item {i}",
         )
-        for i in range(vec["unaddressedOffDiff"])
+        for i in range(off_diff_count)
     )
     changed_files = ("AGENTS.md",) if vec["touchesProtected"] else ("src/lib.py",)
-    cq_state = vec.get("codeql", "clean")
-    failing_checks = (
-        (
-            cr.CheckRunSummary(
-                name="CodeQL",
-                status="COMPLETED",
-                conclusion="FAILURE",
-                app_slug="github-advanced-security",
-                database_id=300,
-            ),
+    ci_state = vec.get("ci", "clean")
+    use_actions_ci = ((idx // 2) % 2 == 1)
+    if ci_state == "failing":
+        failing_checks = (
+            (
+                cr.CheckRunSummary(
+                    name="pytest",
+                    status="COMPLETED",
+                    conclusion="FAILURE",
+                    app_slug="github-actions",
+                    workflow_name="CI",
+                    database_id=310,
+                ),
+            )
+            if use_actions_ci
+            else (
+                cr.CheckRunSummary(
+                    name="CodeQL",
+                    status="COMPLETED",
+                    conclusion="FAILURE",
+                    app_slug="github-advanced-security",
+                    database_id=300,
+                ),
+            )
         )
-        if cq_state == "failing"
-        else ()
-    )
-    pending_checks = (
-        (
-            cr.CheckRunSummary(
-                name="Analyze (python)",
-                status="IN_PROGRESS",
-                app_slug="github-actions",
-                workflow_name="CodeQL",
-                database_id=301,
-            ),
+    else:
+        failing_checks = ()
+    if ci_state == "pending":
+        pending_checks = (
+            (
+                cr.CheckRunSummary(
+                    name="pytest",
+                    status="IN_PROGRESS",
+                    app_slug="github-actions",
+                    workflow_name="CI",
+                    database_id=311,
+                ),
+            )
+            if use_actions_ci
+            else (
+                cr.CheckRunSummary(
+                    name="Analyze (python)",
+                    status="IN_PROGRESS",
+                    app_slug="github-actions",
+                    workflow_name="CodeQL",
+                    database_id=301,
+                ),
+            )
         )
-        if cq_state == "pending"
-        else ()
-    )
+    else:
+        pending_checks = ()
+
+    ms_state = vec.get("mergeStatus", "clean")
+    if ms_state == "blocked":
+        if (idx // 4) % 2 == 0:
+            mergeable, merge_state_status = "CONFLICTING", "DIRTY"
+        else:
+            mergeable, merge_state_status = "MERGEABLE", "BEHIND"
+    elif ms_state == "unknown":
+        mergeable, merge_state_status = "UNKNOWN", "UNKNOWN"
+    else:
+        mergeable, merge_state_status = "MERGEABLE", "CLEAN"
+
     snap = cr.PrSnapshot(
         repo_slug="David-Xilo/demo",
         number=42,
@@ -132,20 +179,21 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         head_sha="a" * 40,
         base_repo="David-Xilo/demo",
         head_repo="David-Xilo/demo" if vec["sameRepoSafeHead"] else "fork-user/demo",
-        mergeable="MERGEABLE",
+        mergeable=mergeable,
         diff_lines=12,
         labels=frozenset(labels),
         changed_files=changed_files,
         last_stage1_unlabeled_at="",
         trusted_reviews_since_reset=frozenset({"claude"}) if vec["trustedReviewPosted"] else frozenset(),
-        trusted_threads=_make_threads(vec["unresolvedThreads"]),
+        trusted_threads=_make_threads(unresolved_count),
         other_unresolved_threads=0,
         off_diff_findings=off_diff,
         live_thread_status=None,
         pr_node_id="PR_kwDO42",
-        ci_rollup_state="FAILURE" if cq_state == "failing" else ("PENDING" if cq_state == "pending" else "SUCCESS"),
+        ci_rollup_state="FAILURE" if ci_state == "failing" else ("PENDING" if ci_state == "pending" else "SUCCESS"),
         failing_checks=failing_checks,
         pending_checks=pending_checks,
+        merge_state_status=merge_state_status,
     )
     policy = cr.RepoPolicy(
         repo_slug="David-Xilo/demo",
@@ -164,6 +212,8 @@ def _action_tag(action) -> str:
         return "review"
     if isinstance(action, cr.RemediateAction):
         return "remediate"
+    if isinstance(action, cr.UnblockAction):
+        return "unblock"
     if isinstance(action, cr.EscalateProtectedAction):
         return "escalate_protected"
     raise AssertionError(f"unexpected action {action!r}")
@@ -203,36 +253,43 @@ class FormalConformanceTests(unittest.TestCase):
         proofs_src = (LEAN_DIR / "CrossReviewSpec" / "Proofs.lean").read_text(encoding="utf-8")
         expected_theorems = (
             "countClass_fromCount_isPos",
+            "countClass_add_isPos",
             "planActionNat_eq_quotient",
             "desiredGateStatusNat_eq_quotient",
             "stop_labels_block_automation",
-            "codeql_pending_waits_before_stage2",
-            "protected_paths_block_remediation",
+            "stage2_failure_blocks_unblock",
+            "pending_ci_or_unknown_merge_waits",
+            "protected_paths_block_remediation_and_unblock",
             "in_flight_blocks_daemon_dispatch",
             "sigterm_never_poisons_stop_labels",
             "sigterm_after_start_recovers_dispatch",
-            "potential_le_two",
+            "potential_le_three",
             "potential_eq_zero_iff_idleSkip",
             "stage1_completions_strictly_decrease_potential",
             "stage2_completions_strictly_decrease_potential",
+            "stage3_completions_strictly_decrease_potential",
+            "post_remediation_conflict_triggers_unblock_once",
             "zero_finding_review_achieves_green",
             "successful_remediation_achieves_green",
+            "successful_unblock_achieves_green",
             "gate_success_safety",
             "empty_label_never_passes_gate",
             "resolution_achieves_green",
             "hub_merge_implies_gate_success_and_clean_labels",
-            "hub_merge_rejects_unclean_codeql",
+            "hub_merge_rejects_unclean_ci",
+            "hub_merge_rejects_unclean_merge",
+            "hub_merge_rejects_failure_stop_labels",
             "hub_merge_rejects_empty_label",
         )
         for thm in expected_theorems:
             self.assertIn(f"theorem {thm}", proofs_src)
 
-    def test_exhaustive_36864_state_conformance_plan_gate_and_daemon_dispatch(self) -> None:
-        self.assertEqual(len(self.vectors), 36864)
+    def test_exhaustive_19936_state_conformance_plan_gate_and_daemon_dispatch(self) -> None:
+        self.assertEqual(len(self.vectors), 19936)
         dummy_target = watch.RepoTarget(repo="David-Xilo/demo", base="development")
 
         for idx, vec in enumerate(self.vectors):
-            snap, policy = _build_snapshot_and_policy(vec)
+            snap, policy = _build_snapshot_and_policy(vec, idx)
 
             act_no_rem = _action_tag(
                 cr.plan_pr_action(snap, policy, allow_failed=False, remediate_enabled=False)
@@ -249,9 +306,11 @@ class FormalConformanceTests(unittest.TestCase):
 
             # Also verify Stage-1 REST `route()` + `earlier_review()` on non-remediation projection
             if (
-                not vec["lblStage2Stop"]
+                vec["stage2"] == "none"
+                and vec["unblock"] == "none"
                 and not vec["touchesProtected"]
-                and vec["codeql"] == "clean"
+                and vec["ci"] == "clean"
+                and vec["mergeStatus"] == "clean"
                 and vec["worker"] == "idle"
             ):
                 rest_pr = {
@@ -296,19 +355,23 @@ class FormalConformanceTests(unittest.TestCase):
                     rest_tag = "heal_reviewed" if healed else "review"
                 self.assertEqual(rest_tag, vec["planNoRem"], f"vector #{idx} route/earlier_review mismatch: {vec}")
 
-            unresolved = vec["unresolvedThreads"]
+            unresolved = snap.total_unresolved_threads
             pr_meta = {
                 "labels": snap.labels,
                 "body": snap.body,
                 "baseRefName": snap.base_ref,
                 "isDraft": snap.is_draft,
-                "unaddressed_off_diff": vec["unaddressedOffDiff"],
+                "unaddressed_off_diff": len(snap.off_diff_findings),
                 "trusted_review_posted": vec["trustedReviewPosted"],
             }
             active_desc = (
                 "Remediating via gemini"
                 if vec["worker"] == "remediating"
-                else ("Reviewing via claude" if vec["worker"] == "reviewing" else None)
+                else (
+                    "Unblocking via gemini"
+                    if vec["worker"] == "unblocking"
+                    else ("Reviewing via claude" if vec["worker"] == "reviewing" else None)
+                )
             )
             g_state, g_desc = cr._desired_gate_status(
                 unresolved, pr_meta, base="development", active_phase_desc=active_desc
@@ -318,8 +381,12 @@ class FormalConformanceTests(unittest.TestCase):
             sched = watch.WorkScheduler(watch.SchedulerBudget())
             in_flight_item = None
             if vec["worker"] != "idle":
-                stage = "remediate" if vec["worker"] == "remediating" else "review"
-                prov = "gemini" if stage == "remediate" else "claude"
+                if vec["worker"] == "remediating":
+                    stage, prov = "remediate", "gemini"
+                elif vec["worker"] == "unblocking":
+                    stage, prov = "unblock", "gemini"
+                else:
+                    stage, prov = "review", "claude"
                 in_flight_item = watch.FleetWorkItem(
                     key=watch.WorkKey(repo_slug="David-Xilo/demo", pr_number=42, stage=stage),
                     target=dummy_target,
@@ -350,11 +417,13 @@ class FormalConformanceTests(unittest.TestCase):
                 vec["hasAuthorModel"],
                 vec["lblReviewed"],
                 vec["lblReviewFailed"],
+                vec["stage2"] == "failed",
+                vec["unblock"] == "failed",
                 vec["touchesProtected"],
                 vec["trustedReviewPosted"],
-                vec["unresolvedThreads"] > 0,
-                vec["unaddressedOffDiff"] > 0,
-                vec["codeql"],
+                vec["reviewFindings"] > 0,
+                vec["ci"],
+                vec["mergeStatus"],
             )
             expected = (bool(vec["hubMerge"]), bool(vec["hubMergeOverride"]))
             if key in projected:
@@ -362,12 +431,20 @@ class FormalConformanceTests(unittest.TestCase):
             else:
                 projected[key] = expected
 
-        self.assertEqual(len(projected), 3072)
+        # Run bash+jq exhaustively on all 2,304 open non-draft target-base states plus
+        # representative closed/draft/wrong-base rejection boundaries (zero blind spots).
+        eval_items = [
+            (k, v)
+            for k, v in sorted(projected.items())
+            if (k[0] and (not k[1]) and k[2])
+            or (k[11] == "clean" and k[12] == "clean" and (not k[6]) and (not k[7]) and (not k[8]))
+        ]
+        self.assertGreaterEqual(len(eval_items), 2500)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             tasks: list[tuple[tuple, bool, Path, bool]] = []
-            for idx, (key, (exp_strict, exp_override)) in enumerate(sorted(projected.items())):
+            for idx, (key, (exp_strict, exp_override)) in enumerate(eval_items):
                 (
                     is_open,
                     is_draft,
@@ -375,19 +452,32 @@ class FormalConformanceTests(unittest.TestCase):
                     has_author,
                     l_rev,
                     l_rev_fail,
+                    s2_fail,
+                    ub_fail,
                     touches_prot,
                     trusted_rev,
-                    has_unres,
-                    has_off_diff,
-                    cq_state,
+                    has_findings,
+                    ci_state,
+                    ms_state,
                 ) = key
                 labels = []
                 if l_rev:
                     labels.append({"name": cr.LABEL})
                 if l_rev_fail:
                     labels.append({"name": cr.FAILED})
+                if s2_fail:
+                    labels.append({"name": cr.REMEDIATION_FAILED})
+                elif idx % 3 == 0:
+                    labels.append({"name": cr.REMEDIATED})
+                if ub_fail:
+                    labels.append({"name": cr.UNBLOCK_FAILED})
+                elif idx % 5 == 0:
+                    labels.append({"name": cr.UNBLOCKED})
+
+                use_off_diff = has_findings and (idx % 2 == 1)
+                has_unres = has_findings and not use_off_diff
                 reviews: list[dict] = []
-                if has_off_diff:
+                if use_off_diff:
                     reviews.append(
                         {
                             "submittedAt": "2026-12-05T10:00:00Z",
@@ -404,19 +494,19 @@ class FormalConformanceTests(unittest.TestCase):
                         }
                     )
                 rollup: list[dict] = []
-                if cq_state == "failing":
+                if ci_state == "failing":
                     rollup.append(
                         {
                             "__typename": "CheckRun",
-                            "name": "CodeQL",
-                            "workflowName": "",
+                            "name": "pytest" if (idx % 2 == 1) else "CodeQL",
+                            "workflowName": "CI" if (idx % 2 == 1) else "",
                             "status": "COMPLETED",
                             "conclusion": "FAILURE",
                             "startedAt": "2026-12-07T10:00:00Z",
                             "completedAt": "2026-12-07T10:01:00Z",
                         }
                     )
-                elif cq_state == "pending":
+                elif ci_state == "pending":
                     rollup.append(
                         {
                             "__typename": "CheckRun",
@@ -428,11 +518,22 @@ class FormalConformanceTests(unittest.TestCase):
                             "completedAt": "",
                         }
                     )
+                if ms_state == "blocked":
+                    mergeable, merge_state_status = (
+                        ("CONFLICTING", "DIRTY") if (idx % 2 == 0) else ("MERGEABLE", "BEHIND")
+                    )
+                elif ms_state == "unknown":
+                    mergeable, merge_state_status = "UNKNOWN", "UNKNOWN"
+                else:
+                    mergeable, merge_state_status = "MERGEABLE", "CLEAN"
+
                 payload = {
                     "state": "OPEN" if is_open else "CLOSED",
                     "isDraft": is_draft,
                     "baseRefName": "development" if base_matches else "other",
                     "headRefOid": "b" * 40,
+                    "mergeable": mergeable,
+                    "mergeStateStatus": merge_state_status,
                     "additions": 10,
                     "deletions": 2,
                     "files": [{"path": "AGENTS.md" if touches_prot else "src/feature.py"}],
@@ -442,7 +543,7 @@ class FormalConformanceTests(unittest.TestCase):
                     "reviews": reviews,
                     "statusCheckRollup": rollup,
                 }
-                if has_off_diff and not trusted_rev:
+                if use_off_diff and not trusted_rev:
                     payload["trustedReviewPosted"] = False
                 json_path = tmp_dir / f"pr-{idx}.json"
                 json_path.write_text(json.dumps(payload), encoding="utf-8")

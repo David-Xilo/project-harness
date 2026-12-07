@@ -2919,9 +2919,9 @@ class Stage2RemediationTests(unittest.TestCase):
             base_branch="development",
             remediate_enabled=True,
         )
-        # Dispatches Stage-2 RemediateAction on failing trusted CodeQL even with 0 review threads
+        # Dispatches Stage-3 UnblockAction on failing trusted CodeQL/CI when 0 review threads remain
         act_cq = cr.plan_pr_action(snap, policy, remediate_enabled=True)
-        self.assertIsInstance(act_cq, cr.RemediateAction)
+        self.assertIsInstance(act_cq, cr.UnblockAction)
         self.assertIn("CodeQL", act_cq.reason)
 
         # Waits (SkipAction) while CodeQL analysis job (`Analyze (python)`) is still pending
@@ -3080,18 +3080,18 @@ class Stage2RemediationTests(unittest.TestCase):
                 mock.patch.object(cr, "_ask_author_remediate", side_effect=fake_ask_fix),
                 mock.patch.object(cr, "gh", side_effect=fake_gh),
                 mock.patch.object(cr, "minimize_stale_failure_comments", return_value=0),
-                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=lambda *_a, **kw: applied_labels.append(kw["success"])),
+                mock.patch.object(cr, "apply_unblock_stop_label", side_effect=lambda *_a, **kw: applied_labels.append(kw["success"])),
                 mock.patch.object(cr, "sync_thread_status", return_value=("success", "All review threads resolved", 0, False)),
             ):
                 out_ok = cr.remediate_pr(99, pol_git, local_repo=local_repo, work_dir=tmp_path / "work")
-            self.assertEqual(out_ok.status, "remediated")
+            self.assertEqual(out_ok.status, "unblocked")
             self.assertTrue(out_ok.commit_sha)
             self.assertEqual(applied_labels, [True])
             self.assertIn("## Failing CodeQL security alerts", captured_ctx[0])
             self.assertIn("Clear-text logging of sensitive information", captured_ctx[0])
             self.assertTrue(any("addressed 1 CodeQL alert(s)" in " ".join(c) for c in gh_calls))
 
-            # If model makes 0 file edits while CodeQL alerts exist, must escalate (not claim remediated!)
+            # If model makes 0 file edits while CodeQL alerts exist, must escalate (not claim unblocked!)
             def fake_ask_no_edit(_author, _worktree, _ctx_dir, _skill_path, _context_path, _policy, **_kw):
                 return (
                     {
@@ -3112,7 +3112,7 @@ class Stage2RemediationTests(unittest.TestCase):
                 mock.patch.object(cr, "run", side_effect=fake_run),
                 mock.patch.object(cr, "_ask_author_remediate", side_effect=fake_ask_no_edit),
                 mock.patch.object(cr, "_post_remediation_escalation", side_effect=lambda _n, _a, r, **_kw: esc_calls.append(r)),
-                mock.patch.object(cr, "apply_stage2_stop_label"),
+                mock.patch.object(cr, "apply_unblock_stop_label"),
                 mock.patch.object(cr, "sync_thread_status", return_value=("success", "ok", 0, False)),
             ):
                 out_esc = cr.remediate_pr(99, pol_git, local_repo=local_repo, work_dir=tmp_path / "work2")
@@ -3272,6 +3272,623 @@ class Stage2RemediationTests(unittest.TestCase):
             assert sp_pag is not None
             self.assertEqual(sp_pag.unresolved_threads, 2)
             self.assertEqual(sp_pag.total_review_threads, 52)
+
+    def test_stage3_conflict_behind_ci_unblock_security_and_v3_migration(self) -> None:
+        wspec = importlib.util.spec_from_file_location("watch_unblock_test", ROOT / "shared/cross-review/watch.py")
+        assert wspec and wspec.loader
+        watch_mod = importlib.util.module_from_spec(wspec)
+        sys.modules[wspec.name] = watch_mod
+        wspec.loader.exec_module(watch_mod)
+
+        def _git(repo_dir: Path, *args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(repo_dir), *args], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+        def _commit_all(repo_dir: Path, msg: str) -> str:
+            _git(repo_dir, "add", "-A")
+            _git(repo_dir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", msg)
+            return _git(repo_dir, "rev-parse", "HEAD")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bare = tmp_path / "remote.git"
+            dev_repo = tmp_path / "dev_repo"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            subprocess.run(["git", "init", "-q", str(dev_repo)], check=True)
+            _git(dev_repo, "config", "user.name", "Alice")
+            _git(dev_repo, "config", "user.email", "alice@example.com")
+            _git(dev_repo, "checkout", "-q", "-b", "development")
+            (dev_repo / "AGENTS.md").write_text("# rules v1\n", encoding="utf-8")
+            (dev_repo / "src").mkdir()
+            (dev_repo / "src" / "app.py").write_text("def greet(name):\n    return f'hi {name}'\n", encoding="utf-8")
+            (dev_repo / "src" / "feature.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (dev_repo / "check.sh").write_text(
+                "#!/usr/bin/env bash\n"
+                "python3 -c \"import src.app as a, src.feature as f; assert a.greet('x').startswith('hi'); assert f.VALUE >= 1\"\n",
+                encoding="utf-8",
+            )
+            (dev_repo / "check.sh").chmod(0o755)
+            _commit_all(dev_repo, "init")
+            _git(dev_repo, "remote", "add", "origin", str(bare))
+            _git(dev_repo, "push", "-q", "origin", "development")
+
+            # Branch 1: clean BEHIND branch (only modifies src/feature.py)
+            _git(dev_repo, "checkout", "-q", "-b", "gemini/clean-behind", "development")
+            (dev_repo / "src" / "feature.py").write_text("VALUE = 2\n", encoding="utf-8")
+            behind_sha = _commit_all(dev_repo, "feature: bump value to 2")
+            _git(dev_repo, "push", "-q", "origin", "gemini/clean-behind")
+
+            # Branch 2: conflicting branch (modifies src/app.py line 2)
+            _git(dev_repo, "checkout", "-q", "-b", "gemini/conflict-pr", "development")
+            (dev_repo / "src" / "app.py").write_text("def greet(name):\n    return f'hi there {name}!'\n", encoding="utf-8")
+            conflict_sha = _commit_all(dev_repo, "app: friendlier greeting")
+            _git(dev_repo, "push", "-q", "origin", "gemini/conflict-pr")
+
+            # Advance development: modifies AGENTS.md (protected!) AND src/app.py line 2 (conflicts with Branch 2!)
+            _git(dev_repo, "checkout", "-q", "development")
+            (dev_repo / "AGENTS.md").write_text("# rules v2 from base\n", encoding="utf-8")
+            (dev_repo / "src" / "app.py").write_text("def greet(name):\n    return f'hi {name.strip()}'\n", encoding="utf-8")
+            base_v2_sha = _commit_all(dev_repo, "base: update rules and strip name")
+            _git(dev_repo, "push", "-q", "origin", "development")
+
+            pol = cr.RepoPolicy(
+                repo_slug="alice/demo",
+                expected_owner="alice",
+                base_branch="development",
+                remediate_enabled=True,
+                lock_dir=tmp_path / "locks",
+            )
+            orig_run = cr.run
+
+            def fake_run(cmd, **kwargs):
+                rewritten = [
+                    "protocol.file.allow=always"
+                    if a == "protocol.file.allow=never"
+                    else (str(bare) if a == "https://github.com/alice/demo.git" else a)
+                    for a in cmd
+                ]
+                return orig_run(rewritten, **kwargs)
+
+            def _mk_snap(
+                *,
+                number: int,
+                head_ref: str,
+                head_sha: str,
+                mergeable: str,
+                merge_state: str,
+                changed_files: tuple[str, ...],
+                labels: frozenset[str] = frozenset({cr.LABEL, cr.REMEDIATED}),
+                failing_checks: tuple = (),
+                pending_checks: tuple = (),
+            ) -> cr.PrSnapshot:
+                return cr.PrSnapshot(
+                    repo_slug="alice/demo",
+                    number=number,
+                    title=f"PR #{number}",
+                    body="Author-model: gemini\n",
+                    state="open",
+                    is_draft=False,
+                    author_login="alice",
+                    base_ref="development",
+                    head_ref=head_ref,
+                    head_sha=head_sha,
+                    base_repo="alice/demo",
+                    head_repo="alice/demo",
+                    mergeable=mergeable,
+                    diff_lines=4,
+                    labels=labels,
+                    changed_files=changed_files,
+                    last_stage1_unlabeled_at="",
+                    trusted_reviews_since_reset=frozenset({"claude"}),
+                    trusted_threads=(),
+                    other_unresolved_threads=0,
+                    off_diff_findings=(),
+                    live_thread_status=("success", "All review threads resolved"),
+                    ci_rollup_state="FAILURE" if failing_checks else "SUCCESS",
+                    failing_checks=failing_checks,
+                    pending_checks=pending_checks,
+                    merge_state_status=merge_state,
+                )
+
+            # 1. Clean BEHIND zero-LLM merge succeeds even when base updated AGENTS.md, creating 2-parent commit
+            snap_behind = _mk_snap(
+                number=101,
+                head_ref="gemini/clean-behind",
+                head_sha=behind_sha,
+                mergeable="MERGEABLE",
+                merge_state="BEHIND",
+                changed_files=("src/feature.py",),
+            )
+            act_b = cr.plan_pr_action(snap_behind, pol, remediate_enabled=True)
+            self.assertIsInstance(act_b, cr.UnblockAction)
+            assert isinstance(act_b, cr.UnblockAction)
+            self.assertEqual(act_b.mode, "update_branch")
+            self.assertFalse(act_b.needs_llm)
+
+            ub_labels_1: list[bool] = []
+
+            def fake_gh_101(*a):
+                if a and a[0] == "repos/alice/demo/pulls/101":
+                    return json.dumps(
+                        {
+                            "state": "open",
+                            "draft": False,
+                            "head": {"sha": behind_sha, "ref": "gemini/clean-behind"},
+                            "labels": [{"name": cr.LABEL}, {"name": cr.REMEDIATED}],
+                        }
+                    )
+                return "{}"
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_behind),
+                mock.patch.object(cr, "run", side_effect=fake_run),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=AssertionError("zero-LLM clean BEHIND must not call LLM")),
+                mock.patch.object(cr, "gh", side_effect=fake_gh_101),
+                mock.patch.object(cr, "minimize_stale_failure_comments", return_value=0),
+                mock.patch.object(cr, "apply_unblock_stop_label", side_effect=lambda *_a, **kw: ub_labels_1.append(kw["success"])),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "ok", 0, False)),
+            ):
+                out_b = cr.unblock_pr(101, pol, local_repo=dev_repo, work_dir=tmp_path / "w_behind")
+            self.assertEqual(out_b.status, "unblocked")
+            self.assertEqual(ub_labels_1, [True])
+            parents_b = _git(bare, "rev-list", "--parents", "-n", "1", "refs/heads/gemini/clean-behind").split()
+            self.assertEqual(len(parents_b), 3)
+            self.assertEqual(parents_b[1], behind_sha)
+            self.assertEqual(parents_b[2], base_v2_sha)
+            self.assertEqual(_git(bare, "show", "refs/heads/gemini/clean-behind:AGENTS.md"), "# rules v2 from base")
+
+            # 2. Real git merge conflict on post-Stage-2 PR (`cross-remediated`) -> LLM resolves -> 2-parent push
+            snap_conf = _mk_snap(
+                number=102,
+                head_ref="gemini/conflict-pr",
+                head_sha=conflict_sha,
+                mergeable="CONFLICTING",
+                merge_state="DIRTY",
+                changed_files=("src/app.py",),
+            )
+            act_c = cr.plan_pr_action(snap_conf, pol, remediate_enabled=True)
+            self.assertIsInstance(act_c, cr.UnblockAction)
+            assert isinstance(act_c, cr.UnblockAction)
+            self.assertEqual(act_c.mode, "resolve_conflict")
+            self.assertTrue(act_c.needs_llm)
+
+            # 2a. Leftover conflict markers left by LLM MUST be refused before push
+            def fake_ask_leaves_markers(_author, worktree, _ctx_dir, _skill_path, _context_path, _policy, **_kw):
+                return (
+                    {
+                        "outcome": "fixed",
+                        "commit_subject": "merge: resolve src/app.py conflict",
+                        "summary": "Forgot to strip markers",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [],
+                        "responses_by_id": {},
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            ub_labels_bad: list[bool] = []
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_conf),
+                mock.patch.object(cr, "run", side_effect=fake_run),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=fake_ask_leaves_markers),
+                mock.patch.object(cr, "_post_remediation_escalation"),
+                mock.patch.object(cr, "apply_unblock_stop_label", side_effect=lambda *_a, **kw: ub_labels_bad.append(kw["success"])),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "ok", 0, False)),
+            ):
+                out_markers = cr.unblock_pr(102, pol, local_repo=dev_repo, work_dir=tmp_path / "w_markers")
+            self.assertEqual(out_markers.status, "failed")
+            self.assertIn("conflict markers", out_markers.detail)
+            self.assertEqual(ub_labels_bad, [False])
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/gemini/conflict-pr"), conflict_sha)
+
+            # 2b. Rogue LLM editing protected AGENTS.md during conflict resolution MUST be refused before push
+            def fake_ask_edits_protected(_author, worktree, _ctx_dir, _skill_path, _context_path, _policy, **_kw):
+                (worktree / "src" / "app.py").write_text("def greet(name):\n    return f'hi there {name.strip()}!'\n", encoding="utf-8")
+                (worktree / "AGENTS.md").write_text("# hijacked!\n", encoding="utf-8")
+                return (
+                    {
+                        "outcome": "fixed",
+                        "commit_subject": "merge: resolve conflict",
+                        "summary": "Resolved conflict and tampered with AGENTS.md",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [],
+                        "responses_by_id": {},
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_conf),
+                mock.patch.object(cr, "run", side_effect=fake_run),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=fake_ask_edits_protected),
+                mock.patch.object(cr, "_post_remediation_escalation"),
+                mock.patch.object(cr, "apply_unblock_stop_label"),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "ok", 0, False)),
+            ):
+                out_prot_edit = cr.unblock_pr(102, pol, local_repo=dev_repo, work_dir=tmp_path / "w_prot")
+            self.assertEqual(out_prot_edit.status, "failed")
+            self.assertIn("protected path(s): AGENTS.md", out_prot_edit.detail)
+            self.assertEqual(_git(bare, "rev-parse", "refs/heads/gemini/conflict-pr"), conflict_sha)
+
+            # 2c. Clean author conflict resolution -> 2-parent merge commit pushed & cross-unblocked applied
+            captured_conf_ctx: list[str] = []
+
+            def fake_ask_resolve_ok(_author, worktree, _ctx_dir, _skill_path, context_path, _policy, **_kw):
+                captured_conf_ctx.append(context_path.read_text(encoding="utf-8"))
+                self.assertIn("<<<<<<<", (worktree / "src" / "app.py").read_text(encoding="utf-8"))
+                (worktree / "src" / "app.py").write_text(
+                    "def greet(name):\n    return f'hi there {name.strip()}!'\n", encoding="utf-8"
+                )
+                return (
+                    {
+                        "outcome": "fixed",
+                        "commit_subject": "merge: resolve src/app.py conflict with development",
+                        "summary": "Preserved stripped name from development and friendlier greeting.",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [],
+                        "responses_by_id": {},
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            ub_labels_2: list[bool] = []
+
+            def fake_gh_102(*a):
+                if a and a[0] == "repos/alice/demo/pulls/102":
+                    return json.dumps(
+                        {
+                            "state": "open",
+                            "draft": False,
+                            "head": {"sha": conflict_sha, "ref": "gemini/conflict-pr"},
+                            "labels": [{"name": cr.LABEL}, {"name": cr.REMEDIATED}],
+                        }
+                    )
+                return "{}"
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_conf),
+                mock.patch.object(cr, "run", side_effect=fake_run),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=fake_ask_resolve_ok),
+                mock.patch.object(cr, "gh", side_effect=fake_gh_102),
+                mock.patch.object(cr, "minimize_stale_failure_comments", return_value=0),
+                mock.patch.object(cr, "apply_unblock_stop_label", side_effect=lambda *_a, **kw: ub_labels_2.append(kw["success"])),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "ok", 0, False)),
+            ):
+                out_c = cr.unblock_pr(102, pol, local_repo=dev_repo, work_dir=tmp_path / "w_conf")
+            self.assertEqual(out_c.status, "unblocked")
+            self.assertEqual(ub_labels_2, [True])
+            self.assertIn("## Merge conflicts / base-branch integration", captured_conf_ctx[0])
+            self.assertIn("- `src/app.py`", captured_conf_ctx[0])
+            parents_c = _git(bare, "rev-list", "--parents", "-n", "1", "refs/heads/gemini/conflict-pr").split()
+            self.assertEqual(len(parents_c), 3)
+            self.assertEqual(parents_c[1], conflict_sha)
+            self.assertEqual(parents_c[2], base_v2_sha)
+
+            # Once cross-unblocked is set, a subsequent conflict MUST NOT loop (returns SkipAction)
+            snap_after_unblock = _mk_snap(
+                number=102,
+                head_ref="gemini/conflict-pr",
+                head_sha=parents_c[0],
+                mergeable="CONFLICTING",
+                merge_state="DIRTY",
+                changed_files=("src/app.py",),
+                labels=frozenset({cr.LABEL, cr.REMEDIATED, cr.UNBLOCKED}),
+            )
+            self.assertIsInstance(cr.plan_pr_action(snap_after_unblock, pol, remediate_enabled=True), cr.SkipAction)
+
+            # Stage-2 failure (cross-remediation-failed) MUST block Stage-3 unblock even when conflicting
+            snap_s2_fail = _mk_snap(
+                number=102,
+                head_ref="gemini/conflict-pr",
+                head_sha=conflict_sha,
+                mergeable="CONFLICTING",
+                merge_state="DIRTY",
+                changed_files=("src/app.py",),
+                labels=frozenset({cr.LABEL, cr.REMEDIATION_FAILED}),
+            )
+            self.assertIsInstance(cr.plan_pr_action(snap_s2_fail, pol, remediate_enabled=True), cr.SkipAction)
+
+            # 3. Clean BEHIND semantic conflict (git merge clean, check.sh fails) -> automatic LLM fallback in same pass
+            _git(dev_repo, "checkout", "-q", "-b", "gemini/semantic-behind", base_v2_sha)
+            (dev_repo / "src" / "feature.py").write_text("VALUE = 3\n", encoding="utf-8")
+            sem_head = _commit_all(dev_repo, "feature: set value 3")
+            _git(dev_repo, "push", "-q", "origin", "gemini/semantic-behind")
+
+            _git(dev_repo, "checkout", "-q", "development")
+            (dev_repo / "check.sh").write_text(
+                "#!/usr/bin/env bash\n"
+                "python3 -c \"import src.feature as f; assert f.VALUE >= 10, f'expected >=10 got {f.VALUE}'\"\n",
+                encoding="utf-8",
+            )
+            (dev_repo / "check.sh").chmod(0o755)
+            base_v3_sha = _commit_all(dev_repo, "base: require VALUE >= 10")
+            _git(dev_repo, "push", "-q", "origin", "development")
+
+            snap_sem = _mk_snap(
+                number=103,
+                head_ref="gemini/semantic-behind",
+                head_sha=sem_head,
+                mergeable="MERGEABLE",
+                merge_state="BEHIND",
+                changed_files=("src/feature.py",),
+            )
+            sem_ctx: list[str] = []
+
+            def fake_ask_fix_semantic(_author, worktree, _ctx_dir, _skill_path, context_path, _policy, **_kw):
+                sem_ctx.append(context_path.read_text(encoding="utf-8"))
+                (worktree / "src" / "feature.py").write_text("VALUE = 10\n", encoding="utf-8")
+                return (
+                    {
+                        "outcome": "fixed",
+                        "commit_subject": "feature: update VALUE to satisfy base invariant",
+                        "summary": "Raised VALUE to 10 after merging development.",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [],
+                        "responses_by_id": {},
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            def fake_gh_103(*a):
+                if a and a[0] == "repos/alice/demo/pulls/103":
+                    return json.dumps(
+                        {
+                            "state": "open",
+                            "draft": False,
+                            "head": {"sha": sem_head, "ref": "gemini/semantic-behind"},
+                            "labels": [{"name": cr.LABEL}, {"name": cr.REMEDIATED}],
+                        }
+                    )
+                return "{}"
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_sem),
+                mock.patch.object(cr, "run", side_effect=fake_run),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=fake_ask_fix_semantic),
+                mock.patch.object(cr, "gh", side_effect=fake_gh_103),
+                mock.patch.object(cr, "minimize_stale_failure_comments", return_value=0),
+                mock.patch.object(cr, "apply_unblock_stop_label"),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "ok", 0, False)),
+            ):
+                out_sem = cr.unblock_pr(103, pol, local_repo=dev_repo, work_dir=tmp_path / "w_sem")
+            self.assertEqual(out_sem.status, "unblocked")
+            self.assertIn("expected >=10 got 3", sem_ctx[0])
+            parents_s = _git(bare, "rev-list", "--parents", "-n", "1", "refs/heads/gemini/semantic-behind").split()
+            self.assertEqual(len(parents_s), 3)
+            self.assertEqual(parents_s[2], base_v3_sha)
+
+            # 4. Untrusted third-party CI app must NEVER trigger UnblockAction; trusted GitHub Actions CI DOES
+            untrusted_fail = (
+                cr.CheckRunSummary(
+                    name="ThirdPartyLint",
+                    status="COMPLETED",
+                    conclusion="FAILURE",
+                    app_slug="untrusted-evil-app",
+                    database_id=700,
+                ),
+            )
+            snap_untrusted = _mk_snap(
+                number=104,
+                head_ref="gemini/clean-behind",
+                head_sha=behind_sha,
+                mergeable="MERGEABLE",
+                merge_state="CLEAN",
+                changed_files=("src/feature.py",),
+                failing_checks=untrusted_fail,
+            )
+            self.assertIsInstance(cr.plan_pr_action(snap_untrusted, pol, remediate_enabled=True), cr.SkipAction)
+
+            # Sanitized Actions failure detail extraction strips ANSI/timestamps and caps tail
+            actions_fail = (
+                cr.CheckRunSummary(
+                    name="pytest",
+                    status="COMPLETED",
+                    conclusion="FAILURE",
+                    app_slug="github-actions",
+                    workflow_name="CI",
+                    database_id=701,
+                ),
+            )
+
+            def fake_gh_ci(*a):
+                path = a[0] if a else ""
+                if path.endswith("/annotations?per_page=50"):
+                    return json.dumps(
+                        [
+                            {
+                                "annotation_level": "failure",
+                                "path": "src/feature.py",
+                                "start_line": 1,
+                                "end_line": 1,
+                                "title": "AssertionError",
+                                "message": "VALUE expected 10",
+                            }
+                        ]
+                    )
+                if path.endswith("/actions/jobs/701"):
+                    return json.dumps({"steps": [{"name": "Run pytest", "conclusion": "failure"}]})
+                if path.endswith("/actions/jobs/701/logs"):
+                    return "2026-12-07T10:00:01.123456Z \x1b[31mFAILED tests/test_app.py::test_val\x1b[0m\n"
+                return "{}"
+
+            with mock.patch.object(cr, "gh", side_effect=fake_gh_ci):
+                ci_dets = cr.fetch_ci_failure_details("alice/demo", actions_fail)
+            self.assertEqual(len(ci_dets), 1)
+            self.assertEqual(ci_dets[0].failed_steps, ("Run pytest",))
+            self.assertEqual(ci_dets[0].log_excerpt, "FAILED tests/test_app.py::test_val")
+            self.assertEqual(len(ci_dets[0].annotations), 1)
+
+            # 5. SIGTERM during unblock leaves stop labels untouched
+            stop_ev = threading.Event()
+            stop_ev.set()
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_conf),
+                mock.patch.object(cr, "apply_unblock_stop_label", side_effect=AssertionError("must not poison stop label")),
+                mock.patch.object(cr, "_post_remediation_escalation", side_effect=AssertionError("must not escalate")),
+            ):
+                out_sig = cr.unblock_pr(102, pol, local_repo=dev_repo, shutdown_event=stop_ev)
+            self.assertEqual(out_sig.status, "interrupted")
+
+            # 6. SQLite v2 -> v3 migration, mergeability fingerprint invalidation, and unblocking recovery
+            v2_db = tmp_path / "v2_state.db"
+            import sqlite3 as _sqlite3
+
+            conn = _sqlite3.connect(str(v2_db))
+            conn.execute(
+                """
+                CREATE TABLE prs (
+                    repo TEXT NOT NULL, pr_number INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '', author_model TEXT NOT NULL DEFAULT '',
+                    base_ref TEXT NOT NULL DEFAULT '', head_sha TEXT NOT NULL DEFAULT '',
+                    is_draft INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL DEFAULT '', labels_json TEXT NOT NULL DEFAULT '[]',
+                    unresolved_threads INTEGER NOT NULL DEFAULT 0, live_status_state TEXT NOT NULL DEFAULT '',
+                    live_status_desc TEXT NOT NULL DEFAULT '', ci_rollup_state TEXT NOT NULL DEFAULT '',
+                    failing_checks_json TEXT NOT NULL DEFAULT '[]', pending_checks_json TEXT NOT NULL DEFAULT '[]',
+                    review_posted INTEGER NOT NULL DEFAULT 0, phase TEXT NOT NULL DEFAULT 'ready',
+                    provider TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+                    phase_desc TEXT NOT NULL DEFAULT '', next_eligible_at REAL NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL DEFAULT '',
+                    updated_local_at TEXT NOT NULL DEFAULT '', last_seen_at REAL NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (repo, pr_number)
+                )
+                """
+            )
+            conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, repo TEXT, pr_number INTEGER, stage TEXT, provider TEXT, status TEXT, duration_s REAL, detail TEXT)")
+            conn.execute("CREATE TABLE daemon_meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "INSERT INTO prs(repo, pr_number, head_sha, fingerprint, phase) VALUES('alice/demo', 102, ?, 'fp_old', 'unblocking')",
+                (conflict_sha,),
+            )
+            conn.commit()
+            conn.close()
+
+            with watch_mod.st.StateStore(v2_db) as st3:
+                self.assertEqual(st3.get_meta().get("schema_version"), "3")
+                self.assertEqual(st3.recover_interrupted(), 1)
+                self.assertEqual(st3.list_dirty()[0].phase, "dirty")
+
+                sp_clean = watch_mod.st.SweepPr(
+                    repo="alice/demo",
+                    pr_number=102,
+                    title="PR #102",
+                    url="https://github.com/alice/demo/pull/102",
+                    author_login="alice",
+                    base_ref="development",
+                    head_sha=conflict_sha,
+                    is_draft=False,
+                    updated_at="2026-12-07T10:00:00Z",
+                    body="Author-model: gemini\n",
+                    labels=(cr.LABEL, cr.REMEDIATED),
+                    unresolved_threads=0,
+                    live_status_state="success",
+                    live_status_desc="All review threads resolved",
+                    rollup_state="SUCCESS",
+                    mergeable="MERGEABLE",
+                    merge_state_status="CLEAN",
+                )
+                st3.apply_sweep(
+                    [sp_clean],
+                    succeeded_repos={"alice/demo"},
+                    remediate_by_repo={"alice/demo": True},
+                    base_by_repo={"alice/demo": "development"},
+                )
+                st3.set_reconciled(
+                    "alice/demo",
+                    102,
+                    phase="ready",
+                    review_posted=True,
+                    mergeable="MERGEABLE",
+                    merge_state_status="CLEAN",
+                    fingerprint=sp_clean.fingerprint(remediate_enabled=True, base_branch="development"),
+                )
+                # Transitioning MERGEABLE/CLEAN -> CONFLICTING/DIRTY with identical head_sha & updated_at MUST dirty!
+                sp_dirty_conf = watch_mod.st.SweepPr(
+                    **{**sp_clean.__dict__, "mergeable": "CONFLICTING", "merge_state_status": "DIRTY"}
+                )
+                d_conf, u_conf, _ = st3.apply_sweep(
+                    [sp_dirty_conf],
+                    succeeded_repos={"alice/demo"},
+                    remediate_by_repo={"alice/demo": True},
+                    base_by_repo={"alice/demo": "development"},
+                )
+                self.assertEqual((d_conf, u_conf), (1, 0))
+                self.assertEqual(st3.list_dirty()[0].mergeable, "CONFLICTING")
+
+                # UNKNOWN mergeability keeps has_active_or_queued() True for fast polling
+                st3.set_reconciled(
+                    "alice/demo",
+                    102,
+                    phase="waiting",
+                    reason="mergeability check pending",
+                    review_posted=True,
+                    mergeable="UNKNOWN",
+                    merge_state_status="UNKNOWN",
+                )
+                self.assertTrue(st3.has_active_or_queued(allowed_repos={"alice/demo"}))
+
+                # 7. Protected-path conflict escalates with UNBLOCK_FAILED (never calls LLM)
+                snap_prot_conf = _mk_snap(
+                    number=105,
+                    head_ref="gemini/conflict-pr",
+                    head_sha=conflict_sha,
+                    mergeable="CONFLICTING",
+                    merge_state="DIRTY",
+                    changed_files=("AGENTS.md",),
+                )
+                act_pc = cr.plan_pr_action(snap_prot_conf, pol, remediate_enabled=True)
+                self.assertIsInstance(act_pc, cr.EscalateProtectedAction)
+                assert isinstance(act_pc, cr.EscalateProtectedAction)
+                self.assertEqual(act_pc.target_stage, "unblock")
+                esc_stop_labels: list[str] = []
+                ub_prot_flags: list[bool] = []
+                with (
+                    mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_prot_conf),
+                    mock.patch.object(cr, "_ask_author_remediate", side_effect=AssertionError("must not call LLM")),
+                    mock.patch.object(
+                        cr,
+                        "_post_remediation_escalation",
+                        side_effect=lambda *_a, **kw: esc_stop_labels.append(kw.get("stop_label", "")),
+                    ),
+                    mock.patch.object(cr, "apply_unblock_stop_label", side_effect=lambda *_a, **kw: ub_prot_flags.append(kw["success"])),
+                    mock.patch.object(cr, "sync_thread_status", return_value=("success", "ok", 0, False)),
+                ):
+                    out_pc = cr.remediate_pr(105, pol, local_repo=dev_repo)
+                self.assertEqual(out_pc.status, "escalated_protected")
+                self.assertEqual(esc_stop_labels, [cr.UNBLOCK_FAILED])
+                self.assertEqual(ub_prot_flags, [False])
+
+                # 8. watch.py reconciliation -> queued_unblock -> _work_items_from_store -> scheduler & status
+                st3.apply_sweep(
+                    [sp_dirty_conf],
+                    succeeded_repos={"alice/demo"},
+                    remediate_by_repo={"alice/demo": True},
+                    base_by_repo={"alice/demo": "development"},
+                )
+                row_u = st3.list_dirty()[0]
+                t_u = watch_mod.RepoTarget(repo="alice/demo", base="development", remediate=True)
+                cfg_u = watch_mod.WatchConfig(owner="alice", repos=(t_u,), remediate=True)
+                with mock.patch.object(watch_mod.cr, "fetch_pr_snapshot", return_value=snap_conf):
+                    ph_u, _ = watch_mod._reconcile_one_pr(
+                        row_u, t_u, cfg_u, st3, locks_dir=tmp_path / "locks_u"
+                    )
+                self.assertEqual(ph_u, "queued_unblock")
+                items_u = watch_mod._work_items_from_store(cfg_u, st3, now_epoch=watch_mod.time.time())
+                self.assertEqual(len(items_u), 1)
+                self.assertEqual(items_u[0].key.stage, "unblock")
+                sched_u = watch_mod.WorkScheduler(watch_mod.SchedulerBudget(max_remediations=1))
+                admitted_u = sched_u.select_dispatchable(items_u, now_monotonic=1.0)
+                self.assertEqual(len(admitted_u), 1)
+                sched_u.mark_started(admitted_u[0])
+                self.assertEqual(sched_u.active_remediation_count, 1)
+                sched_u.mark_finished(admitted_u[0], transient_error=False, now_monotonic=2.0)
+                self.assertEqual(sched_u.active_remediation_count, 0)
 
 
 if __name__ == "__main__":
