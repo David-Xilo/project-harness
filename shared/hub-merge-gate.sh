@@ -309,6 +309,35 @@ if [[ -n "$off_diff_or_gate_failure" ]]; then
   reject "$off_diff_or_gate_failure"
 fi
 
+# Reject PRs with failing or pending external checks (CodeQL, CI workflows, status contexts) in statusCheckRollup.
+external_ci_failure="$(printf '%s' "$payload" | jq -r '
+  def ext_checks:
+    [(.statusCheckRollup // [])[] | select((.context // "") != "cross-review/threads")];
+  def is_pending:
+    if (.context // "") != "" then
+      ((.state // "" | ascii_upcase) | (. == "PENDING" or . == "EXPECTED"))
+    else
+      ((.status // "" | ascii_upcase) | (. == "QUEUED" or . == "IN_PROGRESS" or . == "WAITING" or . == "PENDING" or . == "REQUESTED"))
+    end;
+  def is_failing:
+    if (.context // "") != "" then
+      ((.state // "" | ascii_upcase) | (. == "FAILURE" or . == "ERROR"))
+    else
+      ((.conclusion // "" | ascii_upcase) | (. == "FAILURE" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE" or . == "CANCELLED"))
+    end;
+  def chk_name: (.name // .context // "check");
+  (ext_checks | map(select(is_failing) | chk_name) | unique) as $fail |
+  (ext_checks | map(select((is_failing | not) and is_pending) | chk_name) | unique) as $pend |
+  [
+    (if ($fail | length) > 0 then "PR has failing check(s): \($fail[:5] | join(", "))" else empty end),
+    (if ($pend | length) > 0 then "PR has pending check(s): \($pend[:5] | join(", "))" else empty end)
+  ] | .[]
+')"
+while IFS= read -r ci_reason; do
+  [[ -n "$ci_reason" ]] || continue
+  reject "$ci_reason"
+done <<<"$external_ci_failure"
+
 # Reject PRs carrying cross-review-failed, and require completed cross-model review
 # when Author-model: or --require-cross-review applies (unless --allow-unreviewed).
 has_cross_reviewed=0

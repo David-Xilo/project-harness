@@ -353,12 +353,13 @@ def _pr_selection_fields(*, include_reviews: bool) -> str:
     return (
         "number title url updatedAt isDraft baseRefName headRefOid body "
         "author { login } "
-        "labels(first: 30) { nodes { name } } "
-        "reviewThreads(first: 100) { nodes { isResolved } } "
+        "labels(first: 15) { nodes { name } } "
+        "reviewThreads(first: 30) { totalCount nodes { isResolved } } "
         f"{extra}"
-        "commits(last: 1) { nodes { commit { oid status { "
-        f"context(name: {json.dumps(cr.THREAD_STATUS_CONTEXT)}) {{ state description }} "
-        "} } } }"
+        "commits(last: 1) { nodes { commit { oid "
+        f"status {{ context(name: {json.dumps(cr.THREAD_STATUS_CONTEXT)}) {{ state description }} }} "
+        "statusCheckRollup { state } "
+        "} } }"
     )
 
 
@@ -425,10 +426,13 @@ def _parse_swept_pr_node(
             if isinstance(lbl, dict) and lbl.get("name")
         )
     )
-    t_nodes = ((node.get("reviewThreads") or {}).get("nodes")) or []
+    rt_obj = node.get("reviewThreads") or {}
+    t_nodes = rt_obj.get("nodes") or []
     unresolved = sum(1 for t in t_nodes if isinstance(t, dict) and not t.get("isResolved"))
+    tc_raw = rt_obj.get("totalCount")
+    total_threads = int(tc_raw) if isinstance(tc_raw, int) and not isinstance(tc_raw, bool) else len(t_nodes)
 
-    st_state, st_desc = "", ""
+    st_state, st_desc, rollup_state = "", "", ""
     c_nodes = ((node.get("commits") or {}).get("nodes")) or []
     if c_nodes:
         commit = (c_nodes[0] or {}).get("commit") or {}
@@ -438,6 +442,9 @@ def _parse_swept_pr_node(
             if isinstance(ctx, dict) and ctx.get("state"):
                 st_state = str(ctx["state"]).lower()
                 st_desc = str(ctx.get("description") or "")
+            rollup = commit.get("statusCheckRollup")
+            if isinstance(rollup, dict) and rollup.get("state"):
+                rollup_state = str(rollup["state"]).upper()
 
     trusted_posted = False
     if include_reviews:
@@ -472,6 +479,8 @@ def _parse_swept_pr_node(
         unresolved_threads=unresolved,
         live_status_state=st_state,
         live_status_desc=st_desc,
+        rollup_state=rollup_state,
+        total_review_threads=total_threads,
     )
     return sp, trusted_posted
 
@@ -493,7 +502,7 @@ def _paginate_repo_open_prs(
         q = (
             "query { rateLimit { cost remaining resetAt } "
             f"repo: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ "
-            f"pullRequests(states: [OPEN], first: 50, after: {json.dumps(cur)}, "
+            f"pullRequests(states: [OPEN], first: 30, after: {json.dumps(cur)}, "
             f"orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ "
             f"pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }} }}"
         )
@@ -545,7 +554,7 @@ def sweep_open_prs(
             alias_map[alias] = target
             repo_queries.append(
                 f"{alias}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ "
-                "pullRequests(states: [OPEN], first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { "
+                "pullRequests(states: [OPEN], first: 15, orderBy: {field: UPDATED_AT, direction: DESC}) { "
                 f"pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }}"
             )
         query = "query { rateLimit { cost remaining resetAt } " + " ".join(repo_queries) + " }"
@@ -1064,6 +1073,12 @@ def _reconcile_one_pr(
             if author_fam and cr.LABEL in snap.labels and not trusted_posted:
                 phase = "waiting"
                 reason = "cross-reviewed with 0 reviews posted"
+            elif snap.failing_checks:
+                phase = "waiting"
+                reason = f"CI failing: {', '.join(c.name for c in snap.failing_checks[:3])}"
+            elif snap.pending_checks:
+                phase = "waiting"
+                reason = f"CI pending: {', '.join(c.name for c in snap.pending_checks[:3])}"
             else:
                 phase = "ready"
                 reason = action.reason
@@ -1072,16 +1087,30 @@ def _reconcile_one_pr(
             if cr.FAILED in snap.labels:
                 reason = cr.FAILED
             elif cr.REMEDIATION_FAILED in snap.labels:
-                suffix = f" ({snap.total_unresolved_threads} unresolved)" if snap.total_unresolved_threads > 0 else ""
+                parts: list[str] = []
+                if snap.total_unresolved_threads > 0:
+                    parts.append(f"{snap.total_unresolved_threads} unresolved")
+                if snap.failing_checks:
+                    parts.append(f"CI failing: {', '.join(c.name for c in snap.failing_checks[:2])}")
+                suffix = f" ({'; '.join(parts)})" if parts else ""
                 reason = f"{cr.REMEDIATION_FAILED}{suffix}"
             elif author_fam and cr.LABEL in snap.labels and not trusted_posted:
                 reason = "cross-reviewed with 0 reviews posted"
+            elif snap.pending_codeql_checks:
+                reason = f"CI pending: {', '.join(c.name for c in snap.pending_codeql_checks[:3])}"
             elif snap.total_unresolved_threads > 0:
                 n = snap.total_unresolved_threads
                 reason = f"{n} unresolved thread{'s' if n != 1 else ''}"
             elif snap.off_diff_findings:
                 n = len(snap.off_diff_findings)
                 reason = f"{n} unaddressed off-diff finding{'s' if n != 1 else ''}"
+            elif snap.failing_codeql_checks:
+                n = len(snap.codeql_findings) or len(snap.failing_codeql_checks)
+                reason = f"CodeQL failing ({n} alert{'s' if n != 1 else ''})"
+            elif snap.failing_checks:
+                reason = f"CI failing: {', '.join(c.name for c in snap.failing_checks[:3])}"
+            elif snap.pending_checks:
+                reason = f"CI pending: {', '.join(c.name for c in snap.pending_checks[:3])}"
             else:
                 reason = action.reason
         else:
@@ -1104,6 +1133,8 @@ def _reconcile_one_pr(
         unresolved_threads=snap.total_unresolved_threads,
         live_status_state=live_state,
         live_status_desc=live_desc,
+        rollup_state=snap.ci_rollup_state,
+        total_review_threads=snap.total_review_threads,
     )
     new_fp = (
         ""
@@ -1124,6 +1155,9 @@ def _reconcile_one_pr(
         unresolved_threads=snap.total_unresolved_threads,
         live_status_state=live_state,
         live_status_desc=live_desc,
+        ci_rollup_state=snap.ci_rollup_state,
+        failing_checks=tuple(c.name for c in snap.failing_checks),
+        pending_checks=tuple(c.name for c in snap.pending_checks),
         head_sha=snap.head_sha,
         labels=tuple(sorted(snap.labels)),
         fingerprint=new_fp,
@@ -2162,6 +2196,7 @@ def _status_from_live_sweep(
                 "author_model": author_fam or "",
                 "unresolved_threads": sp.unresolved_threads,
                 "review_posted": True if has_review else False,
+                "ci_rollup_state": sp.rollup_state,
                 "url": sp.url,
             }
             if cr.FAILED in label_set:
@@ -2198,6 +2233,12 @@ def _status_from_live_sweep(
                         else:
                             rec["blocker"] = sp.live_status_desc or "cross-review/threads failing"
                         escalated.append(rec)
+                elif sp.rollup_state in cr.FAILING_STATUS_STATES:
+                    rec["blocker"] = "CI check failing"
+                    escalated.append(rec)
+                elif sp.rollup_state in cr.PENDING_STATUS_STATES:
+                    rec["blocker"] = "CI check pending"
+                    escalated.append(rec)
                 else:
                     ready.append(rec)
             elif author_fam is None or sp.base_ref != target.base:
@@ -2323,6 +2364,9 @@ def collect_fleet_status(
                 "author_model": row.author_model,
                 "unresolved_threads": row.unresolved_threads,
                 "review_posted": True if row.review_posted else False,
+                "ci_rollup_state": row.ci_rollup_state,
+                "failing_checks": list(row.failing_checks),
+                "pending_checks": list(row.pending_checks),
                 "url": row.url,
             }
             if row.phase in ("queued_review", "dirty"):
