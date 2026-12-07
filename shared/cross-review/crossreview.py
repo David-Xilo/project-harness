@@ -859,6 +859,22 @@ def _is_codeql_pending_check(check: CheckRunSummary) -> bool:
     )
 
 
+_OFF_DIFF_PATH_RE = re.compile(r"^\s*`([^`\n]+)`")
+
+
+def _extract_off_diff_path(body: str) -> str | None:
+    """Extract the leading backticked repo-relative path from an off-diff finding bullet, if any."""
+    m = _OFF_DIFF_PATH_RE.match(body or "")
+    if not m:
+        return None
+    token = m.group(1).strip()
+    if not token:
+        return None
+    # Strip trailing :line or :start-end suffix (e.g. `AGENTS.md:12` or `src/a.py:10-20`).
+    token = re.sub(r":\d+(?:-\d+)?$", "", token).strip()
+    return token or None
+
+
 @dataclass(frozen=True)
 class PrSnapshot:
     repo_slug: str
@@ -897,6 +913,40 @@ class PrSnapshot:
     @property
     def protected_changed_files(self) -> tuple[str, ...]:
         return tuple(p for p in self.changed_files if is_protected_remediation_path(p))
+
+    @property
+    def protected_finding_paths(self) -> tuple[str, ...]:
+        """Protected paths directly targeted by unresolved review threads, off-diff items, or CodeQL alerts.
+
+        Fails closed to `protected_changed_files` when a CodeQL check fails without structured
+        file annotations or an off-diff finding lacks a parseable file path on a protected PR.
+        """
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def _add(path: str) -> None:
+            if path and path not in seen:
+                seen.add(path)
+                found.append(path)
+
+        for t in self.trusted_threads:
+            if not t.is_resolved and is_protected_remediation_path(t.path):
+                _add(t.path)
+        for cq in self.codeql_findings:
+            if cq.path and is_protected_remediation_path(cq.path):
+                _add(cq.path)
+        if self.failing_codeql_checks and not self.codeql_findings:
+            for p in self.protected_changed_files:
+                _add(p)
+        for od in self.off_diff_findings:
+            od_path = _extract_off_diff_path(od.body)
+            if od_path:
+                if is_protected_remediation_path(od_path):
+                    _add(od_path)
+            elif self.protected_changed_files:
+                for p in self.protected_changed_files:
+                    _add(p)
+        return tuple(found)
 
     @property
     def failing_codeql_checks(self) -> tuple[CheckRunSummary, ...]:
@@ -4028,14 +4078,14 @@ def plan_pr_action(
                     f"waiting for CodeQL check(s) to finish ({names})",
                 )
             if has_findings:
-                protected = snapshot.protected_changed_files
+                protected = snapshot.protected_finding_paths
                 if protected:
                     return EscalateProtectedAction(
                         author=author,
                         reviewer=reviewer,
                         head_sha=snapshot.head_sha,
                         protected_paths=protected,
-                        reason=f"PR touches protected path(s): {', '.join(protected[:5])}",
+                        reason=f"finding(s) target protected path(s): {', '.join(protected[:5])}",
                     )
                 if snapshot.has_codeql_findings and not has_review_findings:
                     rem_reason = f"remediating failing CodeQL alert(s) as {author}"
@@ -4091,10 +4141,59 @@ def _remediate_exec_env() -> dict[str, str]:
     return env
 
 
-def _find_escaping_symlinks(root: Path) -> list[str]:
-    """Return repo-relative paths of any symlinks under `root` (excluding `.git`) resolving outside `root`."""
+def _find_escaping_symlinks(root: Path, *, git_dir: Path | None = None) -> list[str]:
+    """Return repo-relative paths of any symlinks under `root` resolving outside `root`.
+
+    When `git_dir` is supplied, checks only stageable (tracked + untracked non-ignored) paths
+    and their parent directory components so gitignored tool caches such as `.venv/` or
+    `node_modules/` created during test runs do not trigger false positives. Falls back to a
+    full tree walk if `git ls-files` cannot be executed.
+    """
     root_real = root.resolve()
-    escaping: list[str] = []
+    if git_dir is not None:
+        try:
+            gbase = _git_remediate_base(git_dir, root_real)
+            raw = subprocess.run(
+                [*gbase, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                env=_remediate_exec_env(),
+                capture_output=True,
+                timeout=30,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            raw = None
+        if raw is not None:
+            escaping: list[str] = []
+            seen_checked: set[str] = set()
+            seen_escaping: set[str] = set()
+            for entry in raw.split(b"\x00"):
+                if not entry:
+                    continue
+                rel = entry.decode("utf-8", errors="replace")
+                parts = [part for part in rel.split("/") if part and part != "."]
+                cur = root_real
+                rel_acc = ""
+                for part in parts:
+                    cur = cur / part
+                    rel_acc = f"{rel_acc}/{part}" if rel_acc else part
+                    if rel_acc in seen_checked:
+                        continue
+                    seen_checked.add(rel_acc)
+                    if not cur.is_symlink():
+                        continue
+                    try:
+                        target = cur.resolve(strict=False)
+                        is_escape = not target.is_relative_to(root_real)
+                    except OSError:
+                        is_escape = True
+                    if is_escape:
+                        if rel_acc not in seen_escaping:
+                            seen_escaping.add(rel_acc)
+                            escaping.append(rel_acc)
+                        break
+            return escaping
+
+    escaping = []
     for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
         if ".git" in dirnames:
             dirnames.remove(".git")
@@ -4368,19 +4467,40 @@ def _git_remediate_base(git_dir: Path, work_tree: Path) -> list[str]:
     ]
 
 
+def _copy_cache_tree(src: Path, dst: Path) -> None:
+    """Copy a local dependency/build cache directory into an isolated worktree without mutating `src`."""
+    try:
+        subprocess.run(["cp", "-a", str(src), str(dst)], check=True, capture_output=True, timeout=120)
+        return
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst, symlinks=True, ignore_dangling_symlinks=True)
+
+
 def _hydrate_offline_lean_packages(
     local_repo: Path | None,
     checkout_dir: Path,
     *,
     git_dir: Path,
 ) -> None:
-    """Copy read-only `.lake/packages` and `.lake/build` caches from `local_repo` for fast offline Lean builds."""
+    """Copy offline `.lake` and `node_modules` caches from `local_repo` into `checkout_dir`."""
     if local_repo is None:
         return
     local_real = local_repo.resolve()
     checkout_real = checkout_dir.resolve()
-    hydrated = False
-    for rel in ("lean/.lake/packages", "lean/.lake/build", ".lake/packages", ".lake/build"):
+    hydrated_excludes: list[str] = []
+
+    lean_rels: list[str] = [".lake/packages", ".lake/build"]
+    try:
+        for child in sorted(local_real.iterdir()):
+            if child.is_dir() and not child.is_symlink() and not child.name.startswith(".") and (child / ".lake").is_dir():
+                lean_rels.append(f"{child.name}/.lake/packages")
+                lean_rels.append(f"{child.name}/.lake/build")
+    except OSError:
+        pass
+
+    lean_hydrated = False
+    for rel in lean_rels:
         src = local_repo / rel
         dst = checkout_dir / rel
         if not src.is_dir() or src.is_symlink() or dst.exists() or dst.is_symlink():
@@ -4391,18 +4511,60 @@ def _hydrate_offline_lean_packages(
             dst.parent.mkdir(parents=True, exist_ok=True)
             if dst.parent.is_symlink() or not dst.parent.resolve().is_relative_to(checkout_real):
                 continue
-            shutil.copytree(src, dst, symlinks=True)
+            _copy_cache_tree(src, dst)
             _strip_escaping_symlinks(dst.parent)
-            hydrated = True
+            lean_hydrated = True
         except OSError:
             shutil.rmtree(dst, ignore_errors=True)
-    if hydrated:
+    if lean_hydrated:
+        hydrated_excludes.append(".lake/")
+
+    node_rels: list[str] = []
+    if (checkout_real / "package.json").is_file():
+        node_rels.append("node_modules")
+    try:
+        for child in sorted(checkout_real.iterdir()):
+            if (
+                child.is_dir()
+                and not child.is_symlink()
+                and not child.name.startswith(".")
+                and (child / "package.json").is_file()
+            ):
+                node_rels.append(f"{child.name}/node_modules")
+    except OSError:
+        pass
+
+    node_hydrated = False
+    for rel in node_rels:
+        src = local_repo / rel
+        dst = checkout_dir / rel
+        if not src.is_dir() or src.is_symlink() or dst.exists() or dst.is_symlink():
+            continue
+        try:
+            if not src.resolve().is_relative_to(local_real):
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.parent.is_symlink() or not dst.parent.resolve().is_relative_to(checkout_real):
+                continue
+            _copy_cache_tree(src, dst)
+            node_hydrated = True
+        except OSError:
+            shutil.rmtree(dst, ignore_errors=True)
+    if node_hydrated:
+        hydrated_excludes.append("node_modules/")
+
+    if hydrated_excludes:
         exclude = git_dir / "info" / "exclude"
         try:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
-            if ".lake/" not in existing.splitlines():
-                exclude.write_text(existing.rstrip("\n") + ("\n" if existing else "") + ".lake/\n", encoding="utf-8")
+            existing_lines = existing.splitlines()
+            additions = [pat for pat in hydrated_excludes if pat not in existing_lines]
+            if additions:
+                exclude.write_text(
+                    existing.rstrip("\n") + ("\n" if existing else "") + "\n".join(additions) + "\n",
+                    encoding="utf-8",
+                )
         except OSError:
             pass
 
@@ -4432,7 +4594,9 @@ def _prepare_remediation_checkout(
     base_oid = ""
     try:
         run(["git", "init", "-q", "--bare", str(git_dir)], timeout=30, env=safe_env)
+        run(["git", "--git-dir", str(git_dir), "config", "core.bare", "false"], timeout=15, env=safe_env)
         have_head = False
+        used_local_history = False
         if local_repo is not None and local_repo.is_dir() and (local_repo / ".git").exists():
             try:
                 run(
@@ -4448,6 +4612,7 @@ def _prepare_remediation_checkout(
                     env=safe_env,
                 )
                 have_head = True
+                used_local_history = True
             except subprocess.CalledProcessError:
                 pass
             if base_branch:
@@ -4457,7 +4622,6 @@ def _prepare_remediation_checkout(
                             [
                                 *gbase,
                                 "fetch",
-                                "--depth=1",
                                 "--no-tags",
                                 "--no-recurse-submodules",
                                 str(local_repo),
@@ -4516,12 +4680,13 @@ def _prepare_remediation_checkout(
 
         if base_branch:
             try:
+                depth_args = [] if used_local_history else ["--depth=1"]
                 run(
                     [
                         *gbase,
                         *cred,
                         "fetch",
-                        "--depth=1",
+                        *depth_args,
                         "--no-tags",
                         "--no-recurse-submodules",
                         remote_url,
@@ -4533,6 +4698,15 @@ def _prepare_remediation_checkout(
             except subprocess.CalledProcessError:
                 if _is_shutdown_interrupted(shutdown_event):
                     raise ShutdownInterruptedError("git base fetch interrupted by daemon shutdown") from None
+        if base_branch and base_oid:
+            try:
+                run(
+                    [*gbase, "update-ref", f"refs/remotes/origin/{base_branch}", base_oid],
+                    timeout=15,
+                    env=safe_env,
+                )
+            except subprocess.CalledProcessError:
+                pass
     except ShutdownInterruptedError:
         raise
     except FileNotFoundError:
@@ -4564,14 +4738,14 @@ def _resolve_trusted_check_command(
     base_oid: str,
     policy: RepoPolicy,
 ) -> str | None:
-    """Resolve the check command strictly from trusted operator config or trusted base-branch check script."""
+    """Resolve the check command strictly from trusted operator config or trusted base-branch files."""
     if policy.check_command and policy.check_command.strip():
         return policy.check_command.strip()
     if not base_oid:
         return None
     gbase = _git_remediate_base(git_dir, checkout_dir)
     safe_env = _remediate_exec_env()
-    for candidate in ("scripts/check.sh", "check.sh"):
+    for candidate in ("scripts/check.sh", "check.sh", "tools/check.sh"):
         cand_path = checkout_dir / candidate
         if not cand_path.is_file() or cand_path.is_symlink():
             continue
@@ -4585,7 +4759,47 @@ def _resolve_trusted_check_command(
             return f"bash {candidate}"
         except subprocess.CalledProcessError:
             continue
+    pkg_path = checkout_dir / "package.json"
+    if pkg_path.is_file() and not pkg_path.is_symlink():
+        try:
+            run([*gbase, "cat-file", "-e", f"{base_oid}:package.json"], timeout=15, env=safe_env)
+            run([*gbase, "diff", "--quiet", base_oid, "HEAD", "--", "package.json"], timeout=15, env=safe_env)
+            pkg_raw = run([*gbase, "show", f"{base_oid}:package.json"], timeout=15, env=safe_env)
+            pkg_data = json.loads(pkg_raw)
+            scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
+            if isinstance(scripts, dict):
+                chk = scripts.get("check")
+                if isinstance(chk, str) and chk.strip():
+                    return "npm run check"
+        except (subprocess.CalledProcessError, ValueError, TypeError):
+            pass
     return None
+
+
+_MAX_REMEDIATE_DIFF_BYTES = 2 * 1024 * 1024
+
+
+def _compute_remediation_pr_diff(checkout_dir: Path, git_dir: Path, base_oid: str) -> str:
+    """Compute the PR diff (`merge-base..HEAD` or `base_oid..HEAD`) from isolated `git_dir`."""
+    if not base_oid:
+        return ""
+    gbase = _git_remediate_base(git_dir, checkout_dir)
+    safe_env = _remediate_exec_env()
+    diff_range = f"{base_oid}..HEAD"
+    try:
+        mb = run([*gbase, "merge-base", base_oid, "HEAD"], timeout=30, env=safe_env).strip()
+        if mb:
+            diff_range = f"{mb}..HEAD"
+    except subprocess.CalledProcessError:
+        pass
+    try:
+        return run(
+            [*gbase, "diff", "--no-ext-diff", "--no-textconv", diff_range],
+            timeout=CHECKOUT_TIMEOUT_S,
+            env=safe_env,
+        )
+    except subprocess.CalledProcessError:
+        return ""
 
 
 def _collect_worktree_changes(checkout_dir: Path, git_dir: Path, initial_head: str) -> list[str]:
@@ -4636,12 +4850,26 @@ def _write_remediation_context(
     rule_files: list[str],
     check_command: str | None,
     extra_prompt_text: str = "",
+    pr_diff: str = "",
 ) -> tuple[Path, Path]:
-    """Write `address-review-skill.md` and `remediation-context.md` containing ONLY trusted findings."""
+    """Write `address-review-skill.md`, `remediation-context.md`, and optional `pr.diff`."""
     ctx_dir.mkdir(parents=True, exist_ok=True)
     skill_path = ctx_dir / "address-review-skill.md"
     context_path = ctx_dir / "remediation-context.md"
     skill_path.write_text(load_address_review_skill_text(), encoding="utf-8")
+
+    diff_path: Path | None = None
+    if pr_diff:
+        diff_path = ctx_dir / "pr.diff"
+        encoded = pr_diff.encode("utf-8", errors="replace")
+        if len(encoded) > _MAX_REMEDIATE_DIFF_BYTES:
+            truncated = encoded[:_MAX_REMEDIATE_DIFF_BYTES].decode("utf-8", errors="ignore")
+            diff_path.write_text(
+                truncated + "\n\n# ... PR diff truncated at 2 MiB ...\n",
+                encoding="utf-8",
+            )
+        else:
+            diff_path.write_text(pr_diff, encoding="utf-8")
 
     lines = [
         f"# Remediation context for {snapshot.repo_slug}#{snapshot.number}",
@@ -4651,6 +4879,13 @@ def _write_remediation_context(
         f"- Head SHA: `{snapshot.head_sha}`",
         f"- Rule files in checkout: {', '.join(f'`{r}`' for r in rule_files) if rule_files else 'none'}",
         f"- Trusted check command: `{check_command}`" if check_command else "- Trusted check command: (none configured)",
+    ]
+    if diff_path is not None:
+        lines.append(
+            f"- PR diff (`{snapshot.base_ref}..HEAD`): `{diff_path}` "
+            "(read this to inspect prior/deleted lines; `.git` is isolated outside the checkout)"
+        )
+    lines += [
         "",
         "## Changed files on this PR",
         "",
@@ -4713,7 +4948,10 @@ def _remediation_prompt(
 ) -> str:
     rules_hint = ", ".join(rule_files) if rule_files else "none"
     check_hint = (
-        f"Whenever you edit files, run `{check_command}` inside `{worktree}` and verify it exits 0."
+        f"Whenever you edit files, run `{check_command}` inside `{worktree}` and verify it exits 0 "
+        "(note: `.git` is isolated outside the worktree during editing, so if that command requires "
+        "git metadata, run the underlying module/unit test commands directly and the harness will "
+        f"run `{check_command}` with git metadata after you finish)."
         if check_command
         else "Whenever you edit files, run the repository's targeted tests inside the checkout."
     )
@@ -4723,9 +4961,10 @@ def _remediation_prompt(
         "trusted review findings listed in the remediation context file.\n\n"
         f"1. Read and follow the procedure in `{skill_path}`.\n"
         f"2. Read `{context_path}` for the exact list of unresolved trusted review threads (`thread_id`), "
-        "off-diff findings, and any failing CodeQL security alerts.\n"
+        "off-diff findings, any failing CodeQL security alerts, and the path to `pr.diff` (base..HEAD) "
+        "if a finding references deleted or prior lines.\n"
         f"3. Read the rule files present in `{worktree}` ({rules_hint}) and inspect the real code, "
-        "callers, and tests directly under `{worktree}`.\n"
+        f"callers, and tests directly under `{worktree}`.\n"
         "4. NEVER edit protected governance, CI, hook, build-manifest, check-script, or cross-review "
         "files (`AGENTS.md`, `CLAUDE.md`, `.github/`, `.githooks/`, `Makefile`, `Cargo.toml`, "
         "`package.json`, `pyproject.toml`, `go.mod`, `check.sh`, `scripts/check*`, "
@@ -5049,7 +5288,7 @@ def remediate_pr(
                 _post_remediation_escalation(
                     number,
                     action.author,
-                    "PR touches protected governance/CI/build paths and cannot be auto-remediated.",
+                    "Review or security finding(s) target protected governance/CI/build paths and cannot be auto-remediated.",
                     repo_slug=rslug,
                     bullets=[f"`{p}`" for p in protected],
                 )
@@ -5159,6 +5398,28 @@ def remediate_pr(
                 gbase = _git_remediate_base(git_dir, wt_dir)
                 initial_head = run([*gbase, "rev-parse", "HEAD"], timeout=30, env=_remediate_exec_env()).strip()
                 check_cmd = _resolve_trusted_check_command(wt_dir, git_dir, base_oid, policy)
+                if not check_cmd:
+                    msg = (
+                        "no trusted check command resolved for this repository "
+                        "(configure `check_command` or add a base-branch `check.sh` / `scripts/check.sh` / "
+                        "`tools/check.sh` / `package.json` `check` script); refusing to run automated "
+                        "remediation without a trusted verifier."
+                    )
+                    _post_remediation_escalation(number, active_author, msg, repo_slug=rslug)
+                    if apply_labels:
+                        apply_stage2_stop_label(number, repo_slug=rslug, success=False)
+                        try:
+                            sync_thread_status(
+                                number,
+                                repo_slug=rslug,
+                                base=policy.base_branch,
+                                expected_owner=effective_owner,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return RemediationOutcome(status="check_failed", author=active_author, detail=msg)
+
+                pr_diff = _compute_remediation_pr_diff(wt_dir, git_dir, base_oid)
                 file_dicts = [{"filename": p} for p in snap.changed_files]
                 rule_files = touched_rule_files(wt_dir, file_dicts, list(policy.extra_rule_files))
                 skill_path, context_path = _write_remediation_context(
@@ -5168,6 +5429,7 @@ def remediate_pr(
                     rule_files=rule_files,
                     check_command=check_cmd,
                     extra_prompt_text=policy.extra_prompt_text,
+                    pr_diff=pr_diff,
                 )
 
                 _safe_emit_phase(
@@ -5207,7 +5469,7 @@ def remediate_pr(
                             pass
                     return RemediationOutcome(status="escalated", author=active_author, detail=esc_reason)
 
-                escaping = _find_escaping_symlinks(wt_dir)
+                escaping = _find_escaping_symlinks(wt_dir, git_dir=git_dir)
                 if escaping:
                     raise ReviewError(
                         f"remediation created escaping symlink(s): {', '.join(escaping[:5])}"
@@ -5272,7 +5534,19 @@ def remediate_pr(
                         snap.head_sha,
                         f"Running trusted check ({check_cmd})",
                     )
+                    git_link = wt_dir / ".git"
+                    wrote_git_link = False
                     try:
+                        if (git_dir / "HEAD").is_file() and not git_link.exists() and not git_link.is_symlink():
+                            subprocess.run(
+                                ["git", "--git-dir", str(git_dir), "config", "core.bare", "false"],
+                                env=_remediate_exec_env(),
+                                capture_output=True,
+                                timeout=15,
+                                check=False,
+                            )
+                            git_link.write_text(f"gitdir: {git_dir.resolve()}\n", encoding="utf-8")
+                            wrote_git_link = True
                         chk = subprocess.run(
                             ["bash", "-lc", check_cmd],
                             cwd=str(wt_dir),
@@ -5297,6 +5571,9 @@ def remediate_pr(
                             except Exception:  # noqa: BLE001
                                 pass
                         return RemediationOutcome(status="check_failed", author=active_author, detail=msg)
+                    finally:
+                        if wrote_git_link and git_link.is_file() and not git_link.is_symlink():
+                            git_link.unlink(missing_ok=True)
                     if chk.returncode != 0:
                         if _is_shutdown_interrupted(shutdown_event):
                             raise ShutdownInterruptedError(
@@ -5321,7 +5598,7 @@ def remediate_pr(
                                 pass
                         return RemediationOutcome(status="check_failed", author=active_author, detail=msg)
 
-                    post_escaping = _find_escaping_symlinks(wt_dir)
+                    post_escaping = _find_escaping_symlinks(wt_dir, git_dir=git_dir)
                     if post_escaping:
                         raise ReviewError(
                             f"check command created escaping symlink(s): {', '.join(post_escaping[:5])}"

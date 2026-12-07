@@ -9,15 +9,15 @@ theorem countClass_fromCount_isPos (n : Nat) :
 /-- Quotient bisimulation for `planAction` over arbitrary `Nat` counts and raw CodeQL flags. -/
 theorem planActionNat_eq_quotient
     (isOpen isDraft sameRepoSafeHead baseMatches hasAuthorModel : Bool)
-    (lblReviewed lblReviewFailed lblStage2Stop touchesProtected trustedReviewPosted : Bool)
+    (lblReviewed lblReviewFailed lblStage2Stop touchesProtected findingsTouchProtected trustedReviewPosted : Bool)
     (codeqlPending codeqlFailing : Bool)
     (u o : Nat) (w : WorkerState) (allowFailed remediateEnabled : Bool) :
     planActionNat isOpen isDraft sameRepoSafeHead baseMatches hasAuthorModel
-      lblReviewed lblReviewFailed lblStage2Stop touchesProtected trustedReviewPosted
+      lblReviewed lblReviewFailed lblStage2Stop touchesProtected findingsTouchProtected trustedReviewPosted
       codeqlPending codeqlFailing u o allowFailed remediateEnabled =
     planAction {
       isOpen, isDraft, sameRepoSafeHead, baseMatches, hasAuthorModel,
-      lblReviewed, lblReviewFailed, lblStage2Stop, touchesProtected,
+      lblReviewed, lblReviewFailed, lblStage2Stop, touchesProtected, findingsTouchProtected,
       unresolvedThreads := CountClass.fromCount u,
       unaddressedOffDiff := CountClass.fromCount o,
       codeql := CodeqlStatus.ofFlags codeqlPending codeqlFailing,
@@ -29,13 +29,13 @@ theorem planActionNat_eq_quotient
 
 /-- Quotient bisimulation for `desiredGateStatus` over arbitrary `Nat` counts. -/
 theorem desiredGateStatusNat_eq_quotient
-    (io idr srsh bm ham lrev lrf ls2 tp trp : Bool)
+    (io idr srsh bm ham lrev lrf ls2 tp ftp trp : Bool)
     (cq : CodeqlStatus) (u o : Nat) (w : WorkerState) :
     desiredGateStatusNat ham bm lrev lrf trp u o w =
     desiredGateStatus {
       isOpen := io, isDraft := idr, sameRepoSafeHead := srsh, baseMatches := bm,
       hasAuthorModel := ham, lblReviewed := lrev, lblReviewFailed := lrf,
-      lblStage2Stop := ls2, touchesProtected := tp,
+      lblStage2Stop := ls2, touchesProtected := tp, findingsTouchProtected := ftp,
       unresolvedThreads := CountClass.fromCount u,
       unaddressedOffDiff := CountClass.fromCount o,
       codeql := cq, trustedReviewPosted := trp, worker := w
@@ -63,14 +63,42 @@ theorem codeql_pending_waits_before_stage2 (s : PrState) (af re : Bool)
     cases re <;> cases htrp : s.trustedReviewPosted <;> cases hls2 : s.lblStage2Stop <;>
     simp_all
 
-/-- Protected paths can NEVER invoke an autonomous remediation agent. -/
+/-- Findings targeting protected paths can NEVER invoke an autonomous remediation agent. -/
 theorem protected_paths_block_remediation (s : PrState) (af re : Bool)
-    (hp : s.touchesProtected = true) :
+    (hp : s.findingsTouchProtected = true) :
     planAction s af re ≠ .remediate := by
   unfold planAction
   cases hi : ineligible s <;> cases af <;> cases hlrf : s.lblReviewFailed <;>
     cases hlrev : s.lblReviewed <;> cases re <;> cases htrp : s.trustedReviewPosted <;>
     cases hls2 : s.lblStage2Stop <;> cases hcq : s.codeql <;> cases hf : hasFindings s <;> simp_all
+
+/-- Autonomous hub merge always rejects PRs whose diff touches a protected path,
+    even when findings are non-protected and Stage 2 is permitted to fix non-protected files. -/
+theorem hub_merge_rejects_protected_diff (s : PrState) (allowUnreviewed : Bool)
+    (hp : s.touchesProtected = true) :
+    hubMergeAllowed s allowUnreviewed = false := by
+  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, ftp, u, o, cq, trp, w⟩
+  simp only at hp
+  subst hp
+  cases io <;> cases idr <;> cases bm <;> simp [hubMergeAllowed]
+
+/-- When a reviewed PR touches a protected file in its diff but none of the findings target
+    protected paths, Stage 2 plans `.remediate` while hub auto-merge remains blocked. -/
+theorem protected_diff_allows_remediation_when_findings_clean (s : PrState)
+    (hi : ineligible s = false)
+    (hlrf : s.lblReviewFailed = false)
+    (hlrev : s.lblReviewed = true)
+    (htrp : s.trustedReviewPosted = true)
+    (hls2 : s.lblStage2Stop = false)
+    (hcq : s.codeql ≠ .pending)
+    (hf : hasFindings s = true)
+    (htp : s.touchesProtected = true)
+    (hftp : s.findingsTouchProtected = false) :
+    planAction s false true = .remediate ∧ hubMergeAllowed s false = false := by
+  constructor
+  · unfold planAction
+    cases hc : s.codeql <;> simp_all
+  · exact hub_merge_rejects_protected_diff s false htp
 
 /-- Mutual exclusion: an in-flight review or remediation blocks duplicate daemon dispatch. -/
 theorem in_flight_blocks_daemon_dispatch (s : PrState) (re : Bool) (h : s.worker ≠ .idle) :
@@ -84,7 +112,7 @@ theorem sigterm_never_poisons_stop_labels (s : PrState) (re : Bool) :
     (step s .sigtermInterrupt).lblReviewed = s.lblReviewed ∧
     (step s .sigtermInterrupt).lblStage2Stop = s.lblStage2Stop ∧
     planAction (step s .sigtermInterrupt) false re = planAction s false re := by
-  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, u, o, cq, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, ftp, u, o, cq, trp, w⟩
   exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Starting a review or remediation and receiving `SIGTERM` before completion recovers the exact
@@ -92,13 +120,13 @@ theorem sigterm_never_poisons_stop_labels (s : PrState) (re : Bool) :
 theorem sigterm_after_start_recovers_dispatch (s : PrState) (re : Bool) (hw : s.worker = .idle) :
     daemonDispatch (step (step s (.startReview re)) .sigtermInterrupt) re = daemonDispatch s re ∧
     daemonDispatch (step (step s .startRemediate) .sigtermInterrupt) true = daemonDispatch s true := by
-  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, u, o, cq, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, ftp, u, o, cq, trp, w⟩
   simp only at hw
   subst hw
   constructor
-  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, u, o, cq, trp, .idle⟩ re <;>
+  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, ftp, u, o, cq, trp, .idle⟩ re <;>
       simp [step, daemonDispatch, planAction, ineligible, hasFindings] at hd ⊢ <;> simp [hd]
-  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, u, o, cq, trp, .idle⟩ true <;>
+  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, ftp, u, o, cq, trp, .idle⟩ true <;>
       simp [step, daemonDispatch, planAction, ineligible, hasFindings] at hd ⊢ <;> simp [hd]
 
 /-- Autonomous potential is globally bounded by 2 (at most 1 Stage-1 review + 1 Stage-2 remediation). -/
@@ -116,7 +144,7 @@ theorem potential_eq_zero_iff_idleSkip (s : PrState) (re : Bool) (hw : s.worker 
   cases hi : ineligible s <;> cases hlrf : s.lblReviewFailed <;>
     cases hlrev : s.lblReviewed <;> cases re <;>
     cases htrp : s.trustedReviewPosted <;> cases hls2 : s.lblStage2Stop <;>
-    cases hcq : s.codeql <;> cases hf : hasFindings s <;> cases htp : s.touchesProtected <;> simp
+    cases hcq : s.codeql <;> cases hf : hasFindings s <;> cases hftp : s.findingsTouchProtected <;> simp
 
 private theorem dispatchReview_facts (s : PrState) (re : Bool) (h : daemonDispatch s re = .dispatchReview) :
     s.worker = .idle ∧
@@ -129,7 +157,7 @@ private theorem dispatchReview_facts (s : PrState) (re : Bool) (h : daemonDispat
     cases hi : ineligible s <;> cases hlrf : s.lblReviewFailed <;>
       cases hlrev : s.lblReviewed <;> cases re <;>
       cases htrp : s.trustedReviewPosted <;> cases hls2 : s.lblStage2Stop <;>
-      cases hcq : s.codeql <;> cases hf : hasFindings s <;> cases htp : s.touchesProtected <;> simp_all
+      cases hcq : s.codeql <;> cases hf : hasFindings s <;> cases hftp : s.findingsTouchProtected <;> simp_all
   · simp [hw] at h
   · simp [hw] at h
 
@@ -140,7 +168,7 @@ private theorem dispatchRemediate_facts (s : PrState) (h : daemonDispatch s true
     s.lblReviewed = true ∧
     s.trustedReviewPosted = true ∧
     s.lblStage2Stop = false ∧
-    s.touchesProtected = false ∧
+    s.findingsTouchProtected = false ∧
     s.codeql ≠ .pending ∧
     hasFindings s = true := by
   unfold daemonDispatch planAction at h
@@ -149,7 +177,7 @@ private theorem dispatchRemediate_facts (s : PrState) (h : daemonDispatch s true
     cases hi : ineligible s <;> cases hlrf : s.lblReviewFailed <;>
       cases hlrev : s.lblReviewed <;> cases htrp : s.trustedReviewPosted <;>
       cases hls2 : s.lblStage2Stop <;> cases hcq : s.codeql <;>
-      cases hf : hasFindings s <;> cases htp : s.touchesProtected <;> simp_all
+      cases hf : hasFindings s <;> cases hftp : s.findingsTouchProtected <;> simp_all
   · simp [hw] at h
   · simp [hw] at h
 
@@ -160,7 +188,7 @@ private theorem dispatchEscalate_facts (s : PrState) (h : daemonDispatch s true 
     s.lblReviewed = true ∧
     s.trustedReviewPosted = true ∧
     s.lblStage2Stop = false ∧
-    s.touchesProtected = true ∧
+    s.findingsTouchProtected = true ∧
     s.codeql ≠ .pending ∧
     hasFindings s = true := by
   unfold daemonDispatch planAction at h
@@ -169,7 +197,7 @@ private theorem dispatchEscalate_facts (s : PrState) (h : daemonDispatch s true 
     cases hi : ineligible s <;> cases hlrf : s.lblReviewFailed <;>
       cases hlrev : s.lblReviewed <;> cases htrp : s.trustedReviewPosted <;>
       cases hls2 : s.lblStage2Stop <;> cases hcq : s.codeql <;>
-      cases hf : hasFindings s <;> cases htp : s.touchesProtected <;> simp_all
+      cases hf : hasFindings s <;> cases hftp : s.findingsTouchProtected <;> simp_all
   · simp [hw] at h
   · simp [hw] at h
 
@@ -265,7 +293,7 @@ theorem gate_success_safety (s : PrState) (h : desiredGateStatus s = .success) :
     (s.hasAuthorModel = true → s.baseMatches = true → s.lblReviewed = true ∧ s.trustedReviewPosted = true) ∧
     s.unresolvedThreads = .zero ∧
     s.unaddressedOffDiff = .zero := by
-  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, u, o, cq, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, ftp, u, o, cq, trp, w⟩
   cases w <;> cases lrf <;> cases ham <;> cases bm <;> cases lrev <;> cases trp <;>
     cases u <;> cases o <;>
     simp_all [desiredGateStatus, CountClass.isPos]
@@ -277,7 +305,7 @@ theorem empty_label_never_passes_gate (s : PrState)
     (hbm : s.baseMatches = true)
     (hNoRev : s.trustedReviewPosted = false) :
     desiredGateStatus s ≠ .success := by
-  rcases s with ⟨io, idr, srsh, bm, ham', lrev, lrf, ls2, tp, u, o, cq, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham', lrev, lrf, ls2, tp, ftp, u, o, cq, trp, w⟩
   simp only at hw ham hbm hNoRev
   subst hw ham hbm hNoRev
   cases lrf <;> cases lrev <;> cases u <;> cases o <;>
@@ -291,7 +319,7 @@ theorem resolution_achieves_green (s : PrState)
     (hNoFail : s.lblReviewFailed = false)
     (hPosted : s.hasAuthorModel = true → s.baseMatches = true → s.trustedReviewPosted = true) :
     desiredGateStatus (step s .resolveAllFindings) = .success := by
-  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, u, o, cq, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, ftp, u, o, cq, trp, w⟩
   simp only at hRev hNoFail hPosted
   subst hRev hNoFail
   cases ham <;> cases bm <;> cases trp <;>
@@ -312,7 +340,7 @@ theorem hub_merge_implies_gate_success_and_clean_labels (s : PrState)
     s.lblReviewFailed = false ∧
     s.unresolvedThreads = .zero ∧
     s.unaddressedOffDiff = .zero := by
-  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, u, o, cq, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, ftp, u, o, cq, trp, w⟩
   simp only at hw hcr
   subst hw
   cases io <;> cases idr <;> cases bm <;> cases ham <;> cases lrev <;>
@@ -323,7 +351,7 @@ theorem hub_merge_implies_gate_success_and_clean_labels (s : PrState)
 theorem hub_merge_rejects_unclean_codeql (s : PrState) (allowUnreviewed : Bool)
     (hUnclean : s.codeql ≠ .clean) :
     hubMergeAllowed s allowUnreviewed = false := by
-  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, u, o, cq, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, ls2, tp, ftp, u, o, cq, trp, w⟩
   cases cq <;> simp_all [hubMergeAllowed]
 
 /-- Autonomous hub merge always rejects `Author-model:` PRs with no trusted posted review,
@@ -332,7 +360,7 @@ theorem hub_merge_rejects_empty_label (s : PrState)
     (ham : s.hasAuthorModel = true)
     (hNoRev : s.trustedReviewPosted = false) :
     hubMergeAllowed s false = false := by
-  rcases s with ⟨io, idr, srsh, bm, ham', lrev, lrf, ls2, tp, u, o, cq, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham', lrev, lrf, ls2, tp, ftp, u, o, cq, trp, w⟩
   simp only at ham hNoRev
   subst ham hNoRev
   cases io <;> cases idr <;> cases bm <;> cases lrev <;> cases lrf <;>

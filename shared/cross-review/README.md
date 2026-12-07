@@ -31,18 +31,26 @@ backed by an exhaustive Lean 4 formal proof over all 36,864 protocol states.
    `cross-remediation-failed`):** When `remediate: true` is enabled in `watch-repos.json`,
    [watch.py](watch.py) discovers reviewed PRs with unresolved findings and no Stage-2 stop
    label (running at most `max_remediations`, default `1`, at a time):
-   - **Protected paths blocked:** Any PR touching protected governance, CI, hook,
-     build-manifest, check-script, or cross-review paths (`AGENTS.md`, `CLAUDE.md`,
-     `.github/`, `.githooks/`, `Makefile`, `Cargo.toml`, `package.json`, `pyproject.toml`,
-     `go.mod`, `check.sh`, `scripts/check*`, `shared/cross-review/`) NEVER invokes an LLM
-     remediation agent — `watch.py` posts one concise escalation comment and applies
-     `cross-remediation-failed` for the operator.
-   - **Safe single-pass pickup:** For non-protected PRs, `crossreview.py` prepares a
-     self-contained isolated checkout (seeded read-only from `local_roots` when present,
-     including offline `.lake/packages` and `.lake/build` caches), runs one fresh `Author-model`
-     session following [/desk:address-review](../../desk/skills/address-review/SKILL.md) with
-     GitHub tokens stripped and push/network tools denied, verifies no protected paths or
-     escaping symlinks were touched, deterministically runs the trusted base-branch check script,
+   - **Protected findings blocked:** Whenever any unresolved review thread, off-diff finding,
+     or CodeQL alert targets a protected governance, CI, hook, build-manifest, check-script, or
+     cross-review path (`AGENTS.md`, `CLAUDE.md`, `.github/`, `.githooks/`, `Makefile`,
+     `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `check.sh`, `scripts/check*`,
+     `shared/cross-review/`) — or when a CodeQL failure lacks structured file annotations or an
+     off-diff finding lacks a parseable path on a PR touching protected files — Stage 2 NEVER
+     invokes an LLM remediation agent (`watch.py` posts one escalation comment and applies
+     `cross-remediation-failed` for the operator). When a PR touches a protected file in its
+     diff (such as a link fix in `AGENTS.md`) but every unresolved finding targets non-protected
+     files, Stage 2 may fix the non-protected findings while still refusing any edit to
+     protected paths and keeping `hub-merge-gate.sh` manual-merge on the PR.
+   - **Safe single-pass pickup:** When no finding targets a protected path and a trusted check
+     command resolves (from operator `check_command` or an unchanged base-branch `scripts/check.sh`,
+     `check.sh`, `tools/check.sh`, or `package.json` `check` script — failing fast before calling
+     an LLM when none resolves), `crossreview.py` prepares a self-contained isolated checkout
+     (seeded read-only from `local_roots` when present, including offline `.lake` and
+     `node_modules` caches plus `pr.diff` for deleted-line context), runs one fresh
+     `Author-model` session following [/desk:address-review](../../desk/skills/address-review/SKILL.md)
+     with GitHub tokens stripped and push/network tools denied, verifies no protected paths or
+     stageable escaping symlinks were touched, deterministically runs the trusted check command,
      commits (`-c commit.gpgsign=false`), fast-forward pushes (never `--force`), posts
      inline replies, resolves every addressed thread (acknowledging off-diff findings),
      applies `cross-remediated`, and flips `cross-review/threads` to `success` — stopping
@@ -148,10 +156,10 @@ grants write permission to post reviews, and runs `crossreview.py verify-review`
   CI/CodeQL checks in `statusCheckRollup`.
 - **Exhaustive Lean 4 proofs ([lean/](lean/CrossReviewSpec/Proofs.lean)):** proves quotient
   bisimulation over unbounded `Nat` thread/finding counts, stop-label absorption,
-  protected-path non-remediation, in-flight mutual exclusion, `SIGTERM` non-poisoning and
-  exact dispatch recovery, `potential <= 2` bounded 2-stage termination, zero-finding and
-  post-remediation green liveness, merge-gate safety, resolution liveness, and hub-merge
-  soundness. [ExportVectors.lean](lean/ExportVectors.lean) exports all **36,864** states of
-  `PrState` (100% of the finite state space), verified state-by-state against
-  `crossreview.py`, `watch.py`, and `shared/hub-merge-gate.sh` in
+  protected-finding non-remediation and protected-diff hub-merge blocking, in-flight mutual
+  exclusion, `SIGTERM` non-poisoning and exact dispatch recovery, `potential <= 2` bounded
+  2-stage termination, zero-finding and post-remediation green liveness, merge-gate safety,
+  resolution liveness, and hub-merge soundness. [ExportVectors.lean](lean/ExportVectors.lean)
+  exports all **73,728** states of `PrState` (100% of the finite state space), verified
+  state-by-state against `crossreview.py`, `watch.py`, and `shared/hub-merge-gate.sh` in
   `tests/test_formal_conformance.py`.
