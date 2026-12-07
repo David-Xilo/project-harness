@@ -9,8 +9,10 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1505,6 +1507,529 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
         snap_fail = cr.parse_pr_snapshot_node("alice/forging-fantasy", make_pr_node(["cross-review-failed"], []), expected_owner="alice")
         self.assertIsInstance(cr.plan_pr_action(snap_fail, policy), cr.SkipAction)
         self.assertIsInstance(cr.plan_pr_action(snap_fail, policy, allow_failed=True), cr.ReviewAction)
+
+
+class Stage2RemediationTests(unittest.TestCase):
+    def _make_snapshot(
+        self,
+        *,
+        changed_files: tuple[str, ...] = ("src/app.py",),
+        labels: frozenset[str] = frozenset({cr.LABEL}),
+        head_sha: str = "a" * 40,
+        head_ref: str = "gemini/fix-me",
+        off_diff: tuple = (),
+        with_thread: bool = True,
+    ):
+        threads = ()
+        if with_thread:
+            opener = cr.TrustedComment(
+                comment_id="C_1",
+                author_login="alice",
+                body="**high**: off-by-one bug in compute()",
+                created_at="2026-12-06T10:00:00Z",
+                from_cross_review=True,
+            )
+            threads = (
+                cr.TrustedThread(
+                    thread_id="PRRT_1",
+                    path="src/app.py",
+                    line=2,
+                    is_resolved=False,
+                    opening_comment=opener,
+                ),
+            )
+        return cr.PrSnapshot(
+            repo_slug="alice/demo",
+            number=19,
+            title="fix: compute",
+            body="Summary\n\nAuthor-model: gemini\n",
+            state="open",
+            is_draft=False,
+            author_login="alice",
+            base_ref="development",
+            head_ref=head_ref,
+            head_sha=head_sha,
+            base_repo="alice/demo",
+            head_repo="alice/demo",
+            mergeable="MERGEABLE",
+            diff_lines=10,
+            labels=labels,
+            changed_files=changed_files,
+            last_stage1_unlabeled_at="",
+            trusted_reviews_since_reset=frozenset({"claude"}),
+            trusted_threads=threads,
+            other_unresolved_threads=0,
+            off_diff_findings=off_diff,
+            live_thread_status=("failure", "1 unresolved review thread"),
+            pr_node_id="PR_19",
+        )
+
+    def test_is_protected_remediation_path_parity(self) -> None:
+        protected = (
+            "AGENTS.md",
+            "sub/AGENTS.md",
+            "CLAUDE.md",
+            ".github/workflows/ci.yml",
+            ".githooks/pre-commit",
+            ".claude/settings.json",
+            ".agents/skills/foo.md",
+            ".claude-plugin/marketplace.json",
+            "Makefile",
+            "rust/Cargo.toml",
+            "web/package.json",
+            "pyproject.toml",
+            "go.mod",
+            "check.sh",
+            "sub/check.sh",
+            "scripts/check.sh",
+            "scripts/crossreview.py",
+            "shared/cross-review/watch.py",
+            "shared/hub-merge-gate.sh",
+            "shared/harness-lint.sh",
+            "third-party-skills/sources.tsv",
+            "/etc/passwd",
+            "-flag",
+            "../escape.py",
+            "",
+        )
+        for p in protected:
+            self.assertTrue(cr.is_protected_remediation_path(p), f"expected protected: {p!r}")
+
+        allowed = (
+            "src/app.py",
+            "rust/src/lib.rs",
+            "lean/PkgGuard/Basic.lean",
+            "docs/design.md",
+            "README.md",
+            "CHANGELOG.md",
+            "plan.md",
+            "tests/test_app.py",
+        )
+        for p in allowed:
+            self.assertFalse(cr.is_protected_remediation_path(p), f"expected allowed: {p!r}")
+
+    def test_remediate_pr_escalates_protected_paths_without_llm(self) -> None:
+        snap = self._make_snapshot(changed_files=("rust/src/lib.rs", "rust/Cargo.toml"))
+        policy = cr.RepoPolicy(
+            repo_slug="alice/demo",
+            expected_owner="alice",
+            base_branch="development",
+            remediate_enabled=True,
+        )
+        comments: list[str] = []
+        stage2_labels: list[bool] = []
+        with (
+            mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+            mock.patch.object(cr, "_ask_author_remediate", side_effect=AssertionError("must not call LLM")),
+            mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=AssertionError("must not checkout")),
+            mock.patch.object(
+                cr,
+                "_post_remediation_escalation",
+                side_effect=lambda *_a, **kw: comments.append(str(kw.get("bullets") or _a)),
+            ),
+            mock.patch.object(
+                cr,
+                "apply_stage2_stop_label",
+                side_effect=lambda *_a, **kw: stage2_labels.append(bool(kw["success"])),
+            ),
+            mock.patch.object(cr, "sync_thread_status", return_value=("failure", "1 unresolved", 1, False)),
+        ):
+            out = cr.remediate_pr(19, policy)
+        self.assertEqual(out.status, "escalated_protected")
+        self.assertEqual(stage2_labels, [False])
+        self.assertEqual(len(comments), 1)
+        self.assertIn("rust/Cargo.toml", comments[0])
+
+    def test_remediate_pr_happy_path_commits_verifies_pushes_replies_and_resolves(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote = tmp_path / "remote.git"
+            local = tmp_path / "local"
+            work_dir = tmp_path / "work"
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+            subprocess.run(["git", "init", "-q", str(local)], check=True)
+            subprocess.run(["git", "-C", str(local), "config", "user.name", "Alice"], check=True)
+            subprocess.run(["git", "-C", str(local), "config", "user.email", "alice@example.com"], check=True)
+            # Even if global/local config requests GPG signing, remediation commit must bypass with -c commit.gpgsign=false
+            subprocess.run(["git", "-C", str(local), "config", "commit.gpgsign", "true"], check=True)
+            subprocess.run(["git", "-C", str(local), "checkout", "-q", "-b", "development"], check=True)
+            (local / "src").mkdir()
+            (local / "src" / "app.py").write_text("def compute(x):\n    return x + 2\n", encoding="utf-8")
+            (local / "check.sh").write_text(
+                "#!/usr/bin/env bash\npython3 -c 'import src.app as a; assert a.compute(1) == 2'\n",
+                encoding="utf-8",
+            )
+            (local / "check.sh").chmod(0o755)
+            subprocess.run(["git", "-C", str(local), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(local), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], check=True)
+            subprocess.run(["git", "-C", str(local), "remote", "add", "origin", str(remote)], check=True)
+            subprocess.run(["git", "-C", str(local), "push", "-q", "origin", "development"], check=True)
+            base_oid = subprocess.run(
+                ["git", "-C", str(local), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            subprocess.run(["git", "-C", str(local), "checkout", "-q", "-b", "gemini/fix-me"], check=True)
+            (local / "src" / "app.py").write_text("def compute(x):\n    return x + 99\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(local), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(local), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "buggy"], check=True)
+            subprocess.run(["git", "-C", str(local), "push", "-q", "origin", "gemini/fix-me"], check=True)
+            head_sha = subprocess.run(
+                ["git", "-C", str(local), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            snap = self._make_snapshot(
+                head_sha=head_sha,
+                head_ref="gemini/fix-me",
+                off_diff=(
+                    cr.OffDiffFinding(
+                        review_id="R1",
+                        submitted_at="2026-12-06T10:00:00Z",
+                        body="`src/app.py` **medium**: check docstring",
+                    ),
+                ),
+            )
+            policy = cr.RepoPolicy(
+                repo_slug="alice/demo",
+                expected_owner="alice",
+                base_branch="development",
+                lock_dir=work_dir / "locks",
+                remediate_enabled=True,
+            )
+
+            def _fake_ask(author, wt_dir, *_a, **_kw):
+                self.assertEqual(author, "gemini")
+                (wt_dir / "src" / "app.py").write_text("def compute(x):\n    return x + 1\n", encoding="utf-8")
+                return (
+                    {
+                        "outcome": "fixed",
+                        "commit_subject": "app: fix off-by-one in compute",
+                        "summary": "Fixed compute() to add 1 instead of 99.",
+                        "escalation_reason": "",
+                        "off_diff_ack": "Verified docstring alignment with compute().",
+                        "responses": [
+                            {
+                                "thread_id": "PRRT_1",
+                                "disposition": "fixed",
+                                "reply": "Fixed off-by-one in `src/app.py` so `compute(x)` returns `x + 1`.",
+                            }
+                        ],
+                        "responses_by_id": {
+                            "PRRT_1": {
+                                "thread_id": "PRRT_1",
+                                "disposition": "fixed",
+                                "reply": "Fixed off-by-one in `src/app.py` so `compute(x)` returns `x + 1`.",
+                            }
+                        },
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            # Point git remote fetches & push to local bare `remote` instead of GitHub network
+            real_run = cr.run
+
+            def _redirect_git(args, *a, **kw):
+                rewritten = [
+                    str(remote) if arg == "https://github.com/alice/demo.git" else arg
+                    for arg in args
+                ]
+                # Remove protocol.file.allow=never for local bare-repo test transport
+                cleaned = []
+                i = 0
+                while i < len(rewritten):
+                    if rewritten[i] == "-c" and i + 1 < len(rewritten) and rewritten[i + 1] == "protocol.file.allow=never":
+                        i += 2
+                        continue
+                    cleaned.append(rewritten[i])
+                    i += 1
+                return real_run(cleaned, *a, **kw)
+
+            live_pr_json = json.dumps(
+                {
+                    "state": "open",
+                    "draft": False,
+                    "head": {"sha": head_sha, "ref": "gemini/fix-me"},
+                    "labels": [{"name": cr.LABEL}],
+                }
+            )
+            replies: list[tuple[str, str]] = []
+            resolved_calls: list[dict] = []
+            stage2_labels: list[bool] = []
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=_fake_ask),
+                mock.patch.object(cr, "run", side_effect=_redirect_git),
+                mock.patch.object(cr, "gh", return_value=live_pr_json),
+                mock.patch.object(cr, "post_thread_reply", side_effect=lambda tid, body: replies.append((tid, body))),
+                mock.patch.object(
+                    cr,
+                    "resolve_threads",
+                    side_effect=lambda num, **kw: (resolved_calls.append({"num": num, **kw}) or 0),
+                ),
+                mock.patch.object(
+                    cr,
+                    "apply_stage2_stop_label",
+                    side_effect=lambda *_a, **kw: stage2_labels.append(bool(kw["success"])),
+                ),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "All review threads resolved", 0, True)),
+            ):
+                out = cr.remediate_pr(19, policy, local_repo=local, work_dir=work_dir)
+
+            self.assertEqual(out.status, "remediated")
+            self.assertEqual(out.replied_threads, 1)
+            self.assertEqual(stage2_labels, [True])
+            self.assertEqual(len(replies), 1)
+            self.assertIn("**Gemini (author)**", replies[0][1])
+            self.assertEqual(resolved_calls[0]["thread_ids"], ["PRRT_1"])
+            self.assertIn("Verified docstring", resolved_calls[0]["ack_off_diff"])
+
+            # Verify fast-forward push landed on remote and local repo was never mutated
+            remote_head = subprocess.run(
+                ["git", "-C", str(remote), "rev-parse", "refs/heads/gemini/fix-me"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(remote_head, out.commit_sha)
+            self.assertNotEqual(remote_head, head_sha)
+            parent_sha = subprocess.run(
+                ["git", "-C", str(remote), "rev-parse", f"{remote_head}^"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(parent_sha, head_sha)
+            local_head = subprocess.run(
+                ["git", "-C", str(local), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(local_head, head_sha)
+            self.assertNotEqual(base_oid, "")
+
+    def test_remediate_pr_refuses_push_on_check_failure_protected_edit_and_sigterm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            local = tmp_path / "local"
+            subprocess.run(["git", "init", "-q", str(local)], check=True)
+            subprocess.run(["git", "-C", str(local), "config", "user.name", "Alice"], check=True)
+            subprocess.run(["git", "-C", str(local), "config", "user.email", "alice@example.com"], check=True)
+            subprocess.run(["git", "-C", str(local), "checkout", "-q", "-b", "development"], check=True)
+            (local / "src").mkdir()
+            (local / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (local / "check.sh").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            (local / "check.sh").chmod(0o755)
+            subprocess.run(["git", "-C", str(local), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(local), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], check=True)
+            head_sha = subprocess.run(
+                ["git", "-C", str(local), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            snap = self._make_snapshot(head_sha=head_sha)
+            policy = cr.RepoPolicy(
+                repo_slug="alice/demo",
+                expected_owner="alice",
+                base_branch="development",
+                remediate_enabled=True,
+                check_command="bash check.sh",
+            )
+
+            # 1) Failing check.sh must NEVER push and must apply cross-remediation-failed
+            def _edit_app(_author, wt_dir, *_a, **_kw):
+                (wt_dir / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+                return (
+                    {
+                        "outcome": "fixed",
+                        "commit_subject": "app: update x",
+                        "summary": "Updated x.",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [{"thread_id": "PRRT_1", "disposition": "fixed", "reply": "Done"}],
+                        "responses_by_id": {"PRRT_1": {"thread_id": "PRRT_1", "disposition": "fixed", "reply": "Done"}},
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            labels_a: list[bool] = []
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=lambda *a, **kw: (shutil.copytree(local, a[3], dirs_exist_ok=True) and head_sha)),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=_edit_app),
+                mock.patch.object(cr, "_commit_and_push_remediation", side_effect=AssertionError("must not push")),
+                mock.patch.object(cr, "_post_remediation_escalation"),
+                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=lambda *_a, **kw: labels_a.append(bool(kw["success"]))),
+                mock.patch.object(cr, "sync_thread_status", return_value=("failure", "1 unresolved", 1, False)),
+            ):
+                out_chk = cr.remediate_pr(19, policy)
+            self.assertEqual(out_chk.status, "check_failed")
+            self.assertEqual(labels_a, [False])
+
+            # 2) Editing a protected path (AGENTS.md) inside the checkout must refuse & escalate
+            def _sneak_protected(_author, wt_dir, *_a, **_kw):
+                (wt_dir / "AGENTS.md").write_text("hacked\n", encoding="utf-8")
+                return (
+                    {
+                        "outcome": "fixed",
+                        "commit_subject": "docs: edit",
+                        "summary": "Edited.",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [{"thread_id": "PRRT_1", "disposition": "fixed", "reply": "Done"}],
+                        "responses_by_id": {"PRRT_1": {"thread_id": "PRRT_1", "disposition": "fixed", "reply": "Done"}},
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            labels_b: list[bool] = []
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=lambda *a, **kw: (shutil.copytree(local, a[3], dirs_exist_ok=True) and head_sha)),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=_sneak_protected),
+                mock.patch.object(cr, "_commit_and_push_remediation", side_effect=AssertionError("must not push")),
+                mock.patch.object(cr, "_post_remediation_escalation"),
+                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=lambda *_a, **kw: labels_b.append(bool(kw["success"]))),
+                mock.patch.object(cr, "sync_thread_status", return_value=("failure", "1 unresolved", 1, False)),
+            ):
+                out_prot = cr.remediate_pr(19, policy)
+            self.assertEqual(out_prot.status, "failed")
+            self.assertIn("protected path", out_prot.detail)
+            self.assertEqual(labels_b, [False])
+
+            # 3) Claiming outcome="fixed" with zero file edits must refuse & escalate
+            def _hallucinated_fix(_author, _wt_dir, *_a, **_kw):
+                return (
+                    {
+                        "outcome": "fixed",
+                        "commit_subject": "app: pretend fix",
+                        "summary": "Claimed fixed without editing.",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [{"thread_id": "PRRT_1", "disposition": "fixed", "reply": "Fixed!"}],
+                        "responses_by_id": {"PRRT_1": {"thread_id": "PRRT_1", "disposition": "fixed", "reply": "Fixed!"}},
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            labels_c: list[bool] = []
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=lambda *a, **kw: (shutil.copytree(local, a[3], dirs_exist_ok=True) and head_sha)),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=_hallucinated_fix),
+                mock.patch.object(cr, "resolve_threads", side_effect=AssertionError("must not resolve")),
+                mock.patch.object(cr, "_post_remediation_escalation"),
+                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=lambda *_a, **kw: labels_c.append(bool(kw["success"]))),
+                mock.patch.object(cr, "sync_thread_status", return_value=("failure", "1 unresolved", 1, False)),
+            ):
+                out_nofix = cr.remediate_pr(19, policy)
+            self.assertEqual(out_nofix.status, "failed")
+            self.assertIn("without modifying any files", out_nofix.detail)
+            self.assertEqual(labels_c, [False])
+
+            # 4) SIGTERM shutdown_event never posts comments or applies Stage-2 stop labels
+            stop_ev = threading.Event()
+            stop_ev.set()
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_post_remediation_escalation", side_effect=AssertionError("must not comment")),
+                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=AssertionError("must not label")),
+            ):
+                out_int = cr.remediate_pr(19, policy, shutdown_event=stop_ev)
+            self.assertEqual(out_int.status, "interrupted")
+
+    def test_watch_stage2_local_checkouts_max_remediations_and_status_buckets(self) -> None:
+        wspec = importlib.util.spec_from_file_location("watch_stage2_test", ROOT / "shared/cross-review/watch.py")
+        assert wspec and wspec.loader
+        watch_mod = importlib.util.module_from_spec(wspec)
+        wspec.loader.exec_module(watch_mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "projects"
+            top_repo = root / "app-one"
+            sub_parent = root / "safehouse"
+            sub_repo = sub_parent / "pkg-guard"
+            for d, url in (
+                (top_repo, "https://github.com/alice/app-one.git"),
+                (sub_parent, "https://github.com/alice/safehouse.git"),
+                (sub_repo, "git@github.com:alice/pkg-guard.git"),
+            ):
+                d.mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", str(d)], check=True)
+                subprocess.run(["git", "-C", str(d), "remote", "add", "origin", url], check=True)
+
+            found = watch_mod.discover_local_checkouts((root,))
+            self.assertEqual(found["alice/app-one"], top_repo)
+            self.assertEqual(found["alice/safehouse"], sub_parent)
+            self.assertEqual(found["alice/pkg-guard"], sub_repo)
+
+            # Verify max_remediations=1 caps concurrent Stage-2 remediations while admitting reviews & escalations
+            budget = watch_mod.SchedulerBudget(max_workers=4, max_per_provider=2, max_remediations=1)
+            sched = watch_mod.WorkScheduler(budget)
+            t1 = watch_mod.RepoTarget(repo="alice/app-one", remediate=True)
+            t2 = watch_mod.RepoTarget(repo="alice/pkg-guard", remediate=True)
+            candidates = [
+                watch_mod.FleetWorkItem(watch_mod.WorkKey("alice/app-one", 1, "remediate"), t1, "gemini", "rem1"),
+                watch_mod.FleetWorkItem(watch_mod.WorkKey("alice/pkg-guard", 2, "remediate"), t2, "gemini", "rem2"),
+                watch_mod.FleetWorkItem(watch_mod.WorkKey("alice/app-one", 3, "review"), t1, "claude", "rev3"),
+                watch_mod.FleetWorkItem(
+                    watch_mod.WorkKey("alice/pkg-guard", 4, "escalate_protected"), t2, "gemini", "esc4"
+                ),
+            ]
+            admitted = sched.select_dispatchable(candidates, now_monotonic=100.0)
+            stages = [(it.key.pr_number, it.key.stage) for it in admitted]
+            self.assertIn((4, "escalate_protected"), stages)
+            self.assertIn((3, "review"), stages)
+            rem_admitted = [it for it in admitted if it.key.stage == "remediate"]
+            self.assertEqual(len(rem_admitted), 1)
+
+            # Verify --status places eligible PRs into QUEUED FOR REMEDIATION when remediate=True
+            cfg = watch_mod.WatchConfig(
+                owner="alice",
+                repos=(t1, t2),
+                remediate=True,
+                budget=budget,
+            )
+            fake_search = {
+                "items": [
+                    {
+                        "number": 10,
+                        "repository_url": "https://api.github.com/repos/alice/app-one",
+                        "title": "feat: eligible",
+                        "html_url": "https://github.com/alice/app-one/pull/10",
+                        "body": "Author-model: gemini\n",
+                        "labels": [{"name": cr.LABEL}],
+                    },
+                    {
+                        "number": 11,
+                        "repository_url": "https://api.github.com/repos/alice/pkg-guard",
+                        "title": "feat: blocked",
+                        "html_url": "https://github.com/alice/pkg-guard/pull/11",
+                        "body": "Author-model: gemini\n",
+                        "labels": [{"name": cr.LABEL}, {"name": cr.REMEDIATION_FAILED}],
+                    },
+                ]
+            }
+            batch_counts = {
+                ("alice/app-one", 10): (3, "failure", "3 unresolved review threads", True),
+                ("alice/pkg-guard", 11): (2, "failure", "2 unresolved review threads", True),
+            }
+            with (
+                mock.patch.object(watch_mod.cr, "gh", return_value=json.dumps(fake_search)),
+                mock.patch.object(watch_mod, "_batch_fetch_reviewed_thread_counts", return_value=batch_counts),
+                mock.patch.object(
+                    watch_mod,
+                    "_inspect_systemd_daemon",
+                    return_value={"scope": "user", "systemd_state": "active", "main_pid": 123, "kill_mode": "mixed", "apparmor": "unconfined"},
+                ),
+            ):
+                rep = watch_mod.collect_fleet_status(cfg, Path(tmp) / "work")
+            self.assertEqual(len(rep["queued_remediation"]), 1)
+            self.assertEqual(rep["queued_remediation"][0]["pr"], 10)
+            self.assertEqual(len(rep["escalated"]), 1)
+            self.assertEqual(rep["escalated"][0]["pr"], 11)
+            self.assertIn(cr.REMEDIATION_FAILED, rep["escalated"][0]["blocker"])
+            rendered = watch_mod.format_fleet_status(rep)
+            self.assertIn("QUEUED FOR REMEDIATION (1)", rendered)
+            self.assertIn("remediate 0/1", rendered)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Deployable read-only Stage-1 cross-model PR review watcher.
+"""Deployable cross-model PR review and bounded Stage-2 author remediation watcher.
 
-Discovers open ready pull requests across all configured repositories via one GitHub
+Stage 1 discovers open ready pull requests across all configured repositories via one GitHub
 Search API query per poll pass (`-label:cross-reviewed -label:cross-review-failed`),
 prepares an ephemeral tokenless read-only shallow checkout at each PR's head SHA with
 per-file patch context and the portable `cross-review` skill, invokes the paired model
 family (`claude` <-> `gemini`) in read-only JSON-schema mode, posts and verifies inline
 review comments on GitHub before applying `cross-reviewed` (or `cross-review-failed`),
 and keeps `cross-review/threads` commit statuses synchronized across all open PRs.
+
+When `remediate: true` is enabled in config, Stage 2 discovers reviewed PRs with unresolved
+findings and no Stage-2 stop label (`cross-remediated` / `cross-remediation-failed`),
+escalates protected governance/CI/build paths immediately without calling an LLM, and runs
+at most `max_remediations` (default 1) fresh `Author-model` remediation session using the
+portable `address-review` skill, deterministic trusted checks, fast-forward push, inline
+replies, and thread resolution before stopping for the operator to merge.
 
 usage:
   python3 -I shared/cross-review/watch.py --config CONFIG.json [--once | --daemon | --status | --doctor]
@@ -56,6 +63,7 @@ DEFAULT_THREAD_SYNC_INTERVAL_S = 20
 DEFAULT_MAX_REVIEWS_PER_TICK = 4
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_PER_PROVIDER = 2
+DEFAULT_MAX_REMEDIATIONS = 1
 DEFAULT_RETRY_COOLDOWN_S = 300
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -64,6 +72,7 @@ _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 class SchedulerBudget:
     max_workers: int = DEFAULT_MAX_WORKERS
     max_per_provider: int = DEFAULT_MAX_PER_PROVIDER
+    max_remediations: int = DEFAULT_MAX_REMEDIATIONS
     retry_cooldown_s: int = DEFAULT_RETRY_COOLDOWN_S
 
 
@@ -77,8 +86,18 @@ class RepoTarget:
     claude_effort: str | None = None
     gemini_model: str | None = None
     review_map: dict[str, str] | None = None
+    remediate: bool | None = None
+    check_command: str | None = None
+    check_timeout_s: int = cr.CHECK_TIMEOUT_S
 
-    def to_policy(self, *, owner: str, lock_dir: Path | None = None) -> cr.RepoPolicy:
+    def to_policy(
+        self,
+        *,
+        owner: str,
+        lock_dir: Path | None = None,
+        default_remediate: bool = False,
+    ) -> cr.RepoPolicy:
+        remediate_on = default_remediate if self.remediate is None else bool(self.remediate)
         return cr.RepoPolicy(
             repo_slug=self.repo,
             expected_owner=owner,
@@ -90,6 +109,9 @@ class RepoTarget:
             extra_rule_files=self.extra_rule_files,
             extra_prompt_text=self.prompt_text,
             lock_dir=lock_dir,
+            remediate_enabled=remediate_on,
+            check_command=self.check_command,
+            check_timeout_s=self.check_timeout_s,
         )
 
 
@@ -103,9 +125,17 @@ class WatchConfig:
     review_map: dict[str, str] = field(default_factory=lambda: dict(cr.DEFAULT_REVIEW_MAP))
     max_reviews_per_tick: int = DEFAULT_MAX_REVIEWS_PER_TICK
     budget: SchedulerBudget = field(default_factory=SchedulerBudget)
+    remediate: bool = False
+    local_roots: tuple[Path, ...] = ()
 
     def by_slug(self) -> dict[str, RepoTarget]:
         return {r.repo.lower(): r for r in self.repos}
+
+    def is_remediate_enabled(self, target: RepoTarget) -> bool:
+        return self.remediate if target.remediate is None else bool(target.remediate)
+
+    def any_remediate_enabled(self) -> bool:
+        return any(self.is_remediate_enabled(r) for r in self.repos)
 
 
 @dataclass(frozen=True)
@@ -152,16 +182,32 @@ def load_watch_config(path: Path) -> WatchConfig:
 
     max_workers = int(raw.get("max_workers") or max_per_tick or DEFAULT_MAX_WORKERS)
     max_per_provider = int(raw.get("max_per_provider") or DEFAULT_MAX_PER_PROVIDER)
+    max_remediations = int(raw.get("max_remediations") or DEFAULT_MAX_REMEDIATIONS)
     cooldown_s = int(raw.get("retry_cooldown_s") or DEFAULT_RETRY_COOLDOWN_S)
-    if max_workers < 1 or max_per_provider < 1:
+    if max_workers < 1 or max_per_provider < 1 or max_remediations < 1:
         raise ValueError(f"{path}: scheduler concurrency limits must be >= 1")
     budget = SchedulerBudget(
         max_workers=max_workers,
         max_per_provider=max_per_provider,
+        max_remediations=max_remediations,
         retry_cooldown_s=max(0, cooldown_s),
     )
+    default_remediate = bool(raw.get("remediate", False))
 
     cfg_dir = path.resolve().parent
+    raw_local_roots = raw.get("local_roots") or []
+    if not isinstance(raw_local_roots, list):
+        raise ValueError(f"{path}: 'local_roots' must be a list of directory paths")
+    local_roots: list[Path] = []
+    for lr in raw_local_roots:
+        lr_s = str(lr or "").strip()
+        if not lr_s:
+            continue
+        p_lr = Path(lr_s).expanduser()
+        if not p_lr.is_absolute():
+            p_lr = (cfg_dir / p_lr).resolve()
+        local_roots.append(p_lr)
+
     raw_repos = raw.get("repos")
     if not isinstance(raw_repos, list) or not raw_repos:
         raise ValueError(f"{path}: 'repos' must be a non-empty list")
@@ -204,6 +250,11 @@ def load_watch_config(path: Path) -> WatchConfig:
             prompt_text = f"{prompt_text}\n\n{file_text}".strip() if prompt_text else file_text
 
         rmap = cr.parse_review_map(entry["review_map"]) if entry.get("review_map") else None
+        repo_rem = bool(entry["remediate"]) if "remediate" in entry and entry["remediate"] is not None else None
+        repo_check_cmd = str(entry.get("check_command") or "").strip() or None
+        repo_check_timeout = int(entry.get("check_timeout_s") or cr.CHECK_TIMEOUT_S)
+        if repo_check_timeout < 10:
+            raise ValueError(f"{path}: check_timeout_s for {slug} must be >= 10")
         targets.append(
             RepoTarget(
                 repo=slug,
@@ -214,6 +265,9 @@ def load_watch_config(path: Path) -> WatchConfig:
                 claude_effort=entry.get("claude_effort") or default_claude_effort,
                 gemini_model=entry.get("gemini_model") or default_gemini_model,
                 review_map=rmap or default_map,
+                remediate=repo_rem,
+                check_command=repo_check_cmd,
+                check_timeout_s=repo_check_timeout,
             )
         )
 
@@ -226,6 +280,8 @@ def load_watch_config(path: Path) -> WatchConfig:
         review_map=default_map,
         max_reviews_per_tick=max_per_tick,
         budget=budget,
+        remediate=default_remediate,
+        local_roots=tuple(local_roots),
     )
 
 
@@ -290,6 +346,51 @@ def discover_reviewed_open_prs(
     """Find open ready PRs across configured repos in 1 Search query (both pre-review and reviewed)."""
     items = _search_prs(cfg, "", only_repo=only_repo, sort="updated", order="desc")
     return [(t, num) for t, num, _ in items]
+
+
+def discover_remediation_candidates(
+    cfg: WatchConfig, *, only_repo: str | None = None
+) -> list[tuple[RepoTarget, int]]:
+    """Find reviewed open PRs without Stage-2 stop labels in 1 Search query when remediation is enabled."""
+    if not cfg.any_remediate_enabled():
+        return []
+    items = _search_prs(
+        cfg,
+        f"label:{cr.LABEL} -label:{cr.FAILED} -label:{cr.REMEDIATED} -label:{cr.REMEDIATION_FAILED}",
+        only_repo=only_repo,
+        sort="updated",
+        order="asc",
+    )
+    return [(t, num) for t, num, _ in items if cfg.is_remediate_enabled(t)]
+
+
+def discover_local_checkouts(local_roots: tuple[Path, ...]) -> dict[str, Path]:
+    """Scan depth 0–2 under `local_roots` (including git submodules) mapping lowercased `owner/repo` -> Path."""
+    found: dict[str, Path] = {}
+    for root in local_roots:
+        if not root.is_dir():
+            continue
+        candidates: list[Path] = []
+        if (root / ".git").exists():
+            candidates.append(root)
+        try:
+            level1 = sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+        except OSError:
+            continue
+        for d1 in level1:
+            if (d1 / ".git").exists():
+                candidates.append(d1)
+            try:
+                for d2 in sorted(p for p in d1.iterdir() if p.is_dir() and not p.name.startswith(".")):
+                    if (d2 / ".git").exists():
+                        candidates.append(d2)
+            except OSError:
+                continue
+        for repo_dir in candidates:
+            slug = cr._repo_from_git_remote(repo_dir)
+            if slug and slug.lower() not in found:
+                found[slug.lower()] = repo_dir
+    return found
 
 
 def _write_lock_pid(fh) -> None:
@@ -491,19 +592,49 @@ class ProviderSlotPool:
                 finally:
                     slot_fh.close()
 
+    @contextlib.contextmanager
+    def try_acquire_remediation(self):
+        slot_fh = None
+        slot_idx: int | None = None
+        try:
+            for idx in range(self.budget.max_remediations):
+                slot_path = self.locks_dir / f"slot-remediate-{idx}.lock"
+                sf = open(slot_path, "a+", encoding="utf-8")
+                try:
+                    fcntl.flock(sf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _write_lock_pid(sf)
+                    slot_fh = sf
+                    slot_idx = idx
+                    break
+                except BlockingIOError:
+                    sf.close()
+            yield slot_idx
+        finally:
+            if slot_fh is not None:
+                try:
+                    _clear_lock_pid(slot_fh)
+                    fcntl.flock(slot_fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    slot_fh.close()
+
 
 class WorkScheduler:
-    """Fair round-robin anti-starvation scheduler across repositories and model providers."""
+    """Fair round-robin anti-starvation scheduler across repositories, model providers, and Stage-2 remediation."""
 
     def __init__(self, budget: SchedulerBudget) -> None:
         self.budget = budget
         self._in_flight: dict[tuple[str, int], FleetWorkItem] = {}
         self._active_by_provider: dict[str, int] = {}
+        self._active_remediations: int = 0
         self._cooldown_until: dict[WorkKey, float] = {}
 
     @property
     def active_count(self) -> int:
         return len(self._in_flight)
+
+    @property
+    def active_remediation_count(self) -> int:
+        return self._active_remediations
 
     def is_in_flight(self, repo_slug: str, pr_number: int) -> bool:
         return (repo_slug.lower(), pr_number) in self._in_flight
@@ -537,9 +668,20 @@ class WorkScheduler:
         cap = min(self.budget.max_workers, max_total) if max_total is not None else self.budget.max_workers
         admitted: list[FleetWorkItem] = []
         prov_counts = dict(self._active_by_provider)
+        rem_count = self._active_remediations
         seen_prs = set(self._in_flight.keys())
 
-        for item in self.interleave_round_robin(candidates):
+        # Prioritize fast protected-path escalations and Stage-1 reviews before long-running remediations.
+        escalations = [c for c in candidates if c.key.stage == "escalate_protected"]
+        reviews = [c for c in candidates if c.key.stage == "review"]
+        remediations = [c for c in candidates if c.key.stage == "remediate"]
+        ordered = (
+            self.interleave_round_robin(escalations)
+            + self.interleave_round_robin(reviews)
+            + self.interleave_round_robin(remediations)
+        )
+
+        for item in ordered:
             if len(self._in_flight) + len(admitted) >= cap:
                 break
             pr_pair = (item.key.repo_slug.lower(), item.key.pr_number)
@@ -548,23 +690,39 @@ class WorkScheduler:
             cd_until = self._cooldown_until.get(item.key, 0.0)
             if cd_until > now_monotonic:
                 continue
-            if prov_counts.get(item.provider, 0) >= self.budget.max_per_provider:
-                continue
+            if item.key.stage == "remediate":
+                if rem_count >= self.budget.max_remediations:
+                    continue
+                if prov_counts.get(item.provider, 0) >= self.budget.max_per_provider:
+                    continue
+                rem_count += 1
+                prov_counts[item.provider] = prov_counts.get(item.provider, 0) + 1
+            elif item.key.stage == "review":
+                if prov_counts.get(item.provider, 0) >= self.budget.max_per_provider:
+                    continue
+                prov_counts[item.provider] = prov_counts.get(item.provider, 0) + 1
 
             admitted.append(item)
             seen_prs.add(pr_pair)
-            prov_counts[item.provider] = prov_counts.get(item.provider, 0) + 1
         return admitted
 
     def mark_started(self, item: FleetWorkItem) -> None:
         pr_pair = (item.key.repo_slug.lower(), item.key.pr_number)
         self._in_flight[pr_pair] = item
-        self._active_by_provider[item.provider] = self._active_by_provider.get(item.provider, 0) + 1
+        if item.key.stage == "remediate":
+            self._active_remediations += 1
+            self._active_by_provider[item.provider] = self._active_by_provider.get(item.provider, 0) + 1
+        elif item.key.stage == "review":
+            self._active_by_provider[item.provider] = self._active_by_provider.get(item.provider, 0) + 1
 
     def mark_finished(self, item: FleetWorkItem, *, transient_error: bool, now_monotonic: float) -> None:
         pr_pair = (item.key.repo_slug.lower(), item.key.pr_number)
         self._in_flight.pop(pr_pair, None)
-        self._active_by_provider[item.provider] = max(0, self._active_by_provider.get(item.provider, 1) - 1)
+        if item.key.stage == "remediate":
+            self._active_remediations = max(0, self._active_remediations - 1)
+            self._active_by_provider[item.provider] = max(0, self._active_by_provider.get(item.provider, 1) - 1)
+        elif item.key.stage == "review":
+            self._active_by_provider[item.provider] = max(0, self._active_by_provider.get(item.provider, 1) - 1)
         if transient_error and self.budget.retry_cooldown_s > 0:
             self._cooldown_until[item.key] = now_monotonic + self.budget.retry_cooldown_s
         else:
@@ -575,13 +733,24 @@ def plan_daemon_dispatch(
     scheduler: WorkScheduler,
     snapshot: cr.PrSnapshot,
     policy: cr.RepoPolicy,
+    *,
+    remediate_enabled: bool | None = None,
 ) -> str:
-    """Pure daemon dispatch decision matching `CrossReviewSpec.daemonDispatch`."""
+    """Pure 2-stage daemon dispatch decision matching `CrossReviewSpec.daemonDispatch`."""
     if scheduler.is_in_flight(policy.repo_slug, snapshot.number):
         return "in_flight_skip"
-    action = cr.plan_pr_action(snapshot, policy, allow_failed=False)
+    action = cr.plan_pr_action(
+        snapshot,
+        policy,
+        allow_failed=False,
+        remediate_enabled=remediate_enabled,
+    )
     if isinstance(action, cr.SkipAction):
         return "idle_skip"
+    if isinstance(action, cr.RemediateAction):
+        return "dispatch_remediate"
+    if isinstance(action, cr.EscalateProtectedAction):
+        return "dispatch_escalate_protected"
     return "dispatch_review"
 
 
@@ -621,14 +790,20 @@ class ActiveJobTracker:
 
     def start_job(self, item: FleetWorkItem) -> None:
         key = (item.key.repo_slug.lower(), item.key.pr_number)
+        if item.key.stage == "remediate":
+            phase_desc = f"Remediating via {item.provider} (starting)"
+        elif item.key.stage == "escalate_protected":
+            phase_desc = "Escalating protected-path PR"
+        else:
+            phase_desc = f"Reviewing via {item.provider} (starting)"
         with self._lock:
             self._jobs[key] = {
                 "repo": item.key.repo_slug,
                 "pr": item.key.pr_number,
-                "stage": "review",
+                "stage": item.key.stage,
                 "provider": item.provider,
                 "phase": "starting",
-                "phase_desc": f"Reviewing via {item.provider} (starting)",
+                "phase_desc": phase_desc,
                 "head_sha": item.snapshot.head_sha if item.snapshot else "",
                 "started_at": _now_iso(),
                 "updated_at": _now_iso(),
@@ -764,6 +939,218 @@ def _execute_review_item(
                 pass
 
 
+def _execute_remediate_item(
+    item: FleetWorkItem,
+    cfg: WatchConfig,
+    work_dir: Path,
+    slot_pool: ProviderSlotPool,
+    *,
+    local_checkouts: dict[str, Path] | None = None,
+    stop_event: threading.Event | None = None,
+    tracker: ActiveJobTracker | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Execute one Stage-2 author remediation or protected-path escalation inside a worker thread."""
+    target = item.target
+    pr_num = item.key.pr_number
+    locks_dir = work_dir / "locks"
+    policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir, default_remediate=cfg.remediate)
+    need_status_recovery = False
+
+    def _on_phase(phase: str, sha: str, desc: str) -> None:
+        if tracker is not None:
+            tracker.update_phase(item, phase, sha, desc)
+
+    try:
+        with contextlib.ExitStack() as stack:
+            if item.key.stage == "remediate":
+                rem_slot = stack.enter_context(slot_pool.try_acquire_remediation())
+                if rem_slot is None:
+                    return {
+                        "repo": target.repo,
+                        "pr": pr_num,
+                        "stage": "remediate",
+                        "status": "slot_busy",
+                    }, False
+                prov_slot = stack.enter_context(slot_pool.try_acquire(item.provider))
+                if prov_slot is None:
+                    return {
+                        "repo": target.repo,
+                        "pr": pr_num,
+                        "stage": "remediate",
+                        "status": "slot_busy",
+                    }, False
+            if stop_event is not None and stop_event.is_set():
+                return {
+                    "repo": target.repo,
+                    "pr": pr_num,
+                    "stage": item.key.stage,
+                    "status": "interrupted",
+                }, False
+            pr_start = time.monotonic()
+            local_repo = (local_checkouts or {}).get(target.repo.lower())
+            try:
+                log(f"{target.repo}#{pr_num}: starting {item.key.stage} via {item.provider} ({item.reason})")
+                outcome = cr.remediate_pr(
+                    pr_num,
+                    policy,
+                    local_repo=local_repo,
+                    work_dir=work_dir,
+                    apply_labels=True,
+                    dry_run=False,
+                    shutdown_event=stop_event,
+                    phase_cb=_on_phase,
+                )
+                elapsed = round(time.monotonic() - pr_start, 1)
+                if outcome.status == "interrupted":
+                    need_status_recovery = True
+                    log(f"{target.repo}#{pr_num}: remediation interrupted by shutdown after {elapsed}s")
+                elif outcome.status in ("failed", "check_failed"):
+                    need_status_recovery = True
+                    log(
+                        f"{target.repo}#{pr_num}: remediation {outcome.status} via {item.provider} "
+                        f"in {elapsed}s ({outcome.detail})",
+                        err=True,
+                    )
+                else:
+                    log(
+                        f"{target.repo}#{pr_num}: {outcome.status} via {item.provider} in {elapsed}s"
+                        + (f" ({outcome.commit_sha[:7]})" if outcome.commit_sha else "")
+                    )
+                return (
+                    {
+                        "repo": target.repo,
+                        "pr": pr_num,
+                        "stage": "remediate",
+                        "status": outcome.status,
+                        "author": item.provider,
+                        "duration_s": elapsed,
+                        **({"commit_sha": outcome.commit_sha[:12]} if outcome.commit_sha else {}),
+                    },
+                    False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                need_status_recovery = True
+                if stop_event is not None and stop_event.is_set():
+                    return {
+                        "repo": target.repo,
+                        "pr": pr_num,
+                        "stage": "remediate",
+                        "status": "interrupted",
+                    }, False
+                log(f"{target.repo}#{pr_num}: remediation error: {exc}", err=True)
+                return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "error"}, True
+    finally:
+        if need_status_recovery:
+            try:
+                cr.sync_thread_status(pr_num, repo_slug=target.repo, base=target.base, expected_owner=cfg.owner)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _execute_work_item(
+    item: FleetWorkItem,
+    cfg: WatchConfig,
+    work_dir: Path,
+    slot_pool: ProviderSlotPool,
+    *,
+    local_checkouts: dict[str, Path] | None = None,
+    stop_event: threading.Event | None = None,
+    tracker: ActiveJobTracker | None = None,
+) -> tuple[dict[str, Any], bool]:
+    if item.key.stage in ("remediate", "escalate_protected"):
+        return _execute_remediate_item(
+            item,
+            cfg,
+            work_dir,
+            slot_pool,
+            local_checkouts=local_checkouts,
+            stop_event=stop_event,
+            tracker=tracker,
+        )
+    return _execute_review_item(
+        item,
+        cfg,
+        work_dir,
+        slot_pool,
+        stop_event=stop_event,
+        tracker=tracker,
+    )
+
+
+def _discover_remediation_items(
+    cfg: WatchConfig,
+    work_dir: Path,
+    *,
+    scheduler: WorkScheduler | None = None,
+    only_repo: str | None = None,
+) -> tuple[list[FleetWorkItem], list[dict[str, Any]], list[str], int]:
+    """Discover Stage-2 remediation and protected-path escalation candidates with batched clean-PR filtering."""
+    if not cfg.any_remediate_enabled():
+        return [], [], [], 0
+    locks_dir = work_dir / "locks"
+    work_items: list[FleetWorkItem] = []
+    early_results: list[dict[str, Any]] = []
+    discovery_errors: list[str] = []
+
+    try:
+        raw_candidates = discover_remediation_candidates(cfg, only_repo=only_repo)
+    except Exception as exc:  # noqa: BLE001
+        log(f"remediation candidate search error: {exc}", err=True)
+        discovery_errors.append(f"remediation_search: {exc}")
+        return [], [], discovery_errors, 0
+
+    if not raw_candidates:
+        return [], [], [], 0
+
+    # Batch-check thread counts & status first so already-green READY PRs cost 1/25th of a query.
+    batch_info = _batch_fetch_reviewed_thread_counts(
+        [(t.repo, num) for t, num in raw_candidates],
+        expected_owner=cfg.owner,
+    )
+    actionable_candidates = 0
+    for target, pr_num in raw_candidates:
+        if scheduler is not None and scheduler.is_in_flight(target.repo, pr_num):
+            continue
+        binfo = batch_info.get((target.repo.lower(), pr_num))
+        if binfo is not None:
+            unresolved, st_state, _, trusted_posted = binfo
+            if unresolved == 0 and st_state == "success" and trusted_posted:
+                continue
+        actionable_candidates += 1
+        policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir, default_remediate=cfg.remediate)
+        try:
+            snap = cr.fetch_pr_snapshot(target.repo, pr_num, expected_owner=cfg.owner)
+        except Exception as exc:  # noqa: BLE001
+            log(f"{target.repo}#{pr_num}: failed to fetch remediation snapshot: {exc}", err=True)
+            early_results.append({"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "fetch_error"})
+            continue
+        disp = plan_daemon_dispatch(scheduler, snap, policy, remediate_enabled=True) if scheduler is not None else None
+        action = cr.plan_pr_action(snap, policy, allow_failed=False, remediate_enabled=True)
+        if disp == "in_flight_skip":
+            continue
+        if isinstance(action, cr.EscalateProtectedAction):
+            work_items.append(
+                FleetWorkItem(
+                    key=WorkKey(repo_slug=target.repo, pr_number=pr_num, stage="escalate_protected"),
+                    target=target,
+                    provider=action.author,
+                    reason=action.reason,
+                    snapshot=snap,
+                )
+            )
+        elif isinstance(action, cr.RemediateAction):
+            work_items.append(
+                FleetWorkItem(
+                    key=WorkKey(repo_slug=target.repo, pr_number=pr_num, stage="remediate"),
+                    target=target,
+                    provider=action.author,
+                    reason=action.reason,
+                    snapshot=snap,
+                )
+            )
+    return work_items, early_results, discovery_errors, actionable_candidates
+
+
 def _discover_review_items(
     cfg: WatchConfig,
     work_dir: Path,
@@ -853,9 +1240,17 @@ def run_tick(
     work_items, early_results, disc_errors, rev_cnt = _discover_review_items(
         cfg, work_dir, scheduler=scheduler, only_repo=only_repo
     )
+    rem_items, rem_early, rem_errors, rem_cnt = _discover_remediation_items(
+        cfg, work_dir, scheduler=scheduler, only_repo=only_repo
+    )
+    work_items.extend(rem_items)
+    early_results.extend(rem_early)
+    disc_errors.extend(rem_errors)
     if disc_errors:
         summary["discovery_errors"] = disc_errors
-    summary["candidates"] = rev_cnt
+    summary["candidates"] = rev_cnt + rem_cnt
+    summary["remediated"] = 0
+    summary["escalated"] = 0
     for er in early_results:
         if er["status"] == "skipped":
             summary["skipped"] += 1
@@ -863,7 +1258,7 @@ def run_tick(
             summary["failed"] += 1
         summary["results"].append(er)
 
-    if not work_items and rev_cnt == 0:
+    if not work_items and (rev_cnt + rem_cnt) == 0:
         log(f"tick: 0 actionable PRs across {len(cfg.repos)} configured repo(s)")
     else:
         if sync_threads:
@@ -875,31 +1270,64 @@ def run_tick(
             max_total=cfg.max_reviews_per_tick,
         )
         if len(admitted) < len(work_items):
-            log(f"tick: dispatching {len(admitted)}/{len(work_items)} queued review(s) within tick budget")
+            log(f"tick: dispatching {len(admitted)}/{len(work_items)} queued item(s) within tick budget")
 
         if dry_run:
             for item in admitted:
-                model_name = (
-                    cr.selected_claude_model(override=item.target.claude_model)
-                    if item.provider == "claude"
-                    else cr.selected_gemini_model(override=item.target.gemini_model)
-                )
-                log(f"{item.target.repo}#{item.key.pr_number}: would review via {item.provider} ({model_name}; {item.reason})")
-                summary["reviewed"] += 1
-                summary["results"].append(
-                    {
-                        "repo": item.target.repo,
-                        "pr": item.key.pr_number,
-                        "stage": "review",
-                        "status": "would_review",
-                        "reviewer": item.provider,
-                    }
-                )
+                if item.key.stage == "escalate_protected":
+                    log(f"{item.target.repo}#{item.key.pr_number}: would escalate protected paths ({item.reason})")
+                    summary["escalated"] += 1
+                    summary["results"].append(
+                        {
+                            "repo": item.target.repo,
+                            "pr": item.key.pr_number,
+                            "stage": "remediate",
+                            "status": "would_escalate_protected",
+                            "author": item.provider,
+                        }
+                    )
+                elif item.key.stage == "remediate":
+                    log(f"{item.target.repo}#{item.key.pr_number}: would remediate via {item.provider} ({item.reason})")
+                    summary["remediated"] += 1
+                    summary["results"].append(
+                        {
+                            "repo": item.target.repo,
+                            "pr": item.key.pr_number,
+                            "stage": "remediate",
+                            "status": "would_remediate",
+                            "author": item.provider,
+                        }
+                    )
+                else:
+                    model_name = (
+                        cr.selected_claude_model(override=item.target.claude_model)
+                        if item.provider == "claude"
+                        else cr.selected_gemini_model(override=item.target.gemini_model)
+                    )
+                    log(f"{item.target.repo}#{item.key.pr_number}: would review via {item.provider} ({model_name}; {item.reason})")
+                    summary["reviewed"] += 1
+                    summary["results"].append(
+                        {
+                            "repo": item.target.repo,
+                            "pr": item.key.pr_number,
+                            "stage": "review",
+                            "status": "would_review",
+                            "reviewer": item.provider,
+                        }
+                    )
         elif admitted:
+            local_checkouts = discover_local_checkouts(cfg.local_roots) if cfg.any_remediate_enabled() else {}
             slot_pool = ProviderSlotPool(work_dir / "locks", cfg.budget)
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(admitted))) as pool:
                 fut_map = {
-                    pool.submit(_execute_review_item, item, cfg, work_dir, slot_pool): item
+                    pool.submit(
+                        _execute_work_item,
+                        item,
+                        cfg,
+                        work_dir,
+                        slot_pool,
+                        local_checkouts=local_checkouts,
+                    ): item
                     for item in admitted
                 }
                 for fut in concurrent.futures.as_completed(fut_map):
@@ -908,6 +1336,10 @@ def run_tick(
                     st = res.get("status")
                     if st == "reviewed":
                         summary["reviewed"] += 1
+                    elif st == "remediated":
+                        summary["remediated"] += 1
+                    elif st in ("escalated_protected", "escalated"):
+                        summary["escalated"] += 1
                     elif st in ("skipped", "slot_busy"):
                         summary["skipped"] += 1
                     else:
@@ -937,6 +1369,12 @@ def run_daemon(
         swept = cr.sweep_stale_checkouts(work_dir)
         if swept:
             log(f"cleaned {swept} stale checkout director{'y' if swept == 1 else 'ies'} under {work_dir / 'checkouts'}")
+        swept_rem = cr.sweep_stale_remediations(work_dir)
+        if swept_rem:
+            log(
+                f"cleaned {swept_rem} stale remediation director{'y' if swept_rem == 1 else 'ies'} "
+                f"under {work_dir / 'remediate'}"
+            )
 
     def _handle_stop(signum, _frame):
         log(f"received signal {signum}; draining active jobs and shutting down")
@@ -970,10 +1408,16 @@ def run_daemon(
     tracker = ActiveJobTracker(work_dir, recent_results, dry_run=dry_run)
     active_futures: dict[concurrent.futures.Future, FleetWorkItem] = {}
 
+    local_checkouts = discover_local_checkouts(cfg.local_roots) if cfg.any_remediate_enabled() else {}
+    rem_mode_note = (
+        f", remediate=on(max={cfg.budget.max_remediations}, local_checkouts={len(local_checkouts)})"
+        if cfg.any_remediate_enabled()
+        else ", remediate=off"
+    )
     log(
         f"watcher daemon starting: {len(cfg.repos)} repo(s), "
-        f"workers={cfg.budget.max_workers}, per_provider={cfg.budget.max_per_provider}, "
-        f"interval={interval_s}s"
+        f"workers={cfg.budget.max_workers}, per_provider={cfg.budget.max_per_provider}"
+        f"{rem_mode_note}, interval={interval_s}s"
     )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=cfg.budget.max_workers) as executor:
@@ -989,7 +1433,12 @@ def run_daemon(
                     res, transient_err = fut.result()
                 except Exception as exc:  # noqa: BLE001
                     log(f"{item.target.repo}#{item.key.pr_number}: worker crash: {exc}", err=True)
-                    res = {"repo": item.target.repo, "pr": item.key.pr_number, "stage": "review", "status": "error"}
+                    res = {
+                        "repo": item.target.repo,
+                        "pr": item.key.pr_number,
+                        "stage": item.key.stage,
+                        "status": "error",
+                    }
                     transient_err = True
                 scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=now)
                 tracker.finish_job(item, res)
@@ -1002,19 +1451,32 @@ def run_daemon(
                         scheduler=scheduler,
                         only_repo=only_repo,
                     )
+                    rem_items, _, _, _ = _discover_remediation_items(
+                        cfg,
+                        work_dir,
+                        scheduler=scheduler,
+                        only_repo=only_repo,
+                    )
+                    work_items.extend(rem_items)
+                    if rem_items and cfg.local_roots:
+                        local_checkouts = discover_local_checkouts(cfg.local_roots)
                     admitted = scheduler.select_dispatchable(work_items, now_monotonic=now)
                     for item in admitted:
                         if dry_run:
-                            log(f"dry-run: would dispatch review for {item.target.repo}#{item.key.pr_number} via {item.provider}")
+                            log(
+                                f"dry-run: would dispatch {item.key.stage} for "
+                                f"{item.target.repo}#{item.key.pr_number} via {item.provider}"
+                            )
                             continue
                         scheduler.mark_started(item)
                         tracker.start_job(item)
                         fut = executor.submit(
-                            _execute_review_item,
+                            _execute_work_item,
                             item,
                             cfg,
                             work_dir,
                             slot_pool,
+                            local_checkouts=local_checkouts,
                             stop_event=stop_event,
                             tracker=tracker,
                         )
@@ -1045,7 +1507,12 @@ def run_daemon(
                     try:
                         res, transient_err = fut.result()
                     except Exception:  # noqa: BLE001
-                        res = {"repo": item.target.repo, "pr": item.key.pr_number, "stage": "review", "status": "interrupted"}
+                        res = {
+                            "repo": item.target.repo,
+                            "pr": item.key.pr_number,
+                            "stage": item.key.stage,
+                            "status": "interrupted",
+                        }
                         transient_err = False
                     scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=drain_now)
                     tracker.finish_job(item, res)
@@ -1181,7 +1648,12 @@ def _inspect_systemd_daemon() -> dict[str, Any]:
     return fallback
 
 
-def _provider_slot_usage(locks_dir: Path, budget: SchedulerBudget) -> dict[str, dict[str, int]]:
+def _provider_slot_usage(
+    locks_dir: Path,
+    budget: SchedulerBudget,
+    *,
+    include_remediate: bool = False,
+) -> dict[str, dict[str, int]]:
     out: dict[str, dict[str, int]] = {}
     for prov in ("claude", "gemini"):
         busy = 0
@@ -1189,6 +1661,12 @@ def _provider_slot_usage(locks_dir: Path, budget: SchedulerBudget) -> dict[str, 
             if _is_lock_held(locks_dir / f"slot-{prov}-{idx}.lock"):
                 busy += 1
         out[prov] = {"busy": busy, "capacity": budget.max_per_provider}
+    if include_remediate:
+        rem_busy = 0
+        for idx in range(budget.max_remediations):
+            if _is_lock_held(locks_dir / f"slot-remediate-{idx}.lock"):
+                rem_busy += 1
+        out["remediate"] = {"busy": rem_busy, "capacity": budget.max_remediations}
     return out
 
 
@@ -1298,7 +1776,8 @@ def collect_fleet_status(
     once_locked = _is_lock_held(work_dir / "watch.lock")
     sysd = _inspect_systemd_daemon()
     status_data = _read_status_file(work_dir)
-    slots = _provider_slot_usage(locks_dir, cfg.budget)
+    remediate_enabled = cfg.any_remediate_enabled()
+    slots = _provider_slot_usage(locks_dir, cfg.budget, include_remediate=remediate_enabled)
 
     in_flight: list[dict[str, Any]] = []
     in_flight_keys: set[tuple[str, int]] = set()
@@ -1322,7 +1801,7 @@ def collect_fleet_status(
             {
                 "repo": rslug,
                 "pr": pr_num,
-                "stage": "review",
+                "stage": str(raw_job.get("stage") or "review"),
                 "provider": str(raw_job.get("provider") or ""),
                 "phase": str(raw_job.get("phase") or "running"),
                 "phase_desc": str(raw_job.get("phase_desc") or ""),
@@ -1333,6 +1812,7 @@ def collect_fleet_status(
         )
 
     queued: list[dict[str, Any]] = []
+    queued_remediation: list[dict[str, Any]] = []
     escalated: list[dict[str, Any]] = []
     ready: list[dict[str, Any]] = []
     untracked: list[dict[str, Any]] = []
@@ -1412,12 +1892,31 @@ def collect_fleet_status(
                         if author_fam and not trusted_posted:
                             rec["blocker"] = "cross-reviewed with 0 reviews posted"
                             escalated.append(rec)
-                        elif unresolved > 0:
-                            rec["blocker"] = f"{unresolved} unresolved thread{'s' if unresolved != 1 else ''}"
-                            escalated.append(rec)
-                        elif st_state == "failure":
-                            rec["blocker"] = st_desc or "cross-review/threads failing"
-                            escalated.append(rec)
+                        elif unresolved > 0 or st_state == "failure":
+                            has_stage2_stop = any(lbl in label_set for lbl in cr.STAGE2_STOP_LABELS)
+                            if (
+                                cfg.is_remediate_enabled(target)
+                                and author_fam
+                                and trusted_posted
+                                and not has_stage2_stop
+                            ):
+                                rec["next_stage"] = "remediate"
+                                rec["provider"] = author_fam
+                                rec["reason"] = (
+                                    f"{unresolved} unresolved thread{'s' if unresolved != 1 else ''}"
+                                    if unresolved > 0
+                                    else (st_desc or "off-diff finding(s)")
+                                )
+                                queued_remediation.append(rec)
+                            else:
+                                if cr.REMEDIATION_FAILED in label_set:
+                                    suffix = f" ({unresolved} unresolved)" if unresolved > 0 else ""
+                                    rec["blocker"] = f"{cr.REMEDIATION_FAILED}{suffix}"
+                                elif unresolved > 0:
+                                    rec["blocker"] = f"{unresolved} unresolved thread{'s' if unresolved != 1 else ''}"
+                                else:
+                                    rec["blocker"] = st_desc or "cross-review/threads failing"
+                                escalated.append(rec)
                         else:
                             ready.append(rec)
                 elif author_fam is None:
@@ -1445,10 +1944,12 @@ def collect_fleet_status(
             "kill_mode": sysd["kill_mode"],
             "apparmor": sysd["apparmor"],
             "last_status_at": str(status_data.get("timestamp") or ""),
+            "remediate_enabled": remediate_enabled,
             "provider_slots": slots,
         },
         "in_flight": in_flight,
         "queued": queued,
+        "queued_remediation": queued_remediation,
         "escalated": escalated,
         "ready": ready,
         "untracked": untracked,
@@ -1475,8 +1976,9 @@ def format_fleet_status(report: dict[str, Any]) -> str:
     if report["in_flight"]:
         for j in report["in_flight"]:
             ref = f"{j['repo']}#{j['pr']}"
+            stage = str(j.get("stage") or "review")
             lines.append(
-                f"  {ref:<32} review    ({j['provider']})  {j['phase']:<10} {_fmt_elapsed(j['elapsed_s']):<8} {j['url']}"
+                f"  {ref:<32} {stage:<10} ({j['provider']})  {j['phase']:<10} {_fmt_elapsed(j['elapsed_s']):<8} {j['url']}"
             )
     else:
         lines.append("  none")
@@ -1488,6 +1990,17 @@ def format_fleet_status(report: dict[str, Any]) -> str:
             lines.append(f"  {ref:<32} review    ({q['provider']})  {q['url']}")
     else:
         lines.append("  none")
+
+    qrem = report.get("queued_remediation") or []
+    if qrem or d.get("remediate_enabled"):
+        lines.append(f"QUEUED FOR REMEDIATION ({len(qrem)})")
+        if qrem:
+            for q in qrem:
+                ref = f"{q['repo']}#{q['pr']}"
+                reason = str(q.get("reason") or "")
+                lines.append(f"  {ref:<32} remediate ({q['provider']})  {reason:<20} {q['url']}")
+        else:
+            lines.append("  none")
 
     lines.append(f"NEEDS AUTHOR / OPERATOR ({len(report['escalated'])})")
     if report["escalated"]:
@@ -1576,21 +2089,28 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
         else:
             _add("gh_cli", "fail", f"gh auth status failed: {(auth_proc.stderr or auth_proc.stdout).strip()[:200]}")
 
+    rem_on = cfg.any_remediate_enabled()
+    claude_flags = (
+        "--tools",
+        "--restricted",
+        "--setting-sources",
+        "--permission-mode",
+        "--permission-prompts",
+        "--json-schema",
+        "--add-dir",
+        *(("--allowedTools", "--disallowedTools") if rem_on else ()),
+    )
+    agy_flags = (
+        "--sandbox",
+        "--json-schema",
+        "--settings",
+        "--add-dir",
+        "--disable-slash-commands",
+        *(("--dangerously-skip-permissions",) if rem_on else ()),
+    )
     for env_var, default_bin, req_flags in (
-        (
-            "CLAUDE",
-            "claude",
-            (
-                "--tools",
-                "--restricted",
-                "--setting-sources",
-                "--permission-mode",
-                "--permission-prompts",
-                "--json-schema",
-                "--add-dir",
-            ),
-        ),
-        ("AGY", "agy", ("--sandbox", "--json-schema", "--settings", "--add-dir", "--disable-slash-commands")),
+        ("CLAUDE", "claude", claude_flags),
+        ("AGY", "agy", agy_flags),
     ):
         bin_name = os.environ.get(env_var, default_bin)
         resolved = shutil.which(bin_name)
@@ -1623,6 +2143,16 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
             )
         else:
             _add("split_brain_workflows", "ok", f"0/{len(cfg.repos)} watched repo(s) have conflicting cross-review.yml")
+
+    if cfg.any_remediate_enabled():
+        local_map = discover_local_checkouts(cfg.local_roots)
+        matched = sum(1 for r in cfg.repos if r.repo.lower() in local_map)
+        _add(
+            "stage2_remediation",
+            "ok",
+            f"enabled (max_remediations={cfg.budget.max_remediations}, "
+            f"local_checkouts={matched}/{len(cfg.repos)})",
+        )
 
     missing_helpers = [h for h in ("cross-review-status", "cross-review-resolve") if not shutil.which(h)]
     if missing_helpers:
@@ -1662,7 +2192,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--ensure-labels",
         action="store_true",
-        help="Create cross-reviewed and cross-review-failed labels on configured repos",
+        help="Create Stage-1 and Stage-2 stop labels on configured repos",
     )
     mode.add_argument(
         "--sync-thread-status",

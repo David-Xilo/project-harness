@@ -1,10 +1,11 @@
 # Cross-Model Pull Request Review
 
-Read-only cross-model pull request verification in Python 3 (plus optional GitHub Actions)
-so every ready pull request gets one thorough review from the paired model family before
-merging, backed by an exhaustive Lean 4 formal proof over all 4,096 protocol states.
+Read-only cross-model pull request review plus optional bounded Stage-2 author remediation
+in Python 3 (plus optional GitHub Actions) so every ready pull request gets one thorough
+review from the paired model family and optional single-pass author pickup before merging,
+backed by an exhaustive Lean 4 formal proof over all 12,288 protocol states.
 
-## Lifecycle and monotone 2-label state machine
+## Lifecycle and bounded 2-stage state machine
 
 1. Every PR body names its author family on an unfenced line of its own:
    `Author-model: claude` or `Author-model: gemini`.
@@ -26,23 +27,41 @@ merging, backed by an exhaustive Lean 4 formal proof over all 4,096 protocol sta
 4. **Zero-finding fast path:** When Stage 1 posts zero findings and zero unresolved review
    threads remain, it applies `cross-reviewed` and sets `cross-review/threads` to `success`
    immediately.
-5. **Findings and author resolution:** When Stage 1 posts inline or off-diff findings, it
-   applies `cross-reviewed` and sets `cross-review/threads` to `failure`. The author (or
-   operator) addresses each finding in a real checkout, replies inline, and runs:
-   ```sh
-   cross-review-resolve <PR>
-   # Or when acknowledging off-diff findings:
-   cross-review-resolve <PR> --ack-off-diff "Fixed in <sha>"
-   ```
-   (or `python3 -I scripts/crossreview.py resolve-threads <PR> ...` in repositories that commit
-   the script). When no local script is installed (zero-file repos, cloud containers, or the
-   GitHub Web UI), posting a PR comment containing `Off-diff-ack: <summary>` on its own
-   unfenced line clears off-diff findings on the next thread-status sync. Both paths flip
-   `cross-review/threads` to `success`.
-6. **Bounded termination (potential in `{0, 1}`):** Pushes never re-trigger review. Once
-   `cross-reviewed` or `cross-review-failed` is present, automatic planning always returns
-   `skip`. Removing `cross-review-failed` (or `cross-reviewed`) as the repository owner is
-   the explicit one-shot retry trigger.
+5. **Stage 2 — optional bounded author remediation (`cross-remediated` /
+   `cross-remediation-failed`):** When `remediate: true` is enabled in `watch-repos.json`,
+   [watch.py](watch.py) discovers reviewed PRs with unresolved findings and no Stage-2 stop
+   label (running at most `max_remediations`, default `1`, at a time):
+   - **Protected paths blocked:** Any PR touching protected governance, CI, hook,
+     build-manifest, check-script, or cross-review paths (`AGENTS.md`, `CLAUDE.md`,
+     `.github/`, `.githooks/`, `Makefile`, `Cargo.toml`, `package.json`, `pyproject.toml`,
+     `go.mod`, `check.sh`, `scripts/check*`, `shared/cross-review/`) NEVER invokes an LLM
+     remediation agent — `watch.py` posts one concise escalation comment and applies
+     `cross-remediation-failed` for the operator.
+   - **Safe single-pass pickup:** For non-protected PRs, `crossreview.py` prepares a
+     self-contained isolated checkout (seeded read-only from `local_roots` when present,
+     including offline `.lake/packages` caches), runs one fresh `Author-model` session
+     following [/desk:address-review](../../desk/skills/address-review/SKILL.md) with GitHub
+     tokens stripped and push/network tools denied, verifies no protected paths or escaping
+     symlinks were touched, deterministically runs the trusted base-branch check script,
+     commits (`-c commit.gpgsign=false`), fast-forward pushes (never `--force`), posts
+     inline replies, resolves every addressed thread (acknowledging off-diff findings),
+     applies `cross-remediated`, and flips `cross-review/threads` to `success` — stopping
+     for the operator to merge.
+   - **Manual resolution fallback:** Authors or operators can always fix findings manually
+     and run:
+     ```sh
+     cross-review-resolve <PR>
+     # Or when acknowledging off-diff findings:
+     cross-review-resolve <PR> --ack-off-diff "Fixed in <sha>"
+     ```
+     (or `python3 -I scripts/crossreview.py resolve-threads <PR> ...`, or post a PR comment
+     containing `Off-diff-ack: <summary>` on its own unfenced line when no local script is
+     installed).
+6. **Bounded termination (potential in `{0, 1, 2}`):** Pushes never re-trigger Stage 1 or
+   Stage 2. Once `cross-review-failed` is present — or `cross-reviewed` is accompanied by
+   `cross-remediated` or `cross-remediation-failed` — automatic planning always returns
+   `skip`. Removing a stop label as the repository owner is the explicit one-shot retry
+   trigger.
 
 ## Deployable watcher mode (sole runner, zero workflow files in target repos)
 
@@ -108,10 +127,11 @@ grants write permission to post reviews, and runs `crossreview.py verify-review`
   applies, unless `--allow-unreviewed` is passed) and rejects any PR with unresolved review
   threads or `cross-review-failed`.
 - **Exhaustive Lean 4 proofs ([lean/](lean/CrossReviewSpec/Proofs.lean)):** proves quotient
-  bisimulation over unbounded `Nat` thread/finding counts, stop-label absorption, in-flight
-  mutual exclusion, `SIGTERM` non-poisoning and exact dispatch recovery, `potential <= 1`
-  single-round termination, zero-finding green liveness, merge-gate safety, resolution
-  liveness, and hub-merge soundness. [ExportVectors.lean](lean/ExportVectors.lean) exports
-  all **4,096** states of `PrState` (100% of the finite state space), verified state-by-state
-  against `crossreview.py`, `watch.py`, and `shared/hub-merge-gate.sh` in
+  bisimulation over unbounded `Nat` thread/finding counts, stop-label absorption,
+  protected-path non-remediation, in-flight mutual exclusion, `SIGTERM` non-poisoning and
+  exact dispatch recovery, `potential <= 2` bounded 2-stage termination, zero-finding and
+  post-remediation green liveness, merge-gate safety, resolution liveness, and hub-merge
+  soundness. [ExportVectors.lean](lean/ExportVectors.lean) exports all **12,288** states of
+  `PrState` (100% of the finite state space), verified state-by-state against
+  `crossreview.py`, `watch.py`, and `shared/hub-merge-gate.sh` in
   `tests/test_formal_conformance.py`.

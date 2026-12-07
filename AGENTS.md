@@ -22,12 +22,16 @@ guard scripts for coding agents.
   GitHub. A `cross-reviewed` label with zero trusted posted reviews fails
   `cross-review/threads` and [hub-merge-gate.sh](shared/hub-merge-gate.sh). When zero
   findings and zero unresolved threads remain, `cross-review/threads` turns `success`
-  immediately. When findings are posted, fix or answer each finding in a checkout, run
+  immediately. When findings are posted, either optional Stage-2 auto-remediation in
+  [watch.py](shared/cross-review/watch.py) (running
+  [/desk:address-review](desk/skills/address-review/SKILL.md) once on non-protected PRs and
+  applying `cross-remediated` / `cross-remediation-failed`, while escalating protected paths
+  directly to the operator) or a manual checkout fixes/answers each finding, runs
   `cross-review-resolve <PR>` (or `python3 -I scripts/crossreview.py resolve-threads <PR>`,
   adding `--ack-off-diff "<summary>"` when off-diff findings were posted — or post a PR
   comment with `Off-diff-ack: <summary>` on its own line when no local script is installed),
-  and stop for the operator to merge. Only the repository owner removes stop labels
-  (`cross-reviewed`, `cross-review-failed`).
+  and stops for the operator to merge. Only the repository owner removes stop labels
+  (`cross-reviewed`, `cross-review-failed`, `cross-remediated`, `cross-remediation-failed`).
 - **Operator scripts:** Put multi-command, setup, or `sudo` steps for the operator in
   gitignored `.operator/YYYY-MM-DD-<slug>.sh` at the main checkout root (splitting root
   commands into `-sudo.sh`); commit reusable project tools in `scripts/` or `shared/`.

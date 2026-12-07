@@ -10,6 +10,11 @@
   "max_reviews_per_tick": 4,
   "max_workers": 4,
   "max_per_provider": 2,
+  "remediate": false,
+  "max_remediations": 1,
+  "local_roots": [
+    "~/projects"
+  ],
   "repos": [
     {
       "repo": "your-github-login/example-app",
