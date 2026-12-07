@@ -603,7 +603,10 @@ class FormalConformanceTests(unittest.TestCase):
             for tool, flags in (
                 ("gh", "auth status"),
                 ("git", "git version"),
-                ("claude", "--tools --restricted --permission-mode --permission-prompts --json-schema --add-dir"),
+                (
+                    "claude",
+                    "--tools --restricted --setting-sources --permission-mode --permission-prompts --json-schema --add-dir",
+                ),
                 ("agy", "--sandbox --json-schema --settings --add-dir --disable-slash-commands"),
             ):
                 script = fake_bin / tool

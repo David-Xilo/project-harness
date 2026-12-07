@@ -481,20 +481,32 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             if args[0] == "agy":
                 prompt = args[args.index("-p") + 1]
                 settings = json.loads(args[args.index("--settings") + 1])
-                add_dir = Path(args[args.index("--add-dir") + 1])
-                ctx_files = sorted(p.relative_to(add_dir).as_posix() for p in add_dir.rglob("*") if p.is_file())
-                ctx_text = (add_dir / "pr-context.md").read_text(encoding="utf-8")
-                skill_text = (add_dir / "review-skill.md").read_text(encoding="utf-8")
+                add_dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--add-dir"]
+                ctx_dir = next(d for d in add_dirs if (d / "pr-context.md").is_file())
+                staged_dir = next((d for d in add_dirs if d != ctx_dir), None)
+                ctx_files = sorted(p.relative_to(ctx_dir).as_posix() for p in ctx_dir.rglob("*") if p.is_file())
+                ctx_text = (ctx_dir / "pr-context.md").read_text(encoding="utf-8")
+                skill_text = (ctx_dir / "review-skill.md").read_text(encoding="utf-8")
+                staged_has_git = (staged_dir / ".git").exists() if staged_dir else False
+                staged_has_escape = (
+                    ((staged_dir / "escape.link").exists() or (staged_dir / "escape.link").is_symlink())
+                    if staged_dir
+                    else False
+                )
+                cwd_entries = list(Path(cwd).iterdir()) if cwd else ["missing-cwd"]
                 state["agy"].append(
                     {
                         "args": args,
                         "cwd": cwd,
+                        "cwd_entries": cwd_entries,
                         "env": env,
                         "prompt": prompt,
                         "settings": settings,
                         "ctx_files": ctx_files,
                         "ctx_text": ctx_text,
                         "skill_text": skill_text,
+                        "staged_has_git": staged_has_git,
+                        "staged_has_escape": staged_has_escape,
                     }
                 )
                 if agy_code:
@@ -508,6 +520,8 @@ class TestReviewPrEndToEnd(unittest.TestCase):
                         },
                     }
                 )
+            if args[0] == "git" and "rev-parse" in args:
+                return base_pr["head"]["sha"] + "\n"
             path = next(a for a in args[2:] if a.startswith("repos/"))
             if "--method" in args:
                 payload = json.loads(stdin) if stdin else args[args.index("-f") + 1]
@@ -538,7 +552,14 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             (pr_dir / "AGENTS.md").write_text("root rules\n", encoding="utf-8")
             (pr_dir / "docs/exact.md").write_text("exact rules\n", encoding="utf-8")
             (pr_dir / "app.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+            (pr_dir / ".git").mkdir()
+            (pr_dir / ".git/config").write_text("secret-token\n", encoding="utf-8")
+            (pr_dir / "escape.link").symlink_to("/etc/passwd")
             (pr_dir / ".github/cross-review-prompt.md").write_text("UNTRUSTED PR PROMPT\n", encoding="utf-8")
+            (pr_dir / ".github/cross-review.json").write_text(
+                json.dumps({"gemini_model": "gemini-untrusted-weak", "claude_effort": "low"}),
+                encoding="utf-8",
+            )
             (tool_dir / ".github/cross-review-prompt.md").write_text("TRUSTED BASE PROMPT\n", encoding="utf-8")
             (tool_dir / ".github/cross-review.json").write_text(
                 json.dumps({"base": "development", "extra_rule_files": ["docs/exact.md"]}),
@@ -570,21 +591,33 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         self.assertIn("review_id=777", out)
         self.assertEqual(gh_text, "outcome=reviewed\n")
         [agy_call] = state["agy"]
-        self.assertEqual(Path(agy_call["cwd"]).name, "pr")
+        # Reviewer runs from an isolated empty temp cwd (never PR checkout) with sanitized --add-dir
+        self.assertIn("cross-review-empty-", Path(agy_call["cwd"]).name)
+        self.assertEqual(agy_call["cwd_entries"], [])
+        self.assertFalse(agy_call["staged_has_git"])
+        self.assertFalse(agy_call["staged_has_escape"])
         self.assertNotIn("GH_TOKEN", agy_call["env"])
         self.assertNotIn("GITHUB_TOKEN", agy_call["env"])
         args = agy_call["args"]
         self.assertIn("--sandbox", args)
         self.assertIn("--disable-slash-commands", args)
-        self.assertIn("--add-dir", args)
+        self.assertEqual(args.count("--add-dir"), 2)
         self.assertNotIn("--mode", args)
         self.assertIn("--json-schema", args)
         deny_list = agy_call["settings"]["permissions"]["deny"]
         self.assertNotIn("read_file(*)", deny_list)
-        self.assertIn("command(*)", deny_list)
-        self.assertIn("run_command(*)", deny_list)
-        self.assertIn("write_file(*)", deny_list)
-        self.assertIn("edit_file(*)", deny_list)
+        for denied_pat in (
+            "command(*)",
+            "run_command(*)",
+            "write_file(*)",
+            "edit_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "browser(*)",
+            "mcp(*)",
+            "mcp(*/*)",
+        ):
+            self.assertIn(denied_pat, deny_list)
         self.assertIn("review-skill.md", agy_call["ctx_files"])
         self.assertIn("pr-context.md", agy_call["ctx_files"])
         self.assertIn("pr.diff", agy_call["ctx_files"])
@@ -640,22 +673,30 @@ class TestReviewPrEndToEnd(unittest.TestCase):
 
         def fake_prepare(repo_slug, head_sha, checkout_dir, **_kw):
             (checkout_dir / "AGENTS.md").write_text("@../AGENTS.md\n", encoding="utf-8")
+            (checkout_dir / ".github").mkdir()
+            # Untrusted PR config trying to downgrade model/effort must be ignored when config_dir is None
+            (checkout_dir / ".github" / "cross-review.json").write_text(
+                json.dumps({"claude_model": "claude-untrusted", "claude_effort": "low"}),
+                encoding="utf-8",
+            )
             (checkout_dir / "src").mkdir()
             (checkout_dir / "src" / "core.py").write_text("x_0 = 'a'\n", encoding="utf-8")
             return None
 
         def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None, env=None):
             if args[0] == "claude":
-                add_dir = Path(args[args.index("--add-dir") + 1])
+                add_dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--add-dir"]
+                ctx_dir = next(d for d in add_dirs if (d / "pr-context.md").is_file())
                 claude_calls.append(
                     {
                         "args": args,
                         "cwd": cwd,
+                        "cwd_entries": list(Path(cwd).iterdir()) if cwd else ["missing"],
                         "env": env,
                         "prompt": args[args.index("-p") + 1],
-                        "pr_diff": (add_dir / "pr.diff").read_text(encoding="utf-8"),
-                        "pr_ctx": (add_dir / "pr-context.md").read_text(encoding="utf-8"),
-                        "patches": sorted(p.name for p in (add_dir / "patches").iterdir()),
+                        "pr_diff": (ctx_dir / "pr.diff").read_text(encoding="utf-8"),
+                        "pr_ctx": (ctx_dir / "pr-context.md").read_text(encoding="utf-8"),
+                        "patches": sorted(p.name for p in (ctx_dir / "patches").iterdir()),
                     }
                 )
                 return json.dumps(
@@ -696,6 +737,8 @@ class TestReviewPrEndToEnd(unittest.TestCase):
                         }
                     }
                 )
+            if args[0] == "git" and "rev-parse" in args:
+                return base_pr["head"]["sha"] + "\n"
             path = next(a for a in args[2:] if a.startswith("repos/"))
             if "--method" in args and path.endswith("/reviews"):
                 return '{"id": 888}'
@@ -740,7 +783,13 @@ class TestReviewPrEndToEnd(unittest.TestCase):
 
         self.assertEqual(len(claude_calls), 1)
         cc = claude_calls[0]
+        self.assertIn("cross-review-empty-", Path(cc["cwd"]).name)
+        self.assertEqual(cc["cwd_entries"], [])
         self.assertIn("--restricted", cc["args"])
+        self.assertIn("--setting-sources", cc["args"])
+        self.assertEqual(cc["args"][cc["args"].index("--setting-sources") + 1], "user")
+        self.assertEqual(cc["args"][cc["args"].index("--model") + 1], cr.DEFAULT_CLAUDE_MODEL)
+        self.assertEqual(cc["args"][cc["args"].index("--effort") + 1], cr.DEFAULT_CLAUDE_EFFORT)
         self.assertIn("--tools", cc["args"])
         self.assertEqual(cc["args"][cc["args"].index("--tools") + 1], "Read,Grep,Glob")
         self.assertIn("--permission-prompts", cc["args"])
@@ -766,7 +815,7 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             self.assertFalse((root_p / "escape.link").exists() or (root_p / "escape.link").is_symlink())
 
         # prepare_readonly_checkout enforces hooksPath=/dev/null, protocol.file.allow=never,
-        # shallow fetch, local diff fallback on HTTP 406, and removes .git before returning
+        # shallow fetch, merge-ref local diff fallback on HTTP 406, and removes .git before returning
         git_cmds: list[list[str]] = []
 
         def fake_git_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None, env=None):
@@ -774,7 +823,11 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             if "init" in args:
                 (Path(args[2]) / ".git").mkdir(parents=True, exist_ok=True)
                 return ""
+            if "rev-parse" in args and "FETCH_HEAD^2" in args:
+                return "8" * 40 + "\n"
             if "diff" in args:
+                self.assertIn("FETCH_HEAD^1", args)
+                self.assertIn("FETCH_HEAD", args)
                 return "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n"
             return ""
 
@@ -792,12 +845,107 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             self.assertFalse((co_path / ".git").exists())
         fetch_cmds = [c for c in git_cmds if "fetch" in c]
         self.assertEqual(len(fetch_cmds), 2)
+        self.assertIn("refs/pull/542/merge", fetch_cmds[1])
+        self.assertIn("--depth=2", fetch_cmds[1])
         for fc in fetch_cmds:
-            self.assertIn("--depth=1", fc)
             self.assertIn("--no-recurse-submodules", fc)
             self.assertIn("core.hooksPath=/dev/null", fc)
             self.assertIn("protocol.file.allow=never", fc)
             self.assertTrue(any(a.startswith("credential.https://github.com.helper=") for a in fc))
+
+    def test_post_review_and_empty_expected_owner_fallback(self) -> None:
+        pr_obj = {
+            "number": 33,
+            "title": "Clean change",
+            "body": "Author-model: gemini",
+            "draft": False,
+            "state": "open",
+            "user": {"login": "alice"},
+            "base": {"ref": "development", "repo": {"full_name": "alice/app"}},
+            "head": {"sha": "c" * 40, "repo": {"full_name": "alice/app"}},
+            "labels": [],
+        }
+        posted: list[dict] = []
+
+        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None, env=None):
+            path = next(a for a in args[2:] if a.startswith("repos/"))
+            if "--method" in args and path.endswith("/reviews"):
+                posted.append(json.loads(stdin))
+                return '{"id": 3301}'
+            if "--method" in args and path.endswith("/comments"):
+                return "{}"
+            if "Accept: application/vnd.github.diff" in args:
+                return "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"
+            if "/reviews?" in path or "/events?" in path:
+                return "[]"
+            if path == "repos/alice/app/pulls/33":
+                return json.dumps(pr_obj)
+            raise AssertionError(f"unexpected call: {args}")
+
+        with mock.patch.object(cr, "run", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            rc_zero = cr.post_review(
+                33,
+                json.dumps({"summary": "No defects found.", "findings": []}),
+                reviewer_mode="claude",
+                model="claude-opus-5-5",
+                repo_slug="alice/app",
+                expected_owner="alice",
+            )
+            self.assertEqual(rc_zero, 0)
+            self.assertEqual(len(posted), 1)
+            self.assertTrue(posted[0]["body"].startswith("**Claude's review** of"))
+            self.assertIn("No findings.", posted[0]["body"])
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_empty = cr.post_review(
+                    33,
+                    "",
+                    reviewer_mode="claude",
+                    model="claude-opus-5-5",
+                    repo_slug="alice/app",
+                    expected_owner="alice",
+                )
+            self.assertEqual(rc_empty, 1)
+
+        # Empty string expected_owner must fall back to repo owner (never drop author filter)
+        gql_resp = {
+            "repository": {
+                "pullRequest": {
+                    "headRefOid": "c" * 40,
+                    "baseRefName": "development",
+                    "isDraft": False,
+                    "body": "Author-model: gemini",
+                    "labels": {"nodes": [{"name": "cross-reviewed"}]},
+                    "timelineItems": {"nodes": []},
+                    "reviews": {
+                        "nodes": [
+                            {
+                                "id": "R1",
+                                "state": "COMMENTED",
+                                "submittedAt": "2026-12-06T12:00:00Z",
+                                "author": {"login": "alice"},
+                                "body": "**Claude's review** of `cccccccccccc`:\n\nNot on a line of the diff:\n- `x.py:1` **high**: fix",
+                            }
+                        ]
+                    },
+                    "comments": {
+                        "nodes": [
+                            {
+                                "author": {"login": "mallory"},
+                                "createdAt": "2026-12-06T12:05:00Z",
+                                "body": "Off-diff-ack: spoofed",
+                            }
+                        ]
+                    },
+                    "commits": {"nodes": []},
+                    "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                }
+            }
+        }
+        with mock.patch.object(cr, "_graphql", return_value=gql_resp):
+            _, _, _, meta = cr._review_threads_full_state(33, repo_slug="alice/app", expected_owner="")
+        self.assertTrue(meta["trusted_review_posted"])
+        self.assertEqual(meta["unaddressed_off_diff"], 1)
 
     def test_verify_review_subcommand_accepts_trusted_and_rejects_empty_pending_or_forged(self) -> None:
         events = [{"event": "unlabeled", "label": {"name": "cross-reviewed"}, "created_at": "2026-12-06T10:00:00Z"}]
@@ -922,12 +1070,20 @@ class TestWorkflowTemplateInvariants(unittest.TestCase):
         self.assertIn("github.event.sender.login == github.repository_owner", wf)
         self.assertIn("--config-dir tool", wf)
         self.assertIn(".github/cross-review-prompt.md", wf)
-        # Claude job must have write permission to post inline comments, and label job must verify-review
+        # Claude job must have write permission, run structured-output + post-review (so 0-finding reviews pass verify-review),
+        # every checkout must set persist-credentials: false, and trusted tool/route/label checkouts must pin base ref
         claude_section = wf.split("\n  claude:\n", 1)[1].split("\n  gemini:\n", 1)[0]
         self.assertIn("pull-requests: write", claude_section)
         self.assertIn("issues: write", claude_section)
+        self.assertIn("--json-schema", claude_section)
+        self.assertIn("post-review", claude_section)
         label_section = wf.split("\n  label:\n", 1)[1]
         self.assertIn("verify-review", label_section)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha || github.sha }}", label_section)
+        checkout_count = wf.count("uses: actions/checkout@")
+        self.assertEqual(checkout_count, 6)
+        self.assertEqual(wf.count("persist-credentials: false"), checkout_count)
+        self.assertEqual(wf.count("ref: ${{ github.event.pull_request.base.sha || github.sha }}"), 4)
         uses = re.findall(r"uses:\s*(\S+)", wf)
         self.assertTrue(uses)
         for ref in uses:
@@ -1037,6 +1193,8 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
                         }
                     }
                 )
+            if args[0] == "git" and "rev-parse" in args:
+                return base_pr["head"]["sha"] + "\n"
             path = next(a for a in args[2:] if a.startswith("repos/"))
             if path.endswith("/labels") and "-f" in args:
                 calls["labels"].append(args[args.index("-f") + 1])

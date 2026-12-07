@@ -3,6 +3,7 @@
 
 usage: python3 -I scripts/crossreview.py route-pr PR_NUMBER [--base BRANCH] [--config-dir DIR] [--repo OWNER/REPO]
        python3 -I scripts/crossreview.py review-pr PR_NUMBER [--checkout DIR] [--base BRANCH] [--config-dir DIR] [--repo OWNER/REPO] [--reviewer auto|gemini|claude] [--expected-owner LOGIN] [--apply-labels] [--dry-run]
+       python3 -I scripts/crossreview.py post-review PR_NUMBER --reviewer gemini|claude [--model MODEL] [--base BRANCH] [--config-dir DIR] [--repo OWNER/REPO] [--expected-owner LOGIN] [--input-env VAR] [--apply-labels] [--dry-run]
        python3 -I scripts/crossreview.py verify-review PR_NUMBER [--reviewer auto|gemini|claude] [--repo OWNER/REPO] [--expected-owner LOGIN]
        python3 -I scripts/crossreview.py resolve-threads PR_NUMBER [THREAD_ID ...] [--repo OWNER/REPO] [--expected-owner LOGIN] [--ack-off-diff NOTE] [--dry-run]
 
@@ -176,12 +177,30 @@ AGY_READONLY_SETTINGS = {
             "run_command(*)",
             "write_file(*)",
             "edit_file(*)",
+            "write_to_file(*)",
+            "replace_file_content(*)",
+            "multi_replace_file_content(*)",
             "search_web(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "read_url_content(*)",
+            "fetch_url(*)",
+            "web_fetch(*)",
+            "web_search(*)",
+            "browser(*)",
+            "browser_subagent(*)",
+            "open_browser_url(*)",
+            "mcp(*)",
+            "mcp(*/*)",
+            "mcp__*(*)",
             "invoke_subagent(*)",
             "define_subagent(*)",
+            "send_message(*)",
             "run_workflow(*)",
             "swarm(*)",
             "schedule(*)",
+            "manage_task(*)",
+            "manage_subagents(*)",
         ],
     }
 }
@@ -1417,6 +1436,135 @@ def _strip_escaping_symlinks(root: Path) -> int:
     return removed
 
 
+def _stage_sanitized_checkout(src_checkout: Path, dst_dir: Path) -> Path:
+    """Copy `src_checkout` into `dst_dir` without `.git` and strip any symlinks escaping `dst_dir`."""
+    shutil.copytree(
+        src_checkout,
+        dst_dir,
+        symlinks=True,
+        ignore=shutil.ignore_patterns(".git"),
+        dirs_exist_ok=True,
+    )
+    _strip_escaping_symlinks(dst_dir)
+    return dst_dir
+
+
+def _compute_local_pr_diff(
+    checkout_dir: Path,
+    remote_url: str,
+    cred: list[str],
+    *,
+    head_sha: str,
+    base_sha: str,
+    pr_number: int | None,
+) -> str:
+    """Compute GitHub-equivalent PR diff from merge base (never base branch tip when avoidable)."""
+    if pr_number is not None:
+        try:
+            run(
+                [
+                    "git",
+                    "-C",
+                    str(checkout_dir),
+                    *cred,
+                    "fetch",
+                    "--depth=2",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    remote_url,
+                    f"refs/pull/{pr_number}/merge",
+                ],
+                timeout=CHECKOUT_TIMEOUT_S,
+            )
+            merge_head2 = run(
+                ["git", "-C", str(checkout_dir), "rev-parse", "FETCH_HEAD^2"],
+                timeout=30,
+            ).strip()
+            if not head_sha or merge_head2 == head_sha:
+                return run(
+                    [
+                        "git",
+                        "-C",
+                        str(checkout_dir),
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "FETCH_HEAD^1",
+                        "FETCH_HEAD",
+                    ],
+                    timeout=CHECKOUT_TIMEOUT_S,
+                )
+        except subprocess.CalledProcessError:
+            pass
+
+    if base_sha:
+        try:
+            run(
+                [
+                    "git",
+                    "-C",
+                    str(checkout_dir),
+                    *cred,
+                    "fetch",
+                    "--filter=blob:none",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    remote_url,
+                    base_sha,
+                    head_sha or "HEAD",
+                ],
+                timeout=CHECKOUT_TIMEOUT_S,
+            )
+            merge_base = run(
+                ["git", "-C", str(checkout_dir), "merge-base", base_sha, head_sha or "HEAD"],
+                timeout=30,
+            ).strip()
+            if merge_base:
+                return run(
+                    [
+                        "git",
+                        "-C",
+                        str(checkout_dir),
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        f"{merge_base}..{head_sha or 'HEAD'}",
+                    ],
+                    timeout=CHECKOUT_TIMEOUT_S,
+                )
+        except subprocess.CalledProcessError:
+            pass
+
+        run(
+            [
+                "git",
+                "-C",
+                str(checkout_dir),
+                *cred,
+                "fetch",
+                "--depth=1",
+                "--no-tags",
+                "--no-recurse-submodules",
+                remote_url,
+                base_sha,
+            ],
+            timeout=CHECKOUT_TIMEOUT_S,
+        )
+        return run(
+            [
+                "git",
+                "-C",
+                str(checkout_dir),
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                f"{base_sha}..HEAD",
+            ],
+            timeout=CHECKOUT_TIMEOUT_S,
+        )
+    return ""
+
+
 def prepare_readonly_checkout(
     repo_slug: str,
     head_sha: str,
@@ -1479,33 +1627,14 @@ def prepare_readonly_checkout(
             timeout=CHECKOUT_TIMEOUT_S,
         )
         local_diff: str | None = None
-        if need_diff and base_sha:
-            run(
-                [
-                    "git",
-                    "-C",
-                    str(checkout_dir),
-                    *cred,
-                    "fetch",
-                    "--depth=1",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    remote_url,
-                    base_sha,
-                ],
-                timeout=CHECKOUT_TIMEOUT_S,
-            )
-            local_diff = run(
-                [
-                    "git",
-                    "-C",
-                    str(checkout_dir),
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    f"{base_sha}..HEAD",
-                ],
-                timeout=CHECKOUT_TIMEOUT_S,
+        if need_diff:
+            local_diff = _compute_local_pr_diff(
+                checkout_dir,
+                remote_url,
+                cred,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                pr_number=pr_number,
             )
     except ShutdownInterruptedError:
         raise
@@ -1656,6 +1785,7 @@ def review_prompt(
             )
 
     ctx_dir_hint = str(context_path.parent) if context_path is not None else "the provided context directory"
+    checkout_hint = f"`{checkout}`" if checkout is not None else "the repository checkout"
     steps = []
     if skill_path is not None:
         steps.append(f"1. Read and follow the review skill procedure in `{skill_path}`.")
@@ -1668,13 +1798,13 @@ def review_prompt(
             f"`{diff_path}` (combined diff or large-PR index){patch_note}."
         )
     steps.append(
-        f"3. Read the rule files present in this checkout ({rules_hint}) and inspect the changed "
-        "files, callers, interfaces, and tests directly in the checkout as needed."
+        f"3. Read the rule files present in the read-only checkout at {checkout_hint} ({rules_hint}) "
+        f"and inspect the changed files, callers, interfaces, and tests directly under {checkout_hint} as needed."
     )
     steps.append(
-        f"4. Stay strictly inside this checkout and `{ctx_dir_hint}`: never read parent paths "
-        "outside the checkout (ignore `@../AGENTS.md` stubs), never run shell commands, web/MCP "
-        "tools, or modify files."
+        f"4. Stay strictly inside {checkout_hint} and `{ctx_dir_hint}`: never read parent paths "
+        "outside those directories (ignore `@../AGENTS.md` stubs), never run shell commands, "
+        "web/URL/browser/MCP tools, or modify files."
     )
 
     return (
@@ -1746,7 +1876,8 @@ def ask_gemini(
     model_override: str | None = None,
     shutdown_event: Any = None,
 ) -> tuple[dict, str]:
-    cfg_root = config_root or checkout
+    # Never load `.github/cross-review.json` from the untrusted PR `checkout`; use `config_root` only.
+    cfg_root = config_root
     model = selected_gemini_model(cfg_root, override=model_override)
     extra_rules = extra_rule_files if extra_rule_files is not None else configured_extra_rule_files(cfg_root)
     rule_files = touched_rule_files(checkout, files, extra_rules) if checkout is not None else []
@@ -1760,9 +1891,7 @@ def ask_gemini(
     settings_json = json.dumps(AGY_READONLY_SETTINGS, separators=(",", ":"))
     with contextlib.ExitStack() as stack:
         ctx_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="cross-review-ctx-")))
-        work_cwd = checkout if checkout is not None else Path(
-            stack.enter_context(tempfile.TemporaryDirectory(prefix="cross-review-empty-"))
-        )
+        empty_cwd = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="cross-review-empty-")))
         skill_path, context_path, diff_path, patches_dir = write_review_context(
             ctx_dir,
             pr,
@@ -1772,7 +1901,7 @@ def ask_gemini(
             extra_prompt_text=extra_text,
         )
         prompt = review_prompt(
-            work_cwd,
+            checkout,
             context_path,
             diff_path,
             rule_files,
@@ -1789,6 +1918,10 @@ def ask_gemini(
             "--sandbox",
             "--disable-slash-commands",
             "--settings", settings_json,
+        ]
+        if checkout is not None:
+            cmd += ["--add-dir", str(checkout)]
+        cmd += [
             "--add-dir", str(ctx_dir),
             "--print-timeout", f"{GEMINI_TIMEOUT_S}s",
             "--output-format", "json",
@@ -1797,7 +1930,7 @@ def ask_gemini(
         ]
         errs: list[str] = []
         try:
-            out = run(cmd, cwd=str(work_cwd), timeout=GEMINI_TIMEOUT_S + 60, stderr_to=errs, env=_reviewer_env())
+            out = run(cmd, cwd=str(empty_cwd), timeout=GEMINI_TIMEOUT_S + 60, stderr_to=errs, env=_reviewer_env())
         except FileNotFoundError:
             raise ReviewError("agy CLI is not on PATH") from None
         except subprocess.CalledProcessError as e:
@@ -1824,7 +1957,8 @@ def ask_claude(
     effort_override: str | None = None,
     shutdown_event: Any = None,
 ) -> tuple[dict, str]:
-    cfg_root = config_root or checkout
+    # Never load `.github/cross-review.json` from the untrusted PR `checkout`; use `config_root` only.
+    cfg_root = config_root
     model = selected_claude_model(cfg_root, override=model_override)
     effort = selected_claude_effort(cfg_root, override=effort_override)
     extra_rules = extra_rule_files if extra_rule_files is not None else configured_extra_rule_files(cfg_root)
@@ -1838,9 +1972,7 @@ def ask_claude(
     schema_json = json.dumps(FINDINGS_SCHEMA, separators=(",", ":"))
     with contextlib.ExitStack() as stack:
         ctx_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="cross-review-ctx-")))
-        work_cwd = checkout if checkout is not None else Path(
-            stack.enter_context(tempfile.TemporaryDirectory(prefix="cross-review-empty-"))
-        )
+        empty_cwd = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="cross-review-empty-")))
         skill_path, context_path, diff_path, patches_dir = write_review_context(
             ctx_dir,
             pr,
@@ -1850,7 +1982,7 @@ def ask_claude(
             extra_prompt_text=extra_text,
         )
         prompt = review_prompt(
-            work_cwd,
+            checkout,
             context_path,
             diff_path,
             rule_files,
@@ -1867,19 +1999,24 @@ def ask_claude(
             "--model", model,
             "--effort", effort,
             "--restricted",
+            "--setting-sources", "user",
             "--tools", CLAUDE_READONLY_TOOLS,
             "--permission-mode", "plan",
             "--permission-prompts", "none",
             "--strict-mcp-config",
             "--disable-slash-commands",
             "--no-session-persistence",
+        ]
+        if checkout is not None:
+            cmd += ["--add-dir", str(checkout)]
+        cmd += [
             "--add-dir", str(ctx_dir),
             "--output-format", "json",
             "--json-schema", schema_json,
         ]
         errs: list[str] = []
         try:
-            out = run(cmd, cwd=str(work_cwd), timeout=CLAUDE_TIMEOUT_S + 60, stderr_to=errs, env=_reviewer_env())
+            out = run(cmd, cwd=str(empty_cwd), timeout=CLAUDE_TIMEOUT_S + 60, stderr_to=errs, env=_reviewer_env())
         except FileNotFoundError:
             raise ReviewError("claude CLI is not on PATH") from None
         except subprocess.CalledProcessError as e:
@@ -1995,7 +2132,7 @@ def earlier_review(
 ) -> bool:
     """True when a trusted author already posted `reviewer`'s review newer than the last stop-label removal."""
     rslug = repo_slug or repo()
-    effective_owner = expected_owner or (rslug.split("/", 1)[0] if "/" in rslug else "")
+    effective_owner = (expected_owner or "").strip() or (rslug.split("/", 1)[0] if "/" in rslug else "")
     removed = max(
         (
             e.get("created_at") or ""
@@ -2148,6 +2285,98 @@ def _post_failure_comment(
         print(f"#{number}: failed to post failure comment: {comment_err!r}", file=sys.stderr)
 
 
+def post_review(
+    number: int,
+    raw_answer: str,
+    *,
+    reviewer_mode: str,
+    model: str = "",
+    base: str | None = None,
+    config_dir: Path | None = None,
+    repo_slug: str | None = None,
+    expected_owner: str | None = None,
+    apply_labels: bool = False,
+    dry_run: bool = False,
+) -> int:
+    """Validate structured findings JSON, post one verified review, and optionally apply stop label."""
+    if reviewer_mode not in ("claude", "gemini"):
+        print(f"error: --reviewer must be claude or gemini; got {reviewer_mode!r}", file=sys.stderr)
+        return 2
+    cfg_root = config_dir
+    target_base = configured_base(base, cfg_root)
+    rmap = configured_review_map(cfg_root)
+    rslug = repo_slug or repo(config_dir)
+    try:
+        pr = json.loads(fetch(f"repos/{rslug}/pulls/{number}"))
+        allow_failed = not apply_labels
+        reviewer, reason = route(
+            pr,
+            base=target_base,
+            review_map=rmap,
+            allow_failed=allow_failed,
+            expected_owner=expected_owner,
+        )
+        if reviewer != reviewer_mode:
+            print(f"#{number}: skipped ({reason})")
+            if not dry_run:
+                _write_output("outcome", "skipped")
+            return 0
+        if earlier_review(
+            number, repo_slug=rslug, reviewer=reviewer_mode, expected_owner=expected_owner
+        ):
+            print(f"#{number}: an earlier run already posted {reviewer_mode}'s review; skipping")
+            if not dry_run:
+                if apply_labels:
+                    apply_stop_label(number, repo_slug=rslug, success=True)
+                _write_output("outcome", "reviewed")
+            return 0
+        raw_clean = (raw_answer or "").strip()
+        if not raw_clean:
+            raise ReviewError(f"{reviewer_mode} returned empty structured output")
+        answer = parse_answer(raw_clean)
+        resolved_model = (
+            model.strip()
+            or (
+                selected_claude_model(cfg_root)
+                if reviewer_mode == "claude"
+                else selected_gemini_model(cfg_root)
+            )
+        )
+        sha = str((pr.get("head") or {}).get("sha") or "")
+        diff = fetch("-H", "Accept: application/vnd.github.diff", f"repos/{rslug}/pulls/{number}")
+        payload = review_payload(
+            answer, diff, sha, inline=True, model=resolved_model, pr_number=number, reviewer=reviewer_mode
+        )
+        fallback = review_payload(
+            answer, diff, sha, inline=False, model=resolved_model, pr_number=number, reviewer=reviewer_mode
+        )
+        if dry_run:
+            print(f"#{number}: would post {reviewer_mode} review ({len(answer['findings'])} findings)")
+            return 0
+        review_id = post(number, payload, fallback, live_sha=sha, repo_slug=rslug)
+        if apply_labels:
+            apply_stop_label(number, repo_slug=rslug, success=True)
+            try:
+                sync_thread_status(
+                    number, repo_slug=rslug, base=target_base, expected_owner=expected_owner
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        _write_output("outcome", "reviewed")
+        print(f"#{number}: posted {reviewer_mode} review with {resolved_model}, {len(answer['findings'])} findings (review_id={review_id})")
+        return 0
+    except ReviewError as e:
+        if not dry_run:
+            _post_failure_comment(number, str(e), repo_slug=rslug, reviewer=reviewer_mode)
+            if apply_labels:
+                try:
+                    apply_stop_label(number, repo_slug=rslug, success=False)
+                except Exception:  # noqa: BLE001
+                    pass
+        print(f"#{number}: {e}: {e.detail}", file=sys.stderr)
+        return 1
+
+
 def review_pr(
     number: int,
     checkout: Path | None = None,
@@ -2173,13 +2402,14 @@ def review_pr(
     if checkout is not None and not checkout.is_dir():
         print(f"checkout directory does not exist: {checkout}", file=sys.stderr)
         return 1
-    cfg_root = config_dir or checkout
+    # Never fall back to untrusted PR `checkout` for reviewer config (models, effort, extra rules).
+    cfg_root = config_dir
     target_base = configured_base(base, cfg_root)
     rmap = review_map_override or configured_review_map(cfg_root)
     rslug: str | None = repo_slug
     active_reviewer = reviewer_mode if reviewer_mode in ("gemini", "claude") else "gemini"
     try:
-        rslug = rslug or repo(checkout or config_dir)
+        rslug = rslug or repo(config_dir or checkout)
         with pr_lock(number, rslug, lock_dir=lock_dir):
             pr = json.loads(fetch(f"repos/{rslug}/pulls/{number}"))
             allow_failed = not apply_labels
@@ -2248,23 +2478,23 @@ def review_pr(
             files = pages(f"repos/{rslug}/pulls/{number}/files", get=fetch)
 
             with contextlib.ExitStack() as stack:
+                parent_dir: Path | None = None
+                if work_dir is not None:
+                    parent_dir = work_dir / "checkouts"
+                    parent_dir.mkdir(parents=True, exist_ok=True)
+                ephemeral_dir = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(
+                            prefix="cross-review-checkout-",
+                            dir=str(parent_dir) if parent_dir is not None else None,
+                        )
+                    )
+                )
                 effective_checkout: Path
                 if checkout is not None:
                     sync_checkout(checkout, sha)
-                    effective_checkout = checkout
+                    effective_checkout = _stage_sanitized_checkout(checkout, ephemeral_dir)
                 else:
-                    parent_dir: Path | None = None
-                    if work_dir is not None:
-                        parent_dir = work_dir / "checkouts"
-                        parent_dir.mkdir(parents=True, exist_ok=True)
-                    ephemeral_dir = Path(
-                        stack.enter_context(
-                            tempfile.TemporaryDirectory(
-                                prefix="cross-review-checkout-",
-                                dir=str(parent_dir) if parent_dir is not None else None,
-                            )
-                        )
-                    )
                     local_diff = prepare_readonly_checkout(
                         rslug,
                         sha,
@@ -2429,7 +2659,7 @@ def _review_threads_full_state(
     number: int, *, repo_slug: str | None = None, expected_owner: str | None = None
 ) -> tuple[list[dict], str, tuple[str, str] | None, dict[str, Any]]:
     owner, name = (repo_slug or repo()).split("/", 1)
-    effective_owner = expected_owner if expected_owner is not None else owner
+    effective_owner = (expected_owner or "").strip() or owner
     threads: list[dict] = []
     head_sha = ""
     live_status: tuple[str, str] | None = None
@@ -2923,10 +3153,11 @@ def parse_pr_snapshot_node(
     owner_lc = expected_owner.strip().lower() if expected_owner else ""
 
     trusted_since_reset: set[str] = set()
+    eff_owner = (expected_owner or "").strip() or (repo_slug.split("/", 1)[0] if "/" in repo_slug else "")
     for rev in reviews_raw:
         ok_rev, fam = _is_trusted_posted_review(
             rev,
-            expected_owner=expected_owner or (repo_slug.split("/", 1)[0] if "/" in repo_slug else ""),
+            expected_owner=eff_owner,
             since_ts=last_stage1_unlabeled,
         )
         if ok_rev and fam:
@@ -3209,6 +3440,40 @@ def main(argv: list[str]) -> int:
 
     if cmd == "route-pr" and not rest:
         return route_pr(number, base=base_opt, config_dir=config_dir, repo_slug=repo_opt)
+
+    if cmd == "post-review":
+        dry_run = False
+        apply_labels = False
+        if "--dry-run" in rest:
+            dry_run = True
+            rest = [a for a in rest if a != "--dry-run"]
+        if "--apply-labels" in rest:
+            apply_labels = True
+            rest = [a for a in rest if a != "--apply-labels"]
+        try:
+            reviewer_opt, rest = _pop_flag_value(rest, "--reviewer")
+            model_opt, rest = _pop_flag_value(rest, "--model")
+            input_env_opt, rest = _pop_flag_value(rest, "--input-env")
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        reviewer_mode = (reviewer_opt or "").strip().lower()
+        if reviewer_mode not in ("gemini", "claude") or rest:
+            print(__doc__.split("\n\n")[1], file=sys.stderr)
+            return 2
+        raw_input = os.environ.get(input_env_opt, "") if input_env_opt else sys.stdin.read()
+        return post_review(
+            number,
+            raw_input,
+            reviewer_mode=reviewer_mode,
+            model=model_opt or "",
+            base=base_opt,
+            config_dir=config_dir,
+            repo_slug=repo_opt,
+            expected_owner=owner_opt,
+            apply_labels=apply_labels,
+            dry_run=dry_run,
+        )
 
     if cmd == "verify-review":
         try:

@@ -1580,7 +1580,15 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
         (
             "CLAUDE",
             "claude",
-            ("--tools", "--restricted", "--permission-mode", "--permission-prompts", "--json-schema", "--add-dir"),
+            (
+                "--tools",
+                "--restricted",
+                "--setting-sources",
+                "--permission-mode",
+                "--permission-prompts",
+                "--json-schema",
+                "--add-dir",
+            ),
         ),
         ("AGY", "agy", ("--sandbox", "--json-schema", "--settings", "--add-dir", "--disable-slash-commands")),
     ):
