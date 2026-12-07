@@ -21,7 +21,7 @@ import time
 from typing import Any
 from urllib.parse import quote as url_quote
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_RECENT_EVENTS = 200
 
 ACTIVE_PHASES = frozenset({"reviewing", "remediating", "escalating"})
@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS prs (
     unresolved_threads    INTEGER NOT NULL DEFAULT 0,
     live_status_state     TEXT NOT NULL DEFAULT '',
     live_status_desc      TEXT NOT NULL DEFAULT '',
+    ci_rollup_state       TEXT NOT NULL DEFAULT '',
+    failing_checks_json   TEXT NOT NULL DEFAULT '[]',
+    pending_checks_json   TEXT NOT NULL DEFAULT '[]',
     review_posted         INTEGER NOT NULL DEFAULT 0,
     phase                 TEXT NOT NULL DEFAULT 'dirty',
     provider              TEXT NOT NULL DEFAULT '',
@@ -102,6 +105,8 @@ class SweepPr:
     unresolved_threads: int
     live_status_state: str
     live_status_desc: str
+    rollup_state: str = ""
+    total_review_threads: int = 0
 
     def fingerprint(self, *, remediate_enabled: bool, base_branch: str) -> str:
         payload = json.dumps(
@@ -114,8 +119,10 @@ class SweepPr:
                 int(remediate_enabled),
                 sorted(self.labels),
                 self.unresolved_threads,
+                self.total_review_threads,
                 self.live_status_state,
                 self.live_status_desc,
+                self.rollup_state,
             ],
             separators=(",", ":"),
         )
@@ -151,6 +158,9 @@ class PrRecord:
     updated_local_at: str
     last_seen_at: float
     last_error: str
+    ci_rollup_state: str = ""
+    failing_checks: tuple[str, ...] = ()
+    pending_checks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -168,12 +178,20 @@ class EventRecord:
     detail: str
 
 
-def _row_to_pr(row: sqlite3.Row) -> PrRecord:
+def _parse_json_str_tuple(raw: object) -> tuple[str, ...]:
     try:
-        labels_raw = json.loads(row["labels_json"] or "[]")
-        labels = tuple(str(x) for x in labels_raw) if isinstance(labels_raw, list) else ()
+        parsed = json.loads(str(raw or "[]"))
+        return tuple(str(x) for x in parsed) if isinstance(parsed, list) else ()
     except json.JSONDecodeError:
-        labels = ()
+        return ()
+
+
+def _row_to_pr(row: sqlite3.Row) -> PrRecord:
+    keys = set(row.keys())
+    labels = _parse_json_str_tuple(row["labels_json"])
+    ci_rollup = str(row["ci_rollup_state"] or "") if "ci_rollup_state" in keys else ""
+    failing_checks = _parse_json_str_tuple(row["failing_checks_json"]) if "failing_checks_json" in keys else ()
+    pending_checks = _parse_json_str_tuple(row["pending_checks_json"]) if "pending_checks_json" in keys else ()
     return PrRecord(
         repo=str(row["repo"]),
         pr_number=int(row["pr_number"]),
@@ -200,6 +218,9 @@ def _row_to_pr(row: sqlite3.Row) -> PrRecord:
         updated_local_at=str(row["updated_local_at"] or ""),
         last_seen_at=float(row["last_seen_at"] or 0.0),
         last_error=str(row["last_error"] or ""),
+        ci_rollup_state=ci_rollup,
+        failing_checks=failing_checks,
+        pending_checks=pending_checks,
     )
 
 
@@ -244,12 +265,26 @@ class StateStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_schema()
             self._conn.execute(
                 "INSERT OR REPLACE INTO daemon_meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
             self._conn.commit()
         self._conn.row_factory = sqlite3.Row
+
+    def _migrate_schema(self) -> None:
+        """Idempotently add columns introduced in newer schema versions for seamless upgrades."""
+        cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(prs)").fetchall()}
+        migrations = (
+            ("ci_rollup_state", "TEXT NOT NULL DEFAULT ''"),
+            ("failing_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("pending_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("review_posted", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for col_name, col_def in migrations:
+            if col_name not in cols:
+                self._conn.execute(f"ALTER TABLE prs ADD COLUMN {col_name} {col_def}")
 
     def close(self) -> None:
         with self._lock:
@@ -311,8 +346,11 @@ class StateStore:
                     str(r["repo"]),
                     str(r["fingerprint"] or ""),
                     str(r["phase"] or "dirty"),
+                    str(r["pending_checks_json"] or "[]"),
                 )
-                for r in self._conn.execute("SELECT repo, pr_number, fingerprint, phase FROM prs").fetchall()
+                for r in self._conn.execute(
+                    "SELECT repo, pr_number, fingerprint, phase, pending_checks_json FROM prs"
+                ).fetchall()
             }
 
             for sp in swept_prs:
@@ -332,8 +370,9 @@ class StateStore:
                         INSERT INTO prs (
                             repo, pr_number, title, url, base_ref, head_sha, is_draft,
                             updated_at, fingerprint, labels_json, unresolved_threads,
-                            live_status_state, live_status_desc, phase, updated_local_at, last_seen_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dirty', ?, ?)
+                            live_status_state, live_status_desc, ci_rollup_state,
+                            phase, updated_local_at, last_seen_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dirty', ?, ?)
                         """,
                         (
                             sp.repo,
@@ -349,6 +388,7 @@ class StateStore:
                             sp.unresolved_threads,
                             sp.live_status_state,
                             sp.live_status_desc,
+                            sp.rollup_state,
                             ts_iso,
                             now_ts,
                         ),
@@ -356,7 +396,7 @@ class StateStore:
                     dirty_cnt += 1
                     continue
 
-                stored_repo, old_fp, old_phase = prev
+                stored_repo, old_fp, old_phase, old_pending_json = prev
                 if old_phase in ACTIVE_PHASES:
                     # Preserve active worker phase; clear fingerprint if GitHub mutated while running
                     # so post-finish reconciliation is guaranteed.
@@ -366,7 +406,7 @@ class StateStore:
                         UPDATE prs
                         SET title = ?, url = ?, base_ref = ?, head_sha = ?, is_draft = ?,
                             updated_at = ?, fingerprint = ?, labels_json = ?, unresolved_threads = ?,
-                            live_status_state = ?, live_status_desc = ?, last_seen_at = ?
+                            live_status_state = ?, live_status_desc = ?, ci_rollup_state = ?, last_seen_at = ?
                         WHERE repo = ? AND pr_number = ?
                         """,
                         (
@@ -381,6 +421,7 @@ class StateStore:
                             sp.unresolved_threads,
                             sp.live_status_state,
                             sp.live_status_desc,
+                            sp.rollup_state,
                             now_ts,
                             stored_repo,
                             sp.pr_number,
@@ -389,7 +430,10 @@ class StateStore:
                     unchanged_cnt += 1
                     continue
 
-                if fp == old_fp and old_phase != "dirty":
+                # Force re-reconciliation while external checks are pending, even if the coarse
+                # rollup state (e.g. FAILURE from another job) did not change when CodeQL finished.
+                waiting_on_pending_ci = old_phase == "waiting" and old_pending_json != "[]"
+                if fp == old_fp and old_phase != "dirty" and not waiting_on_pending_ci:
                     self._conn.execute(
                         "UPDATE prs SET last_seen_at = ? WHERE repo = ? AND pr_number = ?",
                         (now_ts, stored_repo, sp.pr_number),
@@ -405,7 +449,7 @@ class StateStore:
                     UPDATE prs
                     SET title = ?, url = ?, base_ref = ?, head_sha = ?, is_draft = ?,
                         updated_at = ?, fingerprint = ?, labels_json = ?, unresolved_threads = ?,
-                        live_status_state = ?, live_status_desc = ?, phase = 'dirty',
+                        live_status_state = ?, live_status_desc = ?, ci_rollup_state = ?, phase = 'dirty',
                         next_eligible_at = CASE WHEN ? THEN 0 ELSE next_eligible_at END,
                         updated_local_at = ?, last_seen_at = ?
                     WHERE repo = ? AND pr_number = ?
@@ -422,6 +466,7 @@ class StateStore:
                         sp.unresolved_threads,
                         sp.live_status_state,
                         sp.live_status_desc,
+                        sp.rollup_state,
                         1 if reset_backoff else 0,
                         ts_iso,
                         now_ts,
@@ -431,7 +476,7 @@ class StateStore:
                 )
                 dirty_cnt += 1
 
-            for (rkey, num), (stored_repo, _fp, old_phase) in existing_rows.items():
+            for (rkey, num), (stored_repo, _fp, old_phase, _pending) in existing_rows.items():
                 if old_phase in ACTIVE_PHASES:
                     continue
                 is_deconfigured = cfg_lc is not None and rkey not in cfg_lc
@@ -462,6 +507,9 @@ class StateStore:
         unresolved_threads: int | None = None,
         live_status_state: str | None = None,
         live_status_desc: str | None = None,
+        ci_rollup_state: str | None = None,
+        failing_checks: tuple[str, ...] | None = None,
+        pending_checks: tuple[str, ...] | None = None,
         head_sha: str | None = None,
         labels: tuple[str, ...] | None = None,
         fingerprint: str | None = None,
@@ -487,6 +535,9 @@ class StateStore:
                     unresolved_threads = COALESCE(?, unresolved_threads),
                     live_status_state = COALESCE(?, live_status_state),
                     live_status_desc = COALESCE(?, live_status_desc),
+                    ci_rollup_state = COALESCE(?, ci_rollup_state),
+                    failing_checks_json = COALESCE(?, failing_checks_json),
+                    pending_checks_json = COALESCE(?, pending_checks_json),
                     head_sha = COALESCE(?, head_sha),
                     labels_json = COALESCE(?, labels_json),
                     fingerprint = COALESCE(?, fingerprint),
@@ -502,6 +553,9 @@ class StateStore:
                     unresolved_threads,
                     live_status_state,
                     live_status_desc,
+                    ci_rollup_state,
+                    json.dumps(list(failing_checks), separators=(",", ":")) if failing_checks is not None else None,
+                    json.dumps(list(pending_checks), separators=(",", ":")) if pending_checks is not None else None,
                     head_sha,
                     json.dumps(sorted(labels), separators=(",", ":")) if labels is not None else None,
                     fingerprint,
@@ -684,6 +738,7 @@ class StateStore:
                     phase IN ('dirty', 'reviewing', 'remediating', 'escalating')
                     OR (phase IN ('queued_review', 'queued_remediate', 'queued_escalate')
                         AND next_eligible_at <= ?)
+                    OR (phase = 'waiting' AND pending_checks_json != '[]')
                 ){repo_clause}
                 LIMIT 1
                 """,

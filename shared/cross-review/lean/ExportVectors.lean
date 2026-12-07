@@ -8,6 +8,11 @@ private def ccNat : CountClass → Nat
   | .zero => 0
   | .pos => 2
 
+private def codeqlStr : CodeqlStatus → String
+  | .clean => "clean"
+  | .pending => "pending"
+  | .failing => "failing"
+
 private def workerStr : WorkerState → String
   | .idle => "idle"
   | .reviewing => "reviewing"
@@ -33,7 +38,7 @@ private def gateStr : GateStatus → String
   | .failure => "failure"
   | .success => "success"
 
-private def renderVector (s : PrState) : String :=
+private def renderRow (s : PrState) : String :=
   let pNoRem := actionStr (planAction s false false)
   let pRem := actionStr (planAction s false true)
   let pAllowFail := actionStr (planAction s true true)
@@ -45,35 +50,27 @@ private def renderVector (s : PrState) : String :=
   let pot := toString (potential s true)
   let afterSig := step s .sigtermInterrupt
   let sigDisp := dispatchStr (daemonDispatch afterSig true)
-  "{" ++
-    s!"\"isOpen\":{bJson s.isOpen}," ++
-    s!"\"isDraft\":{bJson s.isDraft}," ++
-    s!"\"sameRepoSafeHead\":{bJson s.sameRepoSafeHead}," ++
-    s!"\"baseMatches\":{bJson s.baseMatches}," ++
-    s!"\"hasAuthorModel\":{bJson s.hasAuthorModel}," ++
-    s!"\"lblReviewed\":{bJson s.lblReviewed}," ++
-    s!"\"lblReviewFailed\":{bJson s.lblReviewFailed}," ++
-    s!"\"lblStage2Stop\":{bJson s.lblStage2Stop}," ++
-    s!"\"touchesProtected\":{bJson s.touchesProtected}," ++
-    s!"\"unresolvedThreads\":{ccNat s.unresolvedThreads}," ++
-    s!"\"unaddressedOffDiff\":{ccNat s.unaddressedOffDiff}," ++
-    s!"\"trustedReviewPosted\":{bJson s.trustedReviewPosted}," ++
-    s!"\"worker\":\"{workerStr s.worker}\"," ++
-    s!"\"planNoRem\":\x22{pNoRem}\x22," ++
-    s!"\"planRem\":\x22{pRem}\x22," ++
-    s!"\"planAllowFailed\":\x22{pAllowFail}\x22," ++
-    s!"\"dispatchNoRem\":\x22{dNoRem}\x22," ++
-    s!"\"dispatchRem\":\x22{dRem}\x22," ++
-    s!"\"gate\":\x22{gate}\x22," ++
-    s!"\"hubMerge\":{hub}," ++
-    s!"\"hubMergeOverride\":{hubOverride}," ++
-    s!"\"potential\":{pot}," ++
-    s!"\"sigtermDispatch\":\x22{sigDisp}\x22" ++
-  "}"
+  "[" ++
+    s!"{bJson s.isOpen},{bJson s.isDraft},{bJson s.sameRepoSafeHead},{bJson s.baseMatches}," ++
+    s!"{bJson s.hasAuthorModel},{bJson s.lblReviewed},{bJson s.lblReviewFailed},{bJson s.lblStage2Stop}," ++
+    s!"{bJson s.touchesProtected},{ccNat s.unresolvedThreads},{ccNat s.unaddressedOffDiff}," ++
+    s!"\"{codeqlStr s.codeql}\",{bJson s.trustedReviewPosted},\"{workerStr s.worker}\"," ++
+    s!"\"{pNoRem}\",\"{pRem}\",\"{pAllowFail}\",\"{dNoRem}\",\"{dRem}\",\"{gate}\"," ++
+    s!"{hub},{hubOverride},{pot},\"{sigDisp}\"" ++
+  "]"
+
+private def columnsJson : String :=
+  "[\"isOpen\",\"isDraft\",\"sameRepoSafeHead\",\"baseMatches\"," ++
+  "\"hasAuthorModel\",\"lblReviewed\",\"lblReviewFailed\",\"lblStage2Stop\"," ++
+  "\"touchesProtected\",\"unresolvedThreads\",\"unaddressedOffDiff\"," ++
+  "\"codeql\",\"trustedReviewPosted\",\"worker\"," ++
+  "\"planNoRem\",\"planRem\",\"planAllowFailed\",\"dispatchNoRem\",\"dispatchRem\",\"gate\"," ++
+  "\"hubMerge\",\"hubMergeOverride\",\"potential\",\"sigtermDispatch\"]"
 
 def main (args : List String) : IO Unit := do
   let bools := [false, true]
   let counts := [CountClass.zero, CountClass.pos]
+  let codeqls := [CodeqlStatus.clean, CodeqlStatus.pending, CodeqlStatus.failing]
   let workers := [WorkerState.idle, WorkerState.reviewing, WorkerState.remediating]
   let mut rows : Array String := #[]
   for io in bools do
@@ -88,16 +85,18 @@ def main (args : List String) : IO Unit := do
                     for trp in bools do
                       for u in counts do
                         for o in counts do
-                          for w in workers do
-                            rows := rows.push (renderVector {
-                              isOpen := io, isDraft := idr, sameRepoSafeHead := srsh,
-                              baseMatches := bm, hasAuthorModel := ham,
-                              lblReviewed := lrev, lblReviewFailed := lrf,
-                              lblStage2Stop := ls2, touchesProtected := tp,
-                              unresolvedThreads := u, unaddressedOffDiff := o,
-                              trustedReviewPosted := trp, worker := w
-                            })
-  let payload := "[\n  " ++ String.intercalate ",\n  " rows.toList ++ "\n]\n"
+                          for cq in codeqls do
+                            for w in workers do
+                              rows := rows.push (renderRow {
+                                isOpen := io, isDraft := idr, sameRepoSafeHead := srsh,
+                                baseMatches := bm, hasAuthorModel := ham,
+                                lblReviewed := lrev, lblReviewFailed := lrf,
+                                lblStage2Stop := ls2, touchesProtected := tp,
+                                unresolvedThreads := u, unaddressedOffDiff := o,
+                                codeql := cq, trustedReviewPosted := trp, worker := w
+                              })
+  let payload := "{\"columns\":" ++ columnsJson ++ ",\"rows\":[\n  " ++
+    String.intercalate ",\n  " rows.toList ++ "\n]}\n"
   match args with
   | outPath :: _ => IO.FS.writeFile outPath payload
   | [] => IO.print payload

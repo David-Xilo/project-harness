@@ -1,12 +1,12 @@
 """Exhaustive differential conformance & formal verification tests against `CrossReviewSpec` (Lean 4).
 
-Verifies 100% state-space agreement across all 12,288 Lean-exported states in
-`shared/cross-review/lean/spec-vectors.json` (the entire 2-stage `PrState` universe) against:
+Verifies 100% state-space agreement across all 36,864 Lean-exported states in
+`shared/cross-review/lean/spec-vectors.json` (the entire 2-stage + CodeQL `PrState` universe) against:
   1. `crossreview.plan_pr_action` (`remediate_enabled=False`, `remediate_enabled=True`, and `allow_failed=True`)
   2. `crossreview._desired_gate_status` (idle and active reviewing/remediating `pending` phases)
   3. `watch.WorkScheduler` + `watch.plan_daemon_dispatch` (Stage 1 and Stage 2)
   4. `SIGTERM` / `ShutdownInterruptedError` non-poisoning and exact dispatch recovery
-  5. `shared/hub-merge-gate.sh` real bash + `jq` evaluation across all 1,024 projected states
+  5. `shared/hub-merge-gate.sh` real bash + `jq` evaluation across all 3,072 projected states
 Plus unit tests for crash-recovery `cross-reviewed` label healing, `KillMode=mixed`,
 `--status`, and `--doctor`.
 """
@@ -92,6 +92,33 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         for i in range(vec["unaddressedOffDiff"])
     )
     changed_files = ("AGENTS.md",) if vec["touchesProtected"] else ("src/lib.py",)
+    cq_state = vec.get("codeql", "clean")
+    failing_checks = (
+        (
+            cr.CheckRunSummary(
+                name="CodeQL",
+                status="COMPLETED",
+                conclusion="FAILURE",
+                app_slug="github-advanced-security",
+                database_id=300,
+            ),
+        )
+        if cq_state == "failing"
+        else ()
+    )
+    pending_checks = (
+        (
+            cr.CheckRunSummary(
+                name="Analyze (python)",
+                status="IN_PROGRESS",
+                app_slug="github-actions",
+                workflow_name="CodeQL",
+                database_id=301,
+            ),
+        )
+        if cq_state == "pending"
+        else ()
+    )
     snap = cr.PrSnapshot(
         repo_slug="David-Xilo/demo",
         number=42,
@@ -116,6 +143,9 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         off_diff_findings=off_diff,
         live_thread_status=None,
         pr_node_id="PR_kwDO42",
+        ci_rollup_state="FAILURE" if cq_state == "failing" else ("PENDING" if cq_state == "pending" else "SUCCESS"),
+        failing_checks=failing_checks,
+        pending_checks=pending_checks,
     )
     policy = cr.RepoPolicy(
         repo_slug="David-Xilo/demo",
@@ -152,7 +182,12 @@ def _gate_tag(state: str, desc: str) -> str:
 class FormalConformanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and "columns" in raw and "rows" in raw:
+            cols = raw["columns"]
+            cls.vectors = [dict(zip(cols, row, strict=True)) for row in raw["rows"]]
+        else:
+            cls.vectors = raw
 
     def test_lean_proof_sources_free_of_unproven_escapes(self) -> None:
         lean_files = sorted(p for p in LEAN_DIR.rglob("*.lean") if ".lake" not in p.parts)
@@ -171,6 +206,7 @@ class FormalConformanceTests(unittest.TestCase):
             "planActionNat_eq_quotient",
             "desiredGateStatusNat_eq_quotient",
             "stop_labels_block_automation",
+            "codeql_pending_waits_before_stage2",
             "protected_paths_block_remediation",
             "in_flight_blocks_daemon_dispatch",
             "sigterm_never_poisons_stop_labels",
@@ -185,13 +221,14 @@ class FormalConformanceTests(unittest.TestCase):
             "empty_label_never_passes_gate",
             "resolution_achieves_green",
             "hub_merge_implies_gate_success_and_clean_labels",
+            "hub_merge_rejects_unclean_codeql",
             "hub_merge_rejects_empty_label",
         )
         for thm in expected_theorems:
             self.assertIn(f"theorem {thm}", proofs_src)
 
-    def test_exhaustive_12288_state_conformance_plan_gate_and_daemon_dispatch(self) -> None:
-        self.assertEqual(len(self.vectors), 12288)
+    def test_exhaustive_36864_state_conformance_plan_gate_and_daemon_dispatch(self) -> None:
+        self.assertEqual(len(self.vectors), 36864)
         dummy_target = watch.RepoTarget(repo="David-Xilo/demo", base="development")
 
         for idx, vec in enumerate(self.vectors):
@@ -211,7 +248,12 @@ class FormalConformanceTests(unittest.TestCase):
             self.assertEqual(act_allow_fail, vec["planAllowFailed"], f"vector #{idx} planAllowFailed mismatch: {vec}")
 
             # Also verify Stage-1 REST `route()` + `earlier_review()` on non-remediation projection
-            if not vec["lblStage2Stop"] and not vec["touchesProtected"] and vec["worker"] == "idle":
+            if (
+                not vec["lblStage2Stop"]
+                and not vec["touchesProtected"]
+                and vec["codeql"] == "clean"
+                and vec["worker"] == "idle"
+            ):
                 rest_pr = {
                     "number": 42,
                     "state": snap.state,
@@ -312,6 +354,7 @@ class FormalConformanceTests(unittest.TestCase):
                 vec["trustedReviewPosted"],
                 vec["unresolvedThreads"] > 0,
                 vec["unaddressedOffDiff"] > 0,
+                vec["codeql"],
             )
             expected = (bool(vec["hubMerge"]), bool(vec["hubMergeOverride"]))
             if key in projected:
@@ -319,7 +362,7 @@ class FormalConformanceTests(unittest.TestCase):
             else:
                 projected[key] = expected
 
-        self.assertEqual(len(projected), 1024)
+        self.assertEqual(len(projected), 3072)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -336,6 +379,7 @@ class FormalConformanceTests(unittest.TestCase):
                     trusted_rev,
                     has_unres,
                     has_off_diff,
+                    cq_state,
                 ) = key
                 labels = []
                 if l_rev:
@@ -359,6 +403,31 @@ class FormalConformanceTests(unittest.TestCase):
                             "body": "**Gemini's review** of `bbbbbbbbbbbb`: one cross-model review round.\n\nNo findings.",
                         }
                     )
+                rollup: list[dict] = []
+                if cq_state == "failing":
+                    rollup.append(
+                        {
+                            "__typename": "CheckRun",
+                            "name": "CodeQL",
+                            "workflowName": "",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "startedAt": "2026-12-07T10:00:00Z",
+                            "completedAt": "2026-12-07T10:01:00Z",
+                        }
+                    )
+                elif cq_state == "pending":
+                    rollup.append(
+                        {
+                            "__typename": "CheckRun",
+                            "name": "Analyze (python)",
+                            "workflowName": "CodeQL",
+                            "status": "IN_PROGRESS",
+                            "conclusion": "",
+                            "startedAt": "2026-12-07T10:00:00Z",
+                            "completedAt": "",
+                        }
+                    )
                 payload = {
                     "state": "OPEN" if is_open else "CLOSED",
                     "isDraft": is_draft,
@@ -371,6 +440,7 @@ class FormalConformanceTests(unittest.TestCase):
                     "labels": labels,
                     "unresolvedReviewThreads": 2 if has_unres else 0,
                     "reviews": reviews,
+                    "statusCheckRollup": rollup,
                 }
                 if has_off_diff and not trusted_rev:
                     payload["trustedReviewPosted"] = False
@@ -406,7 +476,7 @@ class FormalConformanceTests(unittest.TestCase):
                         f"hub-merge-gate passed expected REJECT for {key} (override={allow_unrev}): {proc.stdout}",
                     )
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 list(pool.map(_eval_one, tasks))
 
     def test_sigterm_interrupt_and_crash_recovery_label_healing(self) -> None:

@@ -3,7 +3,7 @@
 Read-only cross-model pull request review plus optional bounded Stage-2 author remediation
 in Python 3 (plus optional GitHub Actions) so every ready pull request gets one thorough
 review from the paired model family and optional single-pass author pickup before merging,
-backed by an exhaustive Lean 4 formal proof over all 12,288 protocol states.
+backed by an exhaustive Lean 4 formal proof over all 36,864 protocol states.
 
 ## Lifecycle and bounded 2-stage state machine
 
@@ -39,14 +39,17 @@ backed by an exhaustive Lean 4 formal proof over all 12,288 protocol states.
      `cross-remediation-failed` for the operator.
    - **Safe single-pass pickup:** For non-protected PRs, `crossreview.py` prepares a
      self-contained isolated checkout (seeded read-only from `local_roots` when present,
-     including offline `.lake/packages` caches), runs one fresh `Author-model` session
-     following [/desk:address-review](../../desk/skills/address-review/SKILL.md) with GitHub
-     tokens stripped and push/network tools denied, verifies no protected paths or escaping
-     symlinks were touched, deterministically runs the trusted base-branch check script,
+     including offline `.lake/packages` and `.lake/build` caches), runs one fresh `Author-model`
+     session following [/desk:address-review](../../desk/skills/address-review/SKILL.md) with
+     GitHub tokens stripped and push/network tools denied, verifies no protected paths or
+     escaping symlinks were touched, deterministically runs the trusted base-branch check script,
      commits (`-c commit.gpgsign=false`), fast-forward pushes (never `--force`), posts
      inline replies, resolves every addressed thread (acknowledging off-diff findings),
      applies `cross-remediated`, and flips `cross-review/threads` to `success` — stopping
-     for the operator to merge.
+     for the operator to merge. When GitHub Advanced Security CodeQL is enabled on a repo,
+     Stage 2 waits while CodeQL analysis is still running and folds trusted failing CodeQL
+     check-run annotations into the same bounded 1-shot pass (escalating if no code change
+     is made or protected paths are touched).
    - **Manual resolution fallback:** Authors or operators can always fix findings manually
      and run:
      ```sh
@@ -71,14 +74,16 @@ workflow files, zero self-hosted Actions runners, zero per-repo secrets, and zer
 `/search/issues` polling:
 
 - **One batched GraphQL sweep (`sweep_open_prs`):** queries up to 25 configured repos per
-  HTTP request (`repository { pullRequests(states: [OPEN]) }` + `rateLimit`), never hitting
-  the Search API secondary rate limit, with adaptive cadence (20s active / 60s idle) and
-  exponential backoff with jitter on errors.
+  HTTP request (`repository { pullRequests(states: [OPEN]) }` + scalar `statusCheckRollup { state }`
+  + `rateLimit`), never hitting the Search API secondary rate limit, with adaptive cadence
+  (20s active / 60s idle) and exponential backoff with jitter on errors.
 - **Lightweight stdlib SQLite WAL state store ([state.py](state.py), `state.db`):** tracks
-  open PRs with a change-detection fingerprint, skips untouched `ready`/`waiting` PRs with
-  zero extra API calls, prunes merged/closed PRs automatically, reconciles `cross-review/threads`
-  commit statuses inline, recovers interrupted in-flight rows cleanly on restart, and serves
-  instant zero-API-call `cross-review-status` (`--live` forces a fresh batched sweep).
+  open PRs with a change-detection fingerprint (including external CI/CodeQL rollup state),
+  skips untouched `ready`/`waiting` PRs with zero extra API calls, keeps PRs with failing or
+  pending external CI checks out of `READY TO MERGE`, prunes merged/closed PRs automatically,
+  reconciles `cross-review/threads` commit statuses inline, recovers interrupted in-flight
+  rows cleanly on restart, and serves instant zero-API-call `cross-review-status` (`--live`
+  forces a fresh batched sweep).
 - **Disjoint-repo Stage-2 concurrency:** `max_remediations` (e.g. `2`) allows concurrent
   remediation across distinct repositories (still at most 1 active remediation per repo and
   bounded by `max_per_provider`), hydrating local `.lake/packages` and `.lake/build` caches
@@ -139,13 +144,14 @@ grants write permission to post reviews, and runs `crossreview.py verify-review`
 - **Deterministic hub merge gate (`shared/hub-merge-gate.sh`):** blocks autonomous merges
   until `cross-reviewed` is present (whenever `Author-model:` or `--require-cross-review`
   applies, unless `--allow-unreviewed` is passed) and rejects any PR with unresolved review
-  threads or `cross-review-failed`.
+  threads, `cross-review-failed` / `cross-remediation-failed`, or failing/pending external
+  CI/CodeQL checks in `statusCheckRollup`.
 - **Exhaustive Lean 4 proofs ([lean/](lean/CrossReviewSpec/Proofs.lean)):** proves quotient
   bisimulation over unbounded `Nat` thread/finding counts, stop-label absorption,
   protected-path non-remediation, in-flight mutual exclusion, `SIGTERM` non-poisoning and
   exact dispatch recovery, `potential <= 2` bounded 2-stage termination, zero-finding and
   post-remediation green liveness, merge-gate safety, resolution liveness, and hub-merge
-  soundness. [ExportVectors.lean](lean/ExportVectors.lean) exports all **12,288** states of
+  soundness. [ExportVectors.lean](lean/ExportVectors.lean) exports all **36,864** states of
   `PrState` (100% of the finite state space), verified state-by-state against
   `crossreview.py`, `watch.py`, and `shared/hub-merge-gate.sh` in
   `tests/test_formal_conformance.py`.

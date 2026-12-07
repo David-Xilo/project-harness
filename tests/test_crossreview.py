@@ -2583,6 +2583,508 @@ class Stage2RemediationTests(unittest.TestCase):
             self.assertTrue((wt_lean / "lean" / ".lake" / "build" / "lib" / "Mod.olean").is_file())
             self.assertIn(".lake/", (git_lean / "info" / "exclude").read_text(encoding="utf-8"))
 
+    def test_ci_rollup_codeql_trust_remediation_and_v1_to_v2_migration(self) -> None:
+        wspec = importlib.util.spec_from_file_location("watch_codeql_test", ROOT / "shared/cross-review/watch.py")
+        assert wspec and wspec.loader
+        watch_mod = importlib.util.module_from_spec(wspec)
+        sys.modules[wspec.name] = watch_mod
+        wspec.loader.exec_module(watch_mod)
+
+        # 1. Rollup parsing: dedupes repeated runs by databaseId, ignores cross-review/threads,
+        #    and trusts ONLY github-advanced-security for CodeQL alerts (rejecting spoofed third-party apps).
+        head_sha = "a" * 40
+        pr_node = {
+            "id": "PR_99",
+            "number": 99,
+            "title": "feat: add logger",
+            "body": "Author-model: gemini\n",
+            "state": "OPEN",
+            "isDraft": False,
+            "mergeable": "MERGEABLE",
+            "additions": 10,
+            "deletions": 2,
+            "baseRefName": "development",
+            "headRefName": "gemini/logger",
+            "headRefOid": head_sha,
+            "author": {"login": "alice"},
+            "baseRepository": {"nameWithOwner": "alice/demo"},
+            "headRepository": {"nameWithOwner": "alice/demo"},
+            "labels": {"nodes": [{"name": cr.LABEL}]},
+            "timelineItems": {"nodes": []},
+            "reviews": {
+                "nodes": [
+                    {
+                        "id": "R1",
+                        "body": "**Claude's review** of `aaaaaaaaaaaa`: clean.\n\nNo findings.",
+                        "state": "COMMENTED",
+                        "submittedAt": "2026-12-07T10:00:00Z",
+                        "author": {"login": "alice"},
+                    }
+                ]
+            },
+            "comments": {"nodes": []},
+            "files": {"nodes": [{"path": "src/app.py"}]},
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "oid": head_sha,
+                            "status": {
+                                "context": {"state": "SUCCESS", "description": "All review threads resolved"}
+                            },
+                            "statusCheckRollup": {
+                                "state": "FAILURE",
+                                "contexts": {
+                                    "nodes": [
+                                        # Older failed CI run superseded by newer successful run in SAME workflow
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "CI / test",
+                                            "status": "COMPLETED",
+                                            "conclusion": "FAILURE",
+                                            "databaseId": 100,
+                                            "checkSuite": {
+                                                "id": "CS_1",
+                                                "app": {"slug": "github-actions"},
+                                                "workflowRun": {"workflow": {"name": "CI"}},
+                                            },
+                                        },
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "CI / test",
+                                            "status": "COMPLETED",
+                                            "conclusion": "SUCCESS",
+                                            "databaseId": 101,
+                                            "checkSuite": {
+                                                "id": "CS_2",
+                                                "app": {"slug": "github-actions"},
+                                                "workflowRun": {"workflow": {"name": "CI"}},
+                                            },
+                                        },
+                                        # Same job name `build` in TWO distinct workflows MUST NOT mask failure!
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "build",
+                                            "status": "COMPLETED",
+                                            "conclusion": "FAILURE",
+                                            "databaseId": 110,
+                                            "checkSuite": {
+                                                "id": "CS_3",
+                                                "app": {"slug": "github-actions"},
+                                                "workflowRun": {"workflow": {"name": "CI"}},
+                                            },
+                                        },
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "build",
+                                            "status": "COMPLETED",
+                                            "conclusion": "SUCCESS",
+                                            "databaseId": 111,
+                                            "checkSuite": {
+                                                "id": "CS_4",
+                                                "app": {"slug": "github-actions"},
+                                                "workflowRun": {"workflow": {"name": "Release"}},
+                                            },
+                                        },
+                                        # Spoofed third-party check named "CodeQL" must NOT be trusted for CodeQL remediation
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "CodeQL",
+                                            "status": "COMPLETED",
+                                            "conclusion": "FAILURE",
+                                            "databaseId": 200,
+                                            "checkSuite": {"app": {"slug": "untrusted-evil-app"}},
+                                        },
+                                        # Official GitHub Advanced Security CodeQL check run IS trusted
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "CodeQL",
+                                            "status": "COMPLETED",
+                                            "conclusion": "FAILURE",
+                                            "databaseId": 300,
+                                            "checkSuite": {"app": {"slug": "github-advanced-security"}},
+                                        },
+                                        # Own status context must be excluded from external checks
+                                        {
+                                            "__typename": "StatusContext",
+                                            "context": cr.THREAD_STATUS_CONTEXT,
+                                            "state": "FAILURE",
+                                        },
+                                    ]
+                                },
+                            },
+                        }
+                    }
+                ]
+            },
+            "reviewThreads": {"nodes": []},
+        }
+        snap = cr.parse_pr_snapshot_node("alice/demo", pr_node, expected_owner="alice")
+        self.assertEqual(snap.ci_rollup_state, "FAILURE")
+        self.assertEqual([c.name for c in snap.failing_checks], ["build", "CodeQL", "CodeQL"])
+        self.assertEqual([c.database_id for c in snap.failing_codeql_checks], [300])
+        self.assertEqual(snap.pending_checks, ())
+
+        policy = cr.RepoPolicy(
+            repo_slug="alice/demo",
+            expected_owner="alice",
+            base_branch="development",
+            remediate_enabled=True,
+        )
+        # Dispatches Stage-2 RemediateAction on failing trusted CodeQL even with 0 review threads
+        act_cq = cr.plan_pr_action(snap, policy, remediate_enabled=True)
+        self.assertIsInstance(act_cq, cr.RemediateAction)
+        self.assertIn("CodeQL", act_cq.reason)
+
+        # Waits (SkipAction) while CodeQL analysis job (`Analyze (python)`) is still pending
+        pending_snap = cr.PrSnapshot(
+            **{
+                **snap.__dict__,
+                "failing_checks": (),
+                "pending_checks": (
+                    cr.CheckRunSummary(
+                        name="Analyze (python)",
+                        status="IN_PROGRESS",
+                        app_slug="github-actions",
+                        database_id=301,
+                    ),
+                ),
+            }
+        )
+        act_wait = cr.plan_pr_action(pending_snap, policy, remediate_enabled=True)
+        self.assertIsInstance(act_wait, cr.SkipAction)
+        self.assertIn("waiting for CodeQL", act_wait.reason)
+
+        # Protected path + failing CodeQL escalates without LLM
+        prot_snap = cr.PrSnapshot(**{**snap.__dict__, "changed_files": ("AGENTS.md",)})
+        self.assertIsInstance(cr.plan_pr_action(prot_snap, policy, remediate_enabled=True), cr.EscalateProtectedAction)
+
+        # 2. End-to-end remediate_pr happy path for CodeQL-only alert + refusal when 0 files edited
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bare = tmp_path / "remote.git"
+            local_repo = tmp_path / "local"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            subprocess.run(["git", "init", "-q", str(local_repo)], check=True)
+            subprocess.run(["git", "-C", str(local_repo), "config", "user.name", "Alice"], check=True)
+            subprocess.run(["git", "-C", str(local_repo), "config", "user.email", "alice@example.com"], check=True)
+            subprocess.run(["git", "-C", str(local_repo), "checkout", "-q", "-b", "development"], check=True)
+            (local_repo / "src").mkdir()
+            (local_repo / "src" / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (local_repo / "check.sh").write_text(
+                "#!/usr/bin/env bash\npython3 -c 'import src.app as a; assert a.add(1, 2) == 3'\n",
+                encoding="utf-8",
+            )
+            (local_repo / "check.sh").chmod(0o755)
+            subprocess.run(["git", "-C", str(local_repo), "add", "-A"], check=True)
+            subprocess.run(
+                ["git", "-C", str(local_repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(local_repo), "remote", "add", "origin", str(bare)], check=True)
+            subprocess.run(["git", "-C", str(local_repo), "push", "-q", "origin", "development"], check=True)
+            subprocess.run(["git", "-C", str(local_repo), "checkout", "-q", "-b", "gemini/fix-me"], check=True)
+            (local_repo / "src" / "app.py").write_text("def add(a, b):\n    return a + b\n# logger\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(local_repo), "add", "-A"], check=True)
+            subprocess.run(
+                ["git", "-C", str(local_repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat"],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(local_repo), "push", "-q", "origin", "gemini/fix-me"], check=True)
+            head_sha_git = subprocess.run(
+                ["git", "-C", str(local_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            cq_finding = cr.CodeqlFinding(
+                check_run_id=300,
+                check_name="CodeQL",
+                path="src/app.py",
+                start_line=1,
+                end_line=1,
+                level="failure",
+                title="Clear-text logging of sensitive information",
+                message="Avoid logging secret-named field directly.",
+            )
+            snap_codeql = cr.PrSnapshot(
+                repo_slug="alice/demo",
+                number=99,
+                title="feat: add logger",
+                body="Author-model: gemini\n",
+                state="open",
+                is_draft=False,
+                author_login="alice",
+                base_ref="development",
+                head_ref="gemini/fix-me",
+                head_sha=head_sha_git,
+                base_repo="alice/demo",
+                head_repo="alice/demo",
+                mergeable="MERGEABLE",
+                diff_lines=5,
+                labels=frozenset({cr.LABEL}),
+                changed_files=("src/app.py",),
+                last_stage1_unlabeled_at="",
+                trusted_reviews_since_reset=frozenset({"claude"}),
+                trusted_threads=(),
+                other_unresolved_threads=0,
+                off_diff_findings=(),
+                live_thread_status=("success", "All review threads resolved"),
+                ci_rollup_state="FAILURE",
+                failing_checks=(
+                    cr.CheckRunSummary(
+                        name="CodeQL",
+                        status="COMPLETED",
+                        conclusion="FAILURE",
+                        app_slug="github-advanced-security",
+                        database_id=300,
+                    ),
+                ),
+                codeql_findings=(cq_finding,),
+            )
+            pol_git = cr.RepoPolicy(
+                repo_slug="alice/demo",
+                expected_owner="alice",
+                base_branch="development",
+                remediate_enabled=True,
+                lock_dir=tmp_path / "locks",
+            )
+            orig_run = cr.run
+
+            def fake_run(cmd, **kwargs):
+                rewritten = [
+                    "protocol.file.allow=always"
+                    if a == "protocol.file.allow=never"
+                    else (str(bare) if a == "https://github.com/alice/demo.git" else a)
+                    for a in cmd
+                ]
+                return orig_run(rewritten, **kwargs)
+
+            captured_ctx: list[str] = []
+
+            def fake_ask_fix(_author, worktree, _ctx_dir, _skill_path, context_path, _policy, **_kw):
+                captured_ctx.append(context_path.read_text(encoding="utf-8"))
+                (worktree / "src" / "app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+                return (
+                    {
+                        "outcome": "fixed",
+                        "commit_subject": "app: fix CodeQL clear-text logging alert",
+                        "summary": "Fixed CodeQL alert in src/app.py.",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [],
+                        "responses_by_id": {},
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            gh_calls: list[tuple[str, ...]] = []
+            applied_labels: list[bool] = []
+
+            def fake_gh(*a):
+                gh_calls.append(a)
+                if a and a[0] == "repos/alice/demo/pulls/99":
+                    return json.dumps(
+                        {"state": "open", "draft": False, "head": {"sha": head_sha_git, "ref": "gemini/fix-me"}}
+                    )
+                return "{}"
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_codeql),
+                mock.patch.object(cr, "run", side_effect=fake_run),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=fake_ask_fix),
+                mock.patch.object(cr, "gh", side_effect=fake_gh),
+                mock.patch.object(cr, "minimize_stale_failure_comments", return_value=0),
+                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=lambda *_a, **kw: applied_labels.append(kw["success"])),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "All review threads resolved", 0, False)),
+            ):
+                out_ok = cr.remediate_pr(99, pol_git, local_repo=local_repo, work_dir=tmp_path / "work")
+            self.assertEqual(out_ok.status, "remediated")
+            self.assertTrue(out_ok.commit_sha)
+            self.assertEqual(applied_labels, [True])
+            self.assertIn("## Failing CodeQL security alerts", captured_ctx[0])
+            self.assertIn("Clear-text logging of sensitive information", captured_ctx[0])
+            self.assertTrue(any("addressed 1 CodeQL alert(s)" in " ".join(c) for c in gh_calls))
+
+            # If model makes 0 file edits while CodeQL alerts exist, must escalate (not claim remediated!)
+            def fake_ask_no_edit(_author, _worktree, _ctx_dir, _skill_path, _context_path, _policy, **_kw):
+                return (
+                    {
+                        "outcome": "replied",
+                        "commit_subject": "",
+                        "summary": "Believed false positive without editing code.",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [],
+                        "responses_by_id": {},
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            esc_calls: list[str] = []
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_codeql),
+                mock.patch.object(cr, "run", side_effect=fake_run),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=fake_ask_no_edit),
+                mock.patch.object(cr, "_post_remediation_escalation", side_effect=lambda _n, _a, r, **_kw: esc_calls.append(r)),
+                mock.patch.object(cr, "apply_stage2_stop_label"),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "ok", 0, False)),
+            ):
+                out_esc = cr.remediate_pr(99, pol_git, local_repo=local_repo, work_dir=tmp_path / "work2")
+            self.assertEqual(out_esc.status, "escalated")
+            self.assertTrue(esc_calls and "require code changes" in esc_calls[0])
+
+            # 3. SQLite v1 -> v2 auto-migration + keeping red/pending CI out of READY TO MERGE
+            v1_db = tmp_path / "v1_state.db"
+            import sqlite3 as _sqlite3
+
+            conn = _sqlite3.connect(str(v1_db))
+            conn.execute(
+                """
+                CREATE TABLE prs (
+                    repo TEXT NOT NULL, pr_number INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '', author_model TEXT NOT NULL DEFAULT '',
+                    base_ref TEXT NOT NULL DEFAULT '', head_sha TEXT NOT NULL DEFAULT '',
+                    is_draft INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL DEFAULT '', labels_json TEXT NOT NULL DEFAULT '[]',
+                    unresolved_threads INTEGER NOT NULL DEFAULT 0, live_status_state TEXT NOT NULL DEFAULT '',
+                    live_status_desc TEXT NOT NULL DEFAULT '', review_posted INTEGER NOT NULL DEFAULT 0,
+                    phase TEXT NOT NULL DEFAULT 'ready', provider TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '', phase_desc TEXT NOT NULL DEFAULT '',
+                    next_eligible_at REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL DEFAULT '', updated_local_at TEXT NOT NULL DEFAULT '',
+                    last_seen_at REAL NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (repo, pr_number)
+                )
+                """
+            )
+            conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, repo TEXT, pr_number INTEGER, stage TEXT, provider TEXT, status TEXT, duration_s REAL, detail TEXT)")
+            conn.execute("CREATE TABLE daemon_meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO prs(repo, pr_number, head_sha, fingerprint, phase) VALUES('alice/demo', 99, ?, 'oldv1fp', 'ready')", (head_sha,))
+            conn.commit()
+            conn.close()
+
+            with watch_mod.st.StateStore(v1_db) as migrated_store:
+                sp_fail_ci = watch_mod.st.SweepPr(
+                    repo="alice/demo",
+                    pr_number=99,
+                    title="feat: add logger",
+                    url="https://github.com/alice/demo/pull/99",
+                    author_login="alice",
+                    base_ref="development",
+                    head_sha=head_sha,
+                    is_draft=False,
+                    updated_at="2026-12-07T10:00:00Z",
+                    body="Author-model: gemini\n",
+                    labels=(cr.LABEL,),
+                    unresolved_threads=0,
+                    live_status_state="success",
+                    live_status_desc="All review threads resolved",
+                    rollup_state="FAILURE",
+                    total_review_threads=0,
+                )
+                dirty_c, _unch, _pr = migrated_store.apply_sweep(
+                    [sp_fail_ci],
+                    succeeded_repos={"alice/demo"},
+                    remediate_by_repo={"alice/demo": False},
+                    base_by_repo={"alice/demo": "development"},
+                    configured_repos={"alice/demo"},
+                )
+                self.assertEqual(dirty_c, 1)
+                row_m = migrated_store.list_dirty()[0]
+                t_demo = watch_mod.RepoTarget(repo="alice/demo", base="development", remediate=False)
+                cfg_demo = watch_mod.WatchConfig(owner="alice", repos=(t_demo,), remediate=False)
+                # External non-CodeQL CI failure must move PR to `waiting`, NOT `ready`!
+                snap_ext_ci = cr.PrSnapshot(
+                    **{
+                        **snap.__dict__,
+                        "failing_checks": (
+                            cr.CheckRunSummary(name="CI / pytest", status="COMPLETED", conclusion="FAILURE", app_slug="github-actions"),
+                        ),
+                    }
+                )
+                with mock.patch.object(watch_mod.cr, "fetch_pr_snapshot", return_value=snap_ext_ci):
+                    ph_ci, _ = watch_mod._reconcile_one_pr(
+                        row_m, t_demo, cfg_demo, migrated_store, locks_dir=tmp_path / "locks_m"
+                    )
+                self.assertEqual(ph_ci, "waiting")
+                rec_m = migrated_store.list_prs()[0]
+                self.assertIn("CI failing: CI / pytest", rec_m.reason)
+                self.assertEqual(rec_m.failing_checks, ("CI / pytest",))
+
+                # Pending external CI keeps `has_active_or_queued()` True AND forces `dirty` on next sweep
+                # even if coarse scalar `rollup_state` stays unchanged (e.g. FAILURE from another job)!
+                migrated_store.set_reconciled(
+                    "alice/demo",
+                    99,
+                    phase="waiting",
+                    reason="CI pending: Analyze (python)",
+                    review_posted=True,
+                    failing_checks=("CI / pytest",),
+                    pending_checks=("Analyze (python)",),
+                )
+                self.assertTrue(migrated_store.has_active_or_queued(allowed_repos={"alice/demo"}))
+                d_pend, _u_pend, _p_pend = migrated_store.apply_sweep(
+                    [sp_fail_ci],
+                    succeeded_repos={"alice/demo"},
+                    remediate_by_repo={"alice/demo": False},
+                    base_by_repo={"alice/demo": "development"},
+                    configured_repos={"alice/demo"},
+                )
+                self.assertEqual(d_pend, 1)
+                self.assertEqual(len(migrated_store.list_dirty()), 1)
+
+            # 4. Transient API error in fetch_codeql_annotations must NOT poison cross-remediation-failed!
+            err_502 = subprocess.CalledProcessError(1, ["gh", "api"], stderr="HTTP 502 Bad Gateway")
+            with mock.patch.object(cr, "gh", side_effect=err_502):
+                with self.assertRaises(cr.TransientApiError):
+                    cr.fetch_codeql_annotations("alice/demo", snap_codeql.failing_codeql_checks)
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", side_effect=cr.TransientApiError("502 on annotations")),
+                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=AssertionError("must not poison stop label")),
+                mock.patch.object(cr, "_post_remediation_escalation", side_effect=AssertionError("must not escalate")),
+            ):
+                out_transient = cr.remediate_pr(99, pol_git, local_repo=local_repo, work_dir=tmp_path / "work3")
+            self.assertEqual(out_transient.status, "error")
+
+            # 5. Sweep reviewThreads pagination when hasNextPage=True matches full unresolved count
+            page2_resp = {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [{"isResolved": False}, {"isResolved": True}],
+                            }
+                        }
+                    }
+                }
+            }
+            swept_node = {
+                "number": 55,
+                "title": "big review PR",
+                "url": "https://github.com/alice/demo/pull/55",
+                "updatedAt": "2026-12-07T10:00:00Z",
+                "isDraft": False,
+                "baseRefName": "development",
+                "headRefOid": head_sha,
+                "body": "Author-model: gemini\n",
+                "author": {"login": "alice"},
+                "labels": {"nodes": []},
+                "reviewThreads": {
+                    "totalCount": 52,
+                    "pageInfo": {"hasNextPage": True, "endCursor": "CUR_50"},
+                    "nodes": [{"isResolved": False}, {"isResolved": True}],
+                },
+                "commits": {"nodes": []},
+            }
+            with mock.patch.object(watch_mod, "_graphql_raw", return_value=page2_resp):
+                sp_pag, _ = watch_mod._parse_swept_pr_node(
+                    "alice/demo", swept_node, expected_owner="alice", include_reviews=False
+                )
+            self.assertIsNotNone(sp_pag)
+            assert sp_pag is not None
+            self.assertEqual(sp_pag.unresolved_threads, 2)
+            self.assertEqual(sp_pag.total_review_threads, 52)
+
 
 if __name__ == "__main__":
     unittest.main()
