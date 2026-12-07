@@ -492,6 +492,11 @@ class TestReviewPrEndToEnd(unittest.TestCase):
                 ctx_text = (ctx_dir / "pr-context.md").read_text(encoding="utf-8")
                 skill_text = (ctx_dir / "review-skill.md").read_text(encoding="utf-8")
                 staged_has_git = (staged_dir / ".git").exists() if staged_dir else False
+                staged_has_env = (staged_dir / ".env").exists() if staged_dir else False
+                staged_has_env_local = (staged_dir / ".env.local").exists() if staged_dir else False
+                staged_has_operator = (staged_dir / ".operator").exists() if staged_dir else False
+                staged_has_scratch = (staged_dir / ".scratch").exists() if staged_dir else False
+                staged_has_env_example = (staged_dir / ".env.example").exists() if staged_dir else False
                 staged_has_escape = (
                     ((staged_dir / "escape.link").exists() or (staged_dir / "escape.link").is_symlink())
                     if staged_dir
@@ -506,10 +511,17 @@ class TestReviewPrEndToEnd(unittest.TestCase):
                         "env": env,
                         "prompt": prompt,
                         "settings": settings,
+                        "ctx_dir": ctx_dir,
+                        "staged_dir": staged_dir,
                         "ctx_files": ctx_files,
                         "ctx_text": ctx_text,
                         "skill_text": skill_text,
                         "staged_has_git": staged_has_git,
+                        "staged_has_env": staged_has_env,
+                        "staged_has_env_local": staged_has_env_local,
+                        "staged_has_operator": staged_has_operator,
+                        "staged_has_scratch": staged_has_scratch,
+                        "staged_has_env_example": staged_has_env_example,
                         "staged_has_escape": staged_has_escape,
                     }
                 )
@@ -558,6 +570,13 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             (pr_dir / "app.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
             (pr_dir / ".git").mkdir()
             (pr_dir / ".git/config").write_text("secret-token\n", encoding="utf-8")
+            (pr_dir / ".env").write_text("API_KEY=local-secret\n", encoding="utf-8")
+            (pr_dir / ".env.local").write_text("LOCAL_SECRET=1\n", encoding="utf-8")
+            (pr_dir / ".env.example").write_text("API_KEY=placeholder\n", encoding="utf-8")
+            (pr_dir / ".operator").mkdir()
+            (pr_dir / ".operator/setup.sh").write_text("echo secret\n", encoding="utf-8")
+            (pr_dir / ".scratch").mkdir()
+            (pr_dir / ".scratch/debug.log").write_text("token\n", encoding="utf-8")
             (pr_dir / "escape.link").symlink_to("/etc/passwd")
             (pr_dir / ".github/cross-review-prompt.md").write_text("UNTRUSTED PR PROMPT\n", encoding="utf-8")
             (pr_dir / ".github/cross-review.json").write_text(
@@ -599,6 +618,11 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         self.assertIn("cross-review-empty-", Path(agy_call["cwd"]).name)
         self.assertEqual(agy_call["cwd_entries"], [])
         self.assertFalse(agy_call["staged_has_git"])
+        self.assertFalse(agy_call["staged_has_env"])
+        self.assertFalse(agy_call["staged_has_env_local"])
+        self.assertFalse(agy_call["staged_has_operator"])
+        self.assertFalse(agy_call["staged_has_scratch"])
+        self.assertTrue(agy_call["staged_has_env_example"])
         self.assertFalse(agy_call["staged_has_escape"])
         self.assertNotIn("GH_TOKEN", agy_call["env"])
         self.assertNotIn("GITHUB_TOKEN", agy_call["env"])
@@ -608,6 +632,13 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         self.assertEqual(args.count("--add-dir"), 2)
         self.assertNotIn("--mode", args)
         self.assertIn("--json-schema", args)
+        allow_list = agy_call["settings"]["permissions"]["allow"]
+        self.assertIn(f"read_file({agy_call['ctx_dir'].resolve()})", allow_list)
+        self.assertIn(f"read_file({agy_call['staged_dir'].resolve()})", allow_list)
+        self.assertNotIn("read_file(*)", allow_list)
+        for rule in allow_list:
+            self.assertTrue(rule.startswith("read_file(") and rule.endswith(")"), rule)
+            self.assertFalse(rule.endswith("/*)") or rule.endswith("/**)"), rule)
         deny_list = agy_call["settings"]["permissions"]["deny"]
         self.assertNotIn("read_file(*)", deny_list)
         for denied_pat in (
@@ -616,6 +647,7 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             "write_file(*)",
             "edit_file(*)",
             "read_url(*)",
+            "download_url(*)",
             "execute_url(*)",
             "browser(*)",
             "mcp(*)",
@@ -627,15 +659,171 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         self.assertIn("pr.diff", agy_call["ctx_files"])
         self.assertTrue(any(f.startswith("patches/") and f.endswith(".patch") for f in agy_call["ctx_files"]))
         self.assertIn("# Cross Review", agy_call["skill_text"])
+        self.assertIn("gitless", agy_call["skill_text"])
         self.assertIn("TRUSTED BASE PROMPT", agy_call["prompt"])
         self.assertIn("TRUSTED BASE PROMPT", agy_call["ctx_text"])
         self.assertNotIn("UNTRUSTED PR PROMPT", agy_call["prompt"])
         self.assertNotIn("UNTRUSTED PR PROMPT", agy_call["ctx_text"])
+        self.assertIn("gitless", agy_call["prompt"])
+        self.assertIn("`.git/`", agy_call["prompt"])
         self.assertIn("write no plan or execution outline", agy_call["prompt"])
         self.assertIn("docs/exact.md", agy_call["prompt"])
         [(post_path, review)] = state["posts"]
         self.assertEqual(post_path, "repos/acme/demo/pulls/7/reviews")
         self.assertEqual(review["comments"][0]["line"], 2)
+
+    def test_agy_readonly_settings_scopes_read_file_allow_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ctx_dir = root / "ctx"
+            real_chk = root / "real-checkout"
+            ctx_dir.mkdir()
+            real_chk.mkdir()
+            link_chk = root / "link-checkout"
+            link_chk.symlink_to(real_chk)
+            root_link = root / "link-root"
+            root_link.symlink_to(Path("/"))
+
+            # Standard checkout + ctx_dir -> exact bare directory allow rules + full deny list
+            settings = cr._agy_readonly_settings(real_chk, ctx_dir)
+            self.assertEqual(
+                settings["permissions"]["allow"],
+                [f"read_file({ctx_dir})", f"read_file({real_chk})"],
+            )
+            self.assertEqual(
+                settings["permissions"]["deny"],
+                cr.AGY_READONLY_SETTINGS["permissions"]["deny"],
+            )
+            self.assertIn("download_url(*)", settings["permissions"]["deny"])
+            self.assertIn("download_url(*)", cr.AGY_REMEDIATE_SETTINGS["permissions"]["deny"])
+            self.assertIn("download_url(*)", cr.AGY_ZERO_TOOL_SETTINGS["permissions"]["deny"])
+
+            # Symlinked directory emits both abspath and resolved path, deduplicated
+            sym_settings = cr._agy_readonly_settings(link_chk, ctx_dir)
+            self.assertIn(f"read_file({Path(os.path.abspath(link_chk))})", sym_settings["permissions"]["allow"])
+            self.assertIn(f"read_file({real_chk})", sym_settings["permissions"]["allow"])
+            self.assertEqual(len(sym_settings["permissions"]["allow"]), len(set(sym_settings["permissions"]["allow"])))
+
+            # checkout=None emits only ctx_dir
+            none_settings = cr._agy_readonly_settings(None, ctx_dir)
+            self.assertEqual(none_settings["permissions"]["allow"], [f"read_file({ctx_dir})"])
+
+            # Root path, symlink-to-root, and wildcard/delimiter paths are rejected fail-closed
+            unsafe_paths = [
+                Path("/"),
+                root_link,
+                root / "bad*glob",
+                root / "bad?glob",
+                root / "bad[0]",
+                root / "bad(paren)",
+                root / "bad\nline",
+            ]
+            for bad in unsafe_paths:
+                bad_settings = cr._agy_readonly_settings(bad, ctx_dir)
+                self.assertEqual(
+                    bad_settings["permissions"]["allow"],
+                    [f"read_file({ctx_dir})"],
+                    f"unsafe path {bad!r} must not appear in allow rules",
+                )
+
+            # ask_gemini with checkout=None wires scoped --settings with ctx_dir allow rule
+            captured: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                captured.append(cmd)
+                return json.dumps({"status": "SUCCESS", "structured_output": {"summary": "Clean.", "findings": []}})
+
+            pr = {"number": 9, "title": "Docs", "body": "Author-model: claude", "base": {"ref": "development"}, "head": {"sha": "9" * 40}}
+            with mock.patch.object(cr, "run", side_effect=fake_run):
+                parsed, _model = cr.ask_gemini(None, pr, "", [])
+            self.assertEqual(parsed["findings"], [])
+            [cmd] = captured
+            passed_settings = json.loads(cmd[cmd.index("--settings") + 1])
+            passed_add_dir = Path(cmd[cmd.index("--add-dir") + 1])
+            expected_allow = list(
+                dict.fromkeys(
+                    [
+                        f"read_file({Path(os.path.abspath(passed_add_dir))})",
+                        f"read_file({passed_add_dir.resolve()})",
+                    ]
+                )
+            )
+            self.assertEqual(passed_settings["permissions"]["allow"], expected_allow)
+            self.assertEqual(passed_settings["permissions"]["deny"], cr.AGY_READONLY_SETTINGS["permissions"]["deny"])
+
+    def test_stage_sanitized_checkout_exports_only_tracked_head_and_strips_untracked_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+
+            def git(cwd: Path, *args: str) -> None:
+                subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True)
+
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", "tester@example.com")
+            git(repo, "config", "user.name", "Tester")
+            git(repo, "config", "commit.gpgsign", "false")
+            (repo / ".gitattributes").write_text("app.py export-ignore\n", encoding="utf-8")
+            (repo / ".gitignore").write_text(".env\n.env.*\n!.env.example\n.operator/\n.scratch/\n", encoding="utf-8")
+            (repo / "app.py").write_text("committed = 1\n", encoding="utf-8")
+            (repo / ".env.example").write_text("KEY=example\n", encoding="utf-8")
+            (repo / "escape.link").symlink_to("/etc/passwd")
+            git(repo, "add", ".gitattributes", ".gitignore", "app.py", ".env.example", "escape.link")
+            git(repo, "commit", "-m", "init")
+
+            # Add gitignored/untracked secrets and uncommitted working-tree edits
+            (repo / ".env").write_text("SECRET=should-never-stage\n", encoding="utf-8")
+            (repo / ".env.local").write_text("LOCAL_SECRET=1\n", encoding="utf-8")
+            (repo / ".operator").mkdir()
+            (repo / ".operator/setup.sh").write_text("echo private\n", encoding="utf-8")
+            (repo / ".scratch").mkdir()
+            (repo / ".scratch/trace.log").write_text("bearer xyz\n", encoding="utf-8")
+            (repo / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+            (repo / "app.py").write_text("dirty = 999\n", encoding="utf-8")
+            index_before = (repo / ".git/index").read_bytes()
+
+            staged_repo = root / "staged-repo"
+            cr._stage_sanitized_checkout(repo, staged_repo)
+            self.assertEqual((repo / ".git/index").read_bytes(), index_before)
+            self.assertEqual((staged_repo / "app.py").read_text(encoding="utf-8"), "committed = 1\n")
+            self.assertTrue((staged_repo / ".env.example").is_file())
+            for forbidden in (".git", ".env", ".env.local", ".operator", ".scratch", "untracked.txt", "escape.link"):
+                p = staged_repo / forbidden
+                self.assertFalse(p.exists() or p.is_symlink(), f"{forbidden} must not be staged")
+
+            # Git worktree (.git is a gitfile) must follow the same tracked-HEAD path
+            wt = root / "wt"
+            git(repo, "worktree", "add", "--detach", str(wt), "HEAD")
+            (wt / ".env").write_text("WT_SECRET=1\n", encoding="utf-8")
+            staged_wt = root / "staged-wt"
+            cr._stage_sanitized_checkout(wt, staged_wt)
+            self.assertEqual((staged_wt / "app.py").read_text(encoding="utf-8"), "committed = 1\n")
+            self.assertFalse((staged_wt / ".git").exists())
+            self.assertFalse((staged_wt / ".env").exists())
+            self.assertFalse((staged_wt / "escape.link").exists() or (staged_wt / "escape.link").is_symlink())
+
+            # Non-git plain directory fallback still strips secret/scratch files and escaping symlinks
+            plain = root / "plain"
+            plain.mkdir()
+            (plain / "app.py").write_text("plain = 1\n", encoding="utf-8")
+            (plain / ".env.example").write_text("KEY=example\n", encoding="utf-8")
+            (plain / ".env").write_text("PLAIN_SECRET=1\n", encoding="utf-8")
+            (plain / ".env.production").write_text("PROD_SECRET=1\n", encoding="utf-8")
+            (plain / ".envrc").write_text("export TOKEN=1\n", encoding="utf-8")
+            (plain / ".npmrc").write_text("//registry/:_authToken=1\n", encoding="utf-8")
+            (plain / ".operator").mkdir()
+            (plain / ".operator/op.sh").write_text("secret\n", encoding="utf-8")
+            (plain / ".scratch").mkdir()
+            (plain / ".scratch/tmp.log").write_text("secret\n", encoding="utf-8")
+            (plain / "escape.link").symlink_to("/etc/passwd")
+            staged_plain = root / "staged-plain"
+            cr._stage_sanitized_checkout(plain, staged_plain)
+            self.assertEqual((staged_plain / "app.py").read_text(encoding="utf-8"), "plain = 1\n")
+            self.assertTrue((staged_plain / ".env.example").is_file())
+            for forbidden in (".env", ".env.production", ".envrc", ".npmrc", ".operator", ".scratch", "escape.link"):
+                p = staged_plain / forbidden
+                self.assertFalse(p.exists() or p.is_symlink(), f"{forbidden} must not be staged")
 
     def test_ephemeral_readonly_checkout_handles_oversized_diffs_lockfiles_and_symlinks(self) -> None:
         gemini_pr = {
