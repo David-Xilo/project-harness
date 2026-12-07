@@ -346,8 +346,11 @@ class StateStore:
                     str(r["repo"]),
                     str(r["fingerprint"] or ""),
                     str(r["phase"] or "dirty"),
+                    str(r["pending_checks_json"] or "[]"),
                 )
-                for r in self._conn.execute("SELECT repo, pr_number, fingerprint, phase FROM prs").fetchall()
+                for r in self._conn.execute(
+                    "SELECT repo, pr_number, fingerprint, phase, pending_checks_json FROM prs"
+                ).fetchall()
             }
 
             for sp in swept_prs:
@@ -393,7 +396,7 @@ class StateStore:
                     dirty_cnt += 1
                     continue
 
-                stored_repo, old_fp, old_phase = prev
+                stored_repo, old_fp, old_phase, old_pending_json = prev
                 if old_phase in ACTIVE_PHASES:
                     # Preserve active worker phase; clear fingerprint if GitHub mutated while running
                     # so post-finish reconciliation is guaranteed.
@@ -427,7 +430,10 @@ class StateStore:
                     unchanged_cnt += 1
                     continue
 
-                if fp == old_fp and old_phase != "dirty":
+                # Force re-reconciliation while external checks are pending, even if the coarse
+                # rollup state (e.g. FAILURE from another job) did not change when CodeQL finished.
+                waiting_on_pending_ci = old_phase == "waiting" and old_pending_json != "[]"
+                if fp == old_fp and old_phase != "dirty" and not waiting_on_pending_ci:
                     self._conn.execute(
                         "UPDATE prs SET last_seen_at = ? WHERE repo = ? AND pr_number = ?",
                         (now_ts, stored_repo, sp.pr_number),
@@ -470,7 +476,7 @@ class StateStore:
                 )
                 dirty_cnt += 1
 
-            for (rkey, num), (stored_repo, _fp, old_phase) in existing_rows.items():
+            for (rkey, num), (stored_repo, _fp, old_phase, _pending) in existing_rows.items():
                 if old_phase in ACTIVE_PHASES:
                     continue
                 is_deconfigured = cfg_lc is not None and rkey not in cfg_lc

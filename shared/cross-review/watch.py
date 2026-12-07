@@ -353,8 +353,8 @@ def _pr_selection_fields(*, include_reviews: bool) -> str:
     return (
         "number title url updatedAt isDraft baseRefName headRefOid body "
         "author { login } "
-        "labels(first: 15) { nodes { name } } "
-        "reviewThreads(first: 30) { totalCount nodes { isResolved } } "
+        "labels(first: 50) { nodes { name } } "
+        "reviewThreads(first: 50) { totalCount pageInfo { hasNextPage endCursor } nodes { isResolved } } "
         f"{extra}"
         "commits(last: 1) { nodes { commit { oid "
         f"status {{ context(name: {json.dumps(cr.THREAD_STATUS_CONTEXT)}) {{ state description }} }} "
@@ -400,6 +400,29 @@ def _graphql_raw(query: str) -> dict[str, Any]:
     return parsed
 
 
+def _paginate_pr_unresolved_threads(repo_slug: str, pr_number: int, cursor: str) -> int:
+    """Count remaining unresolved review threads beyond the initial sweep page (`reviewThreads(first: 50)`)."""
+    owner, name = repo_slug.split("/", 1)
+    extra_unresolved = 0
+    cur: str | None = cursor
+    while cur:
+        q = (
+            f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ "
+            f"pullRequest(number: {int(pr_number)}) {{ "
+            f"reviewThreads(first: 100, after: {json.dumps(cur)}) {{ "
+            "pageInfo { hasNextPage endCursor } nodes { isResolved } } } } }"
+        )
+        resp = _graphql_raw(q)
+        pr_obj = ((resp.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+        rt_conn = pr_obj.get("reviewThreads") or {}
+        for t in rt_conn.get("nodes") or []:
+            if isinstance(t, dict) and not t.get("isResolved"):
+                extra_unresolved += 1
+        pinfo = rt_conn.get("pageInfo") or {}
+        cur = str(pinfo.get("endCursor") or "") if pinfo.get("hasNextPage") else None
+    return extra_unresolved
+
+
 def _parse_swept_pr_node(
     repo_slug: str,
     node: dict[str, Any],
@@ -429,6 +452,9 @@ def _parse_swept_pr_node(
     rt_obj = node.get("reviewThreads") or {}
     t_nodes = rt_obj.get("nodes") or []
     unresolved = sum(1 for t in t_nodes if isinstance(t, dict) and not t.get("isResolved"))
+    rt_pinfo = rt_obj.get("pageInfo") or {}
+    if rt_pinfo.get("hasNextPage") and rt_pinfo.get("endCursor"):
+        unresolved += _paginate_pr_unresolved_threads(repo_slug, number, str(rt_pinfo["endCursor"]))
     tc_raw = rt_obj.get("totalCount")
     total_threads = int(tc_raw) if isinstance(tc_raw, int) and not isinstance(tc_raw, bool) else len(t_nodes)
 
@@ -578,15 +604,21 @@ def sweep_open_prs(
                 continue
             pr_conn = repo_obj.get("pullRequests") or {}
             repo_ok = True
-            for node in pr_conn.get("nodes") or []:
-                sp, trp = _parse_swept_pr_node(
-                    target.repo, node, expected_owner=cfg.owner, include_reviews=include_reviews
-                )
-                if sp is not None:
-                    all_prs.append(sp)
-                    trusted_map[(sp.repo.lower(), sp.pr_number)] = trp
+            try:
+                for node in pr_conn.get("nodes") or []:
+                    sp, trp = _parse_swept_pr_node(
+                        target.repo, node, expected_owner=cfg.owner, include_reviews=include_reviews
+                    )
+                    if sp is not None:
+                        all_prs.append(sp)
+                        trusted_map[(sp.repo.lower(), sp.pr_number)] = trp
+            except SweepError as exc:
+                if exc.rate_limited:
+                    raise
+                failed[target.repo] = str(exc)
+                repo_ok = False
             pinfo = pr_conn.get("pageInfo") or {}
-            if pinfo.get("hasNextPage") and pinfo.get("endCursor"):
+            if repo_ok and pinfo.get("hasNextPage") and pinfo.get("endCursor"):
                 try:
                     more_prs, more_trp, more_rl = _paginate_repo_open_prs(
                         target,
@@ -1443,6 +1475,25 @@ def _execute_remediate_item(
                 if outcome.status == "interrupted":
                     need_status_recovery = True
                     log(f"{target.repo}#{pr_num}: remediation interrupted by shutdown after {elapsed}s")
+                elif outcome.status == "error":
+                    need_status_recovery = True
+                    log(
+                        f"{target.repo}#{pr_num}: remediation transient error via {item.provider} "
+                        f"in {elapsed}s ({outcome.detail})",
+                        err=True,
+                    )
+                    return (
+                        {
+                            "repo": target.repo,
+                            "pr": pr_num,
+                            "stage": "remediate",
+                            "status": "error",
+                            "author": item.provider,
+                            "duration_s": elapsed,
+                            "detail": outcome.detail,
+                        },
+                        True,
+                    )
                 elif outcome.status in ("failed", "check_failed"):
                     need_status_recovery = True
                     log(

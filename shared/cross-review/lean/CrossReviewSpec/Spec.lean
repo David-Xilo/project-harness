@@ -18,6 +18,21 @@ def isPos : CountClass → Bool
 
 end CountClass
 
+/-- Abstract CodeQL / external CI security-check status (`pending` dominates `failing` so Stage-2
+    waits until CodeQL analysis finishes before spending its single remediation pass). -/
+inductive CodeqlStatus where
+  | clean
+  | pending
+  | failing
+  deriving DecidableEq, Repr, Inhabited
+
+namespace CodeqlStatus
+
+def ofFlags (pending failing : Bool) : CodeqlStatus :=
+  if pending then .pending else if failing then .failing else .clean
+
+end CodeqlStatus
+
 /-- Live daemon worker state for a pull request. -/
 inductive WorkerState where
   | idle
@@ -64,6 +79,7 @@ structure PrState where
   touchesProtected : Bool
   unresolvedThreads : CountClass
   unaddressedOffDiff : CountClass
+  codeql : CodeqlStatus
   trustedReviewPosted : Bool
   worker : WorkerState
   deriving DecidableEq, Repr, Inhabited
@@ -73,9 +89,9 @@ structure PrState where
 def ineligible (s : PrState) : Bool :=
   !s.isOpen || !s.sameRepoSafeHead || !s.baseMatches || s.isDraft || !s.hasAuthorModel
 
-/-- True when any unresolved inline review thread or unaddressed off-diff finding remains. -/
+/-- True when any unresolved inline thread, unaddressed off-diff finding, or failing CodeQL alert remains. -/
 def hasFindings (s : PrState) : Bool :=
-  s.unresolvedThreads.isPos || s.unaddressedOffDiff.isPos
+  s.unresolvedThreads.isPos || s.unaddressedOffDiff.isPos || s.codeql == .failing
 
 /-- Pure 2-stage planner (`crossreview.plan_pr_action`). -/
 def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : PlannedAction :=
@@ -84,8 +100,13 @@ def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : Pl
   else if !allowFailed && s.lblReviewFailed then
     .skip
   else if s.lblReviewed then
-    if remediateEnabled && s.trustedReviewPosted && !s.lblStage2Stop && hasFindings s then
-      if s.touchesProtected then .escalateProtected else .remediate
+    if remediateEnabled && s.trustedReviewPosted && !s.lblStage2Stop then
+      if s.codeql == .pending then
+        .skip
+      else if hasFindings s then
+        if s.touchesProtected then .escalateProtected else .remediate
+      else
+        .skip
     else
       .skip
   else if s.trustedReviewPosted then
@@ -93,10 +114,11 @@ def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : Pl
   else
     .review
 
-/-- Raw-`Nat` planner to prove quotient bisimulation over arbitrary counts. -/
+/-- Raw-`Nat` + raw-flag planner to prove quotient bisimulation over arbitrary counts and CodeQL flags. -/
 def planActionNat
     (isOpen isDraft sameRepoSafeHead baseMatches hasAuthorModel : Bool)
     (lblReviewed lblReviewFailed lblStage2Stop touchesProtected trustedReviewPosted : Bool)
+    (codeqlPending codeqlFailing : Bool)
     (unresolvedThreads unaddressedOffDiff : Nat)
     (allowFailed remediateEnabled : Bool) : PlannedAction :=
   if !isOpen || !sameRepoSafeHead || !baseMatches || isDraft || !hasAuthorModel then
@@ -104,8 +126,13 @@ def planActionNat
   else if !allowFailed && lblReviewFailed then
     .skip
   else if lblReviewed then
-    if remediateEnabled && trustedReviewPosted && !lblStage2Stop && (unresolvedThreads != 0 || unaddressedOffDiff != 0) then
-      if touchesProtected then .escalateProtected else .remediate
+    if remediateEnabled && trustedReviewPosted && !lblStage2Stop then
+      if codeqlPending then
+        .skip
+      else if unresolvedThreads != 0 || unaddressedOffDiff != 0 || codeqlFailing then
+        if touchesProtected then .escalateProtected else .remediate
+      else
+        .skip
     else
       .skip
   else if trustedReviewPosted then
@@ -172,6 +199,7 @@ def hubMergeAllowed (s : PrState) (allowUnreviewed : Bool) : Bool :=
   && !s.unresolvedThreads.isPos
   && !s.unaddressedOffDiff.isPos
   && !s.lblReviewFailed
+  && s.codeql == .clean
   && (allowUnreviewed || !s.hasAuthorModel || (s.lblReviewed && s.trustedReviewPosted))
 
 /-- Monotone potential function bounded in `{0, 1, 2}` measuring remaining autonomous work. -/
@@ -180,7 +208,7 @@ def potential (s : PrState) (remediateEnabled : Bool) : Nat :=
     0
   else if !s.lblReviewed then
     if remediateEnabled then 2 else 1
-  else if remediateEnabled && s.trustedReviewPosted && !s.lblStage2Stop && hasFindings s then
+  else if remediateEnabled && s.trustedReviewPosted && !s.lblStage2Stop && s.codeql != .pending && hasFindings s then
     1
   else
     0

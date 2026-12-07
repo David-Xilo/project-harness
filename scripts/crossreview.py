@@ -535,7 +535,11 @@ query($owner: String!, $name: String!, $number: Int!, $statusContext: String!, $
                     databaseId
                     detailsUrl
                     checkSuite {
+                      id
                       app { slug }
+                      workflowRun {
+                        workflow { name }
+                      }
                     }
                   }
                   ... on StatusContext {
@@ -621,6 +625,10 @@ class ReviewError(Exception):
     def __init__(self, public: str, detail: str = ""):
         super().__init__(public)
         self.detail = detail
+
+
+class TransientApiError(RuntimeError):
+    """Retryable GitHub API / network error that must not poison permanent stop labels."""
 
 
 class LockBusyError(Exception):
@@ -766,6 +774,7 @@ class CheckRunSummary:
     status: str
     conclusion: str = ""
     app_slug: str = ""
+    workflow_name: str = ""
     database_id: int = 0
     details_url: str = ""
     kind: str = "check_run"
@@ -798,9 +807,12 @@ def _is_codeql_pending_check(check: CheckRunSummary) -> bool:
         return False
     app_lc = check.app_slug.lower()
     name_lc = check.name.lower()
+    wf_lc = check.workflow_name.lower()
     if app_lc in CODEQL_APP_SLUGS:
         return True
-    return app_lc == "github-actions" and ("codeql" in name_lc or check.name.startswith("Analyze ("))
+    return app_lc == "github-actions" and (
+        "codeql" in wf_lc or "codeql" in name_lc or check.name.startswith("Analyze (")
+    )
 
 
 @dataclass(frozen=True)
@@ -3643,7 +3655,7 @@ def _parse_status_check_rollup(
     rollup_state = str(rollup.get("state") or "").upper()
     raw_nodes = ((rollup.get("contexts") or {}).get("nodes")) or []
 
-    latest_runs: dict[tuple[str, str], CheckRunSummary] = {}
+    latest_runs: dict[tuple[str, str, str], CheckRunSummary] = {}
     status_ctxs: dict[str, CheckRunSummary] = {}
     for node in raw_nodes:
         if not isinstance(node, dict):
@@ -3657,18 +3669,26 @@ def _parse_status_check_rollup(
             conclusion = str(node.get("conclusion") or "").upper()
             db_id_raw = node.get("databaseId")
             db_id = int(db_id_raw) if isinstance(db_id_raw, int) and not isinstance(db_id_raw, bool) else 0
-            app_slug = str((((node.get("checkSuite") or {}).get("app")) or {}).get("slug") or "").strip()
+            suite = node.get("checkSuite") or {}
+            suite_id = str(suite.get("id") or "").strip()
+            app_slug = str(((suite.get("app")) or {}).get("slug") or "").strip()
+            wf_name = str((((suite.get("workflowRun") or {}).get("workflow")) or {}).get("name") or "").strip()
             details_url = str(node.get("detailsUrl") or "").strip()
             entry = CheckRunSummary(
                 name=cname,
                 status=status,
                 conclusion=conclusion,
                 app_slug=app_slug,
+                workflow_name=wf_name,
                 database_id=db_id,
                 details_url=details_url,
                 kind="check_run",
             )
-            key = (app_slug.lower(), cname.lower())
+            app_lc = app_slug.lower()
+            # Scope GitHub Actions dedupe by workflow identity (or suite ID fallback) so jobs with the
+            # same name in distinct workflows (e.g. `build` in CI vs Release) never mask each other.
+            scope = (wf_name.lower() or suite_id) if app_lc == "github-actions" else wf_name.lower()
+            key = (app_lc, scope, cname.lower())
             prev = latest_runs.get(key)
             if prev is None or entry.database_id >= prev.database_id:
                 latest_runs[key] = entry
@@ -3711,10 +3731,14 @@ def fetch_codeql_annotations(
         try:
             raw = gh(f"repos/{repo_slug}/check-runs/{check.database_id}/annotations?per_page=50")
             parsed = json.loads(raw)
-        except Exception:  # noqa: BLE001
-            continue
+        except (subprocess.CalledProcessError, OSError, json.JSONDecodeError) as exc:
+            raise TransientApiError(
+                f"failed to fetch CodeQL annotations for check run {check.database_id}: {exc}"
+            ) from None
         if not isinstance(parsed, list):
-            continue
+            raise TransientApiError(
+                f"unexpected CodeQL annotations payload for check run {check.database_id}"
+            )
         for item in parsed:
             if not isinstance(item, dict):
                 continue
@@ -5264,6 +5288,9 @@ def remediate_pr(
     except LockBusyError as e:
         print(f"#{number}: {e}", file=sys.stderr)
         return RemediationOutcome(status="skipped", author=active_author, detail=str(e))
+    except TransientApiError as e:
+        print(f"#{number}: transient API error during remediation ({e}); leaving labels untouched", file=sys.stderr)
+        return RemediationOutcome(status="error", author=active_author, detail=str(e))
     except ShutdownInterruptedError as e:
         print(f"#{number}: remediation interrupted ({e}); leaving labels untouched", file=sys.stderr)
         return RemediationOutcome(status="interrupted", author=active_author, detail=str(e))

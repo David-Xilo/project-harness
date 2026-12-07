@@ -310,9 +310,19 @@ if [[ -n "$off_diff_or_gate_failure" ]]; then
 fi
 
 # Reject PRs with failing or pending external checks (CodeQL, CI workflows, status contexts) in statusCheckRollup.
+# Deduplicate superseded re-runs on the same head commit by (workflowName, name) for CheckRuns and context for StatusContexts.
 external_ci_failure="$(printf '%s' "$payload" | jq -r '
-  def ext_checks:
+  def ext_raw:
     [(.statusCheckRollup // [])[] | select((.context // "") != "cross-review/threads")];
+  def latest_check_runs:
+    [ext_raw[] | select((.context // "") == "")]
+    | group_by([(.workflowName // "" | ascii_downcase), (.name // "" | ascii_downcase)])
+    | map(max_by([(.startedAt // ""), (.completedAt // "")]));
+  def latest_status_contexts:
+    [ext_raw[] | select((.context // "") != "")]
+    | group_by(.context | ascii_downcase)
+    | map(max_by(.startedAt // ""));
+  def ext_checks: latest_check_runs + latest_status_contexts;
   def is_pending:
     if (.context // "") != "" then
       ((.state // "" | ascii_upcase) | (. == "PENDING" or . == "EXPECTED"))
@@ -325,7 +335,12 @@ external_ci_failure="$(printf '%s' "$payload" | jq -r '
     else
       ((.conclusion // "" | ascii_upcase) | (. == "FAILURE" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE" or . == "CANCELLED"))
     end;
-  def chk_name: (.name // .context // "check");
+  def chk_name:
+    if ((.workflowName // "") != "" and (.name // "") != "") then
+      "\(.workflowName) / \(.name)"
+    else
+      (.name // .context // "check")
+    end;
   (ext_checks | map(select(is_failing) | chk_name) | unique) as $fail |
   (ext_checks | map(select((is_failing | not) and is_pending) | chk_name) | unique) as $pend |
   [

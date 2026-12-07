@@ -643,6 +643,59 @@ class TestHubMergeGate(unittest.TestCase):
         self.assertIn("PR has failing check(s): ci/unit", r_ctx.stdout)
         self.assertIn("PR has pending check(s): deploy/preview", r_ctx.stdout)
 
+        # Superseded failed/cancelled CheckRun re-run to SUCCESS on the same (workflowName, name) PASSES
+        rerun_ok = self._valid_payload()
+        rerun_ok["statusCheckRollup"] = [
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "build",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-12-07T10:00:00Z",
+                "completedAt": "2026-12-07T10:01:00Z",
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "build",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-07T10:05:00Z",
+                "completedAt": "2026-12-07T10:06:00Z",
+            },
+            {"__typename": "StatusContext", "context": "cross-review/threads", "state": "SUCCESS"},
+        ]
+        r_rerun = self._run_gate(rerun_ok, ["--skip-git"])
+        self.assertEqual(r_rerun.returncode, 0, r_rerun.stdout + r_rerun.stderr)
+
+        # Same job name `build` failing in workflow `CI` is NOT masked by `build` succeeding in workflow `Release`
+        distinct_wf = self._valid_payload()
+        distinct_wf["statusCheckRollup"] = [
+            {
+                "__typename": "CheckRun",
+                "workflowName": "CI",
+                "name": "build",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-12-07T10:00:00Z",
+                "completedAt": "2026-12-07T10:01:00Z",
+            },
+            {
+                "__typename": "CheckRun",
+                "workflowName": "Release",
+                "name": "build",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-07T10:05:00Z",
+                "completedAt": "2026-12-07T10:06:00Z",
+            },
+            {"__typename": "StatusContext", "context": "cross-review/threads", "state": "SUCCESS"},
+        ]
+        r_dwf = self._run_gate(distinct_wf, ["--skip-git"])
+        self.assertEqual(r_dwf.returncode, 1, r_dwf.stdout + r_dwf.stderr)
+        self.assertIn("PR has failing check(s): CI / build", r_dwf.stdout)
+
     def test_git_worktree_ancestry_and_dirty_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)

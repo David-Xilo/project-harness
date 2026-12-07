@@ -2636,14 +2636,18 @@ class Stage2RemediationTests(unittest.TestCase):
                                 "state": "FAILURE",
                                 "contexts": {
                                     "nodes": [
-                                        # Older failed CI run superseded by newer successful run (higher databaseId)
+                                        # Older failed CI run superseded by newer successful run in SAME workflow
                                         {
                                             "__typename": "CheckRun",
                                             "name": "CI / test",
                                             "status": "COMPLETED",
                                             "conclusion": "FAILURE",
                                             "databaseId": 100,
-                                            "checkSuite": {"app": {"slug": "github-actions"}},
+                                            "checkSuite": {
+                                                "id": "CS_1",
+                                                "app": {"slug": "github-actions"},
+                                                "workflowRun": {"workflow": {"name": "CI"}},
+                                            },
                                         },
                                         {
                                             "__typename": "CheckRun",
@@ -2651,7 +2655,36 @@ class Stage2RemediationTests(unittest.TestCase):
                                             "status": "COMPLETED",
                                             "conclusion": "SUCCESS",
                                             "databaseId": 101,
-                                            "checkSuite": {"app": {"slug": "github-actions"}},
+                                            "checkSuite": {
+                                                "id": "CS_2",
+                                                "app": {"slug": "github-actions"},
+                                                "workflowRun": {"workflow": {"name": "CI"}},
+                                            },
+                                        },
+                                        # Same job name `build` in TWO distinct workflows MUST NOT mask failure!
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "build",
+                                            "status": "COMPLETED",
+                                            "conclusion": "FAILURE",
+                                            "databaseId": 110,
+                                            "checkSuite": {
+                                                "id": "CS_3",
+                                                "app": {"slug": "github-actions"},
+                                                "workflowRun": {"workflow": {"name": "CI"}},
+                                            },
+                                        },
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "build",
+                                            "status": "COMPLETED",
+                                            "conclusion": "SUCCESS",
+                                            "databaseId": 111,
+                                            "checkSuite": {
+                                                "id": "CS_4",
+                                                "app": {"slug": "github-actions"},
+                                                "workflowRun": {"workflow": {"name": "Release"}},
+                                            },
                                         },
                                         # Spoofed third-party check named "CodeQL" must NOT be trusted for CodeQL remediation
                                         {
@@ -2688,7 +2721,7 @@ class Stage2RemediationTests(unittest.TestCase):
         }
         snap = cr.parse_pr_snapshot_node("alice/demo", pr_node, expected_owner="alice")
         self.assertEqual(snap.ci_rollup_state, "FAILURE")
-        self.assertEqual([c.name for c in snap.failing_checks], ["CodeQL", "CodeQL"])
+        self.assertEqual([c.name for c in snap.failing_checks], ["build", "CodeQL", "CodeQL"])
         self.assertEqual([c.database_id for c in snap.failing_codeql_checks], [300])
         self.assertEqual(snap.pending_checks, ())
 
@@ -2976,17 +3009,81 @@ class Stage2RemediationTests(unittest.TestCase):
                 self.assertIn("CI failing: CI / pytest", rec_m.reason)
                 self.assertEqual(rec_m.failing_checks, ("CI / pytest",))
 
-                # Pending external CI keeps `has_active_or_queued()` True (stays on 20s active cadence until CI settles)
+                # Pending external CI keeps `has_active_or_queued()` True AND forces `dirty` on next sweep
+                # even if coarse scalar `rollup_state` stays unchanged (e.g. FAILURE from another job)!
                 migrated_store.set_reconciled(
                     "alice/demo",
                     99,
                     phase="waiting",
                     reason="CI pending: Analyze (python)",
                     review_posted=True,
-                    failing_checks=(),
+                    failing_checks=("CI / pytest",),
                     pending_checks=("Analyze (python)",),
                 )
                 self.assertTrue(migrated_store.has_active_or_queued(allowed_repos={"alice/demo"}))
+                d_pend, _u_pend, _p_pend = migrated_store.apply_sweep(
+                    [sp_fail_ci],
+                    succeeded_repos={"alice/demo"},
+                    remediate_by_repo={"alice/demo": False},
+                    base_by_repo={"alice/demo": "development"},
+                    configured_repos={"alice/demo"},
+                )
+                self.assertEqual(d_pend, 1)
+                self.assertEqual(len(migrated_store.list_dirty()), 1)
+
+            # 4. Transient API error in fetch_codeql_annotations must NOT poison cross-remediation-failed!
+            err_502 = subprocess.CalledProcessError(1, ["gh", "api"], stderr="HTTP 502 Bad Gateway")
+            with mock.patch.object(cr, "gh", side_effect=err_502):
+                with self.assertRaises(cr.TransientApiError):
+                    cr.fetch_codeql_annotations("alice/demo", snap_codeql.failing_codeql_checks)
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", side_effect=cr.TransientApiError("502 on annotations")),
+                mock.patch.object(cr, "apply_stage2_stop_label", side_effect=AssertionError("must not poison stop label")),
+                mock.patch.object(cr, "_post_remediation_escalation", side_effect=AssertionError("must not escalate")),
+            ):
+                out_transient = cr.remediate_pr(99, pol_git, local_repo=local_repo, work_dir=tmp_path / "work3")
+            self.assertEqual(out_transient.status, "error")
+
+            # 5. Sweep reviewThreads pagination when hasNextPage=True matches full unresolved count
+            page2_resp = {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [{"isResolved": False}, {"isResolved": True}],
+                            }
+                        }
+                    }
+                }
+            }
+            swept_node = {
+                "number": 55,
+                "title": "big review PR",
+                "url": "https://github.com/alice/demo/pull/55",
+                "updatedAt": "2026-12-07T10:00:00Z",
+                "isDraft": False,
+                "baseRefName": "development",
+                "headRefOid": head_sha,
+                "body": "Author-model: gemini\n",
+                "author": {"login": "alice"},
+                "labels": {"nodes": []},
+                "reviewThreads": {
+                    "totalCount": 52,
+                    "pageInfo": {"hasNextPage": True, "endCursor": "CUR_50"},
+                    "nodes": [{"isResolved": False}, {"isResolved": True}],
+                },
+                "commits": {"nodes": []},
+            }
+            with mock.patch.object(watch_mod, "_graphql_raw", return_value=page2_resp):
+                sp_pag, _ = watch_mod._parse_swept_pr_node(
+                    "alice/demo", swept_node, expected_owner="alice", include_reviews=False
+                )
+            self.assertIsNotNone(sp_pag)
+            assert sp_pag is not None
+            self.assertEqual(sp_pag.unresolved_threads, 2)
+            self.assertEqual(sp_pag.total_review_threads, 52)
 
 
 if __name__ == "__main__":

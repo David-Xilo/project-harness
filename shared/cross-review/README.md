@@ -3,7 +3,7 @@
 Read-only cross-model pull request review plus optional bounded Stage-2 author remediation
 in Python 3 (plus optional GitHub Actions) so every ready pull request gets one thorough
 review from the paired model family and optional single-pass author pickup before merging,
-backed by an exhaustive Lean 4 formal proof over all 12,288 protocol states.
+backed by an exhaustive Lean 4 formal proof over all 36,864 protocol states.
 
 ## Lifecycle and bounded 2-stage state machine
 
@@ -151,7 +151,7 @@ grants write permission to post reviews, and runs `crossreview.py verify-review`
   protected-path non-remediation, in-flight mutual exclusion, `SIGTERM` non-poisoning and
   exact dispatch recovery, `potential <= 2` bounded 2-stage termination, zero-finding and
   post-remediation green liveness, merge-gate safety, resolution liveness, and hub-merge
-  soundness. [ExportVectors.lean](lean/ExportVectors.lean) exports all **12,288** states of
+  soundness. [ExportVectors.lean](lean/ExportVectors.lean) exports all **36,864** states of
   `PrState` (100% of the finite state space), verified state-by-state against
   `crossreview.py`, `watch.py`, and `shared/hub-merge-gate.sh` in
   `tests/test_formal_conformance.py`.
