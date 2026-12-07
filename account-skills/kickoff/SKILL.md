@@ -42,7 +42,8 @@ application/vnd.github.raw'` for a module that is not cloned here. The file on d
 older: a root pins each module to a past commit, and a checkout trails its remote. Then
 the state of the work, in the root and in each module repository a candidate lives in:
 `git status --short`, `gh pr list --state open --json number,title,headRefName,isDraft,body,labels`,
-`git worktree list`, branches ahead of the base branch, and any sessions or subagents
+`git worktree list` (noting already-merged worktrees with no commits ahead of base that are
+held dirty only by untracked scratch or local test files so they can be cleaned), branches ahead of the base branch, and any sessions or subagents
 already running if your harness exposes a session/subagent list (otherwise skip that
 check and say so). A row that already has a PR, a worktree or a running session is in
 flight, not a candidate; also read each open PR body's `Locks:` line so no new stream
@@ -97,7 +98,11 @@ conversation: the plan row ID and file (the row is the source of truth; the brie
 points), goal, do, out of scope, done when (the project's own check, copied, never
 paraphrased; for a unit that creates the check, the check it must leave behind), the
 paths it owns and the streams running alongside, where it stops for the operator, the git
-rule, and these lines: "Commit (with no `Co-Authored-By:` or session attribution trailers)
+rule, and these lines: "Work strictly inside your worktree (`pwd`) and pass worktree paths
+to file-edit tools, never main-checkout absolute paths. Iterate with targeted checks or
+tests while editing, and run the full check command (and any shared-lock gate) once before
+opening or updating the PR. Remove any untracked scratch or local test config files you
+created before finishing so the worktree stays clean. Commit (with no `Co-Authored-By:` or session attribution trailers)
 and push your own work without asking; run the project checks and pre-PR review; open the
 PR (with `Locks:` and, where cross-model review is configured, `Author-model: <family>` on
 its own line) or push, as the project's rules say; never merge. Where cross-model review is configured, wait for `cross-reviewed` (unless the brief tells
@@ -134,12 +139,14 @@ Start the streams the first way of these three that your harness has.
    with its brief plus two lines: the worktree it works in and never leaves, and that
    its last message is its report (the PR link, or the question it stopped on).
    Streams that work in the project's own folder run one after another, never side by
-   side. Where
+   side. In sandboxed harnesses, start from the super-project root rather than a nested
+   submodule so sibling paths and submodule git metadata stay writable. Where
    the project caps how many builds or checks run at once, or its check takes a port, a
-   database or most of the machine, each brief also says to run the check under one
+   database or most of the machine, each brief also says to run the final full check under one
    lock shared by every worktree of the repository: `flock "$(git rev-parse
    --git-common-dir)/check.lock" <check>` (without `flock`: `mkdir` that path, wait
-   while it exists, `rmdir` it after the check).
+   while it exists, `rmdir` it after the check), while avoiding launching sibling streams
+   that immediately block on the same lock during iteration.
 3. **Neither.** Print each brief in a code block and the commands to start it by hand,
    one block per stream, and stay up as the hub for what the operator reports back:
 
@@ -179,8 +186,10 @@ After the last start you are the hub; stay in this session. Keep a status table
   it; that merge is their read of the wave, so a root PR is never gated.
 - "conflicts": rebase that branch on the base, run the check, push.
 - "archive" or "clean": archive the sessions whose work landed, where the harness keeps
-  sessions; remove only worktrees with nothing uncommitted or unpushed, and say what
-  you kept.
+  sessions — if the session-archive tool is rejected once as unavailable or blocked by a
+  classifier, stop retrying it and list the finished sessions for the operator instead;
+  remove only worktrees with nothing uncommitted or unpushed (using `shared/worktree-clean.sh`
+  where available), and say what you kept.
 - After a context compaction, run this skill again; it rebuilds the state from git.
 
 ## Hub merge

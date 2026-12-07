@@ -1293,5 +1293,103 @@ class TestEvalHarnessOffline(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
+class TestWorktreeClean(unittest.TestCase):
+    script = str(ROOT / "shared/worktree-clean.sh")
+
+    def test_audit_and_apply_preserve_dirty_and_unmerged_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            repo = td / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "development")
+            (repo / "app.txt").write_text("base\n", encoding="utf-8")
+            git(repo, "add", "app.txt")
+            git(repo, "commit", "-m", "init")
+
+            # 1. Clean merged worktree -> SAFE
+            wt_clean = td / "wt-clean"
+            git(repo, "worktree", "add", "-b", "feat/clean", str(wt_clean), "development")
+
+            # 2. Dirty merged worktree -> KEEP
+            wt_dirty = td / "wt-dirty"
+            git(repo, "worktree", "add", "-b", "feat/dirty", str(wt_dirty), "development")
+            (wt_dirty / "untracked.tmp").write_text("scratch\n", encoding="utf-8")
+
+            # 3. Clean unmerged worktree (ahead=1) -> KEEP
+            wt_ahead = td / "wt-ahead"
+            git(repo, "worktree", "add", "-b", "feat/ahead", str(wt_ahead), "development")
+            (wt_ahead / "feature.txt").write_text("new\n", encoding="utf-8")
+            git(wt_ahead, "add", "feature.txt")
+            git(wt_ahead, "commit", "-m", "feat: unmerged work")
+
+            # 4. Zero-diff reverse-merge worktree -> SAFE
+            wt_revmerge = td / "wt-revmerge"
+            git(repo, "worktree", "add", "-b", "feat/revmerge", str(wt_revmerge), "development")
+            (repo / "app.txt").write_text("base2\n", encoding="utf-8")
+            git(repo, "add", "app.txt")
+            git(repo, "commit", "-m", "dev advance")
+            git(wt_revmerge, "merge", "--no-ff", "development", "-m", "merge dev into revmerge")
+
+            # 5. Unmerged commit + reverse-merge of development -> KEEP
+            wt_unmerged_rev = td / "wt-unmerged-rev"
+            git(repo, "worktree", "add", "-b", "feat/unmerged-rev", str(wt_unmerged_rev), "development~1")
+            (wt_unmerged_rev / "keepme.txt").write_text("important\n", encoding="utf-8")
+            git(wt_unmerged_rev, "add", "keepme.txt")
+            git(wt_unmerged_rev, "commit", "-m", "feat: keepme")
+            git(wt_unmerged_rev, "merge", "--no-ff", "development", "-m", "merge dev into unmerged")
+
+            # 6. Locked clean worktree -> KEEP
+            wt_locked = td / "wt-locked"
+            git(repo, "worktree", "add", "-b", "feat/locked", str(wt_locked), "development")
+            git(repo, "worktree", "lock", str(wt_locked))
+
+            # 7. Missing-dir prunable worktree -> SAFE
+            wt_missing = td / "wt-missing"
+            git(repo, "worktree", "add", "-b", "feat/missing", str(wt_missing), "development")
+            shutil.rmtree(wt_missing)
+
+            # Audit mode must not remove anything
+            r_audit = run(["bash", self.script, str(repo)])
+            self.assertEqual(r_audit.returncode, 0, r_audit.stdout + r_audit.stderr)
+            self.assertIn("audit    safe=2 missing=1 kept=4", r_audit.stdout)
+            self.assertTrue(wt_clean.is_dir())
+            self.assertTrue(wt_revmerge.is_dir())
+
+            # Running --apply from inside a clean linked worktree must NOT remove itself
+            r_self = run(["bash", self.script, "--apply", str(wt_clean)])
+            self.assertEqual(r_self.returncode, 0, r_self.stdout + r_self.stderr)
+            self.assertIn("(current worktree)", r_self.stdout)
+            self.assertTrue(wt_clean.is_dir())
+            self.assertFalse(wt_revmerge.exists())
+
+            # Apply mode from main checkout removes remaining SAFE worktree and preserves locked/dirty/unmerged
+            r_apply = run(["bash", self.script, "--apply", str(repo)])
+            self.assertEqual(r_apply.returncode, 0, r_apply.stdout + r_apply.stderr)
+            self.assertIn("done     removed=1 pruned_missing=0 kept=4", r_apply.stdout)
+            self.assertFalse(wt_clean.exists())
+            self.assertTrue(wt_locked.is_dir())
+            self.assertTrue(wt_dirty.is_dir())
+            self.assertTrue((wt_dirty / "untracked.tmp").is_file())
+            self.assertTrue(wt_ahead.is_dir())
+            self.assertTrue(wt_unmerged_rev.is_dir())
+            self.assertNotIn("wt-missing", git(repo, "worktree", "list"))
+
+    def test_rejects_bad_base_and_non_git_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            r_non = run(["bash", self.script, str(td)])
+            self.assertNotEqual(r_non.returncode, 0)
+
+            repo = td / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            (repo / "a.txt").write_text("x\n", encoding="utf-8")
+            git(repo, "add", "a.txt")
+            git(repo, "commit", "-m", "init")
+            r_bad_base = run(["bash", self.script, "--base", "does-not-exist", str(repo)])
+            self.assertNotEqual(r_bad_base.returncode, 0)
+            self.assertIn("base ref not found", r_bad_base.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
