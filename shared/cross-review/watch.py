@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
-"""Deployable cross-model PR review and bounded Stage-2 author remediation watcher.
+"""Deployable single-process cross-model PR review and Stage-2 remediation reconciler.
 
-Stage 1 discovers open ready pull requests across all configured repositories via one GitHub
-Search API query per poll pass (`-label:cross-reviewed -label:cross-review-failed`),
-prepares an ephemeral tokenless read-only shallow checkout at each PR's head SHA with
-per-file patch context and the portable `cross-review` skill, invokes the paired model
-family (`claude` <-> `gemini`) in read-only JSON-schema mode, posts and verifies inline
-review comments on GitHub before applying `cross-reviewed` (or `cross-review-failed`),
-and keeps `cross-review/threads` commit statuses synchronized across all open PRs.
-
-When `remediate: true` is enabled in config, Stage 2 discovers reviewed PRs with unresolved
-findings and no Stage-2 stop label (`cross-remediated` / `cross-remediation-failed`),
-escalates protected governance/CI/build paths immediately without calling an LLM, and runs
-at most `max_remediations` (default 1) fresh `Author-model` remediation session using the
-portable `address-review` skill, deterministic trusted checks, fast-forward push, inline
-replies, and thread resolution before stopping for the operator to merge.
+Uses ONE batched GraphQL sweep across configured repositories (zero REST `/search/issues`
+polling) backed by a lightweight stdlib SQLite WAL state cache (`state.db`):
+  1. Sweep all open ready PRs across configured repos in 1 batched GraphQL query (chunks of 25),
+     tracking `rateLimit` and backing off exponentially on 403/rate-limit/network errors.
+  2. Automatically prune merged/closed PRs from `state.db` (only for repos whose sweep succeeded)
+     and skip unchanged idle PRs with zero extra GitHub API calls.
+  3. Reconcile only new/changed (`dirty`) PRs via full trust-bounded `fetch_pr_snapshot`,
+     Lean-verified `plan_pr_action`, and inline `cross-review/threads` commit-status sync.
+  4. Dispatch from the `prs` table as a bounded priority queue (`escalate_protected` ->
+     Stage-1 `review` -> Stage-2 `remediate` across disjoint repos) using adaptive 20s active /
+     60s idle cadence.
 
 usage:
   python3 -I shared/cross-review/watch.py --config CONFIG.json [--once | --daemon | --status | --doctor]
-                                          [--interval 20] [--work-dir DIR] [--json] [--offline]
-                                          [--repo OWNER/REPO] [--dry-run]
-                                          [--ensure-labels] [--sync-thread-status]
+                                          [--interval 20] [--idle-interval 60] [--work-dir DIR]
+                                          [--json] [--live] [--offline] [--repo OWNER/REPO]
+                                          [--dry-run] [--ensure-labels] [--sync-thread-status]
 """
+
+from __future__ import annotations
 
 import argparse
 from collections import deque
@@ -33,22 +32,23 @@ import fcntl
 import importlib.util
 import json
 import os
+from pathlib import Path
+import random
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-import urllib.parse
-from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
 
 
-def _load_crossreview():
-    spec = importlib.util.spec_from_file_location("crossreview", HERE / "crossreview.py")
+def _load_sibling(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, HERE / filename)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
@@ -56,16 +56,33 @@ def _load_crossreview():
     return mod
 
 
-cr = _load_crossreview()
+cr = _load_sibling("crossreview", "crossreview.py")
+st = _load_sibling("crossreview_state", "state.py")
 
 DEFAULT_INTERVAL_S = 20
-DEFAULT_THREAD_SYNC_INTERVAL_S = 20
+DEFAULT_IDLE_INTERVAL_S = 60
 DEFAULT_MAX_REVIEWS_PER_TICK = 4
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_PER_PROVIDER = 2
 DEFAULT_MAX_REMEDIATIONS = 1
 DEFAULT_RETRY_COOLDOWN_S = 300
+LOW_QUOTA_THRESHOLD = 500
+LOW_QUOTA_MIN_INTERVAL_S = 120
+SWEEP_BATCH_SIZE = 25
+BACKOFF_STEPS_S = (30, 60, 120, 300)
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_RATE_LIMIT_ERR_RE = re.compile(
+    r"rate[ _-]?limit|secondary rate limit|abuse|HTTP 403|HTTP 429|HTTP 50[234]",
+    re.IGNORECASE,
+)
+
+
+class SweepError(RuntimeError):
+    """Raised when a batched GraphQL sweep fails or hits GitHub rate limiting."""
+
+    def __init__(self, message: str, *, rate_limited: bool = False) -> None:
+        super().__init__(message)
+        self.rate_limited = rate_limited
 
 
 @dataclass(frozen=True)
@@ -153,10 +170,20 @@ class FleetWorkItem:
     reason: str
     snapshot: cr.PrSnapshot | None = None
     sort_ts: str = ""
+    head_sha: str = ""
+
+
+@dataclass(frozen=True)
+class SweepResult:
+    prs: list[st.SweepPr]
+    succeeded_repos: set[str]
+    failed_repos: dict[str, str]
+    rate_limit: dict[str, Any]
+    trusted_reviews_by_pr: dict[tuple[str, int], bool] = field(default_factory=dict)
 
 
 def _now_iso() -> str:
-    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return st.now_iso()
 
 
 def log(msg: str, *, err: bool = False) -> None:
@@ -285,85 +312,6 @@ def load_watch_config(path: Path) -> WatchConfig:
     )
 
 
-def _slug_from_repository_url(url: str) -> str:
-    m = re.search(r"/repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$", (url or "").strip())
-    return m.group(1) if m else ""
-
-
-def _search_prs(
-    cfg: WatchConfig,
-    query_suffix: str,
-    *,
-    only_repo: str | None = None,
-    sort: str = "created",
-    order: str = "asc",
-) -> list[tuple[RepoTarget, int, str]]:
-    by_slug = cfg.by_slug()
-    if only_repo:
-        target = by_slug.get(only_repo.lower())
-        if target is None:
-            raise ValueError(f"--repo {only_repo!r} is not listed in config")
-        by_slug = {only_repo.lower(): target}
-        sub = f" {query_suffix}".rstrip()
-        query = f"is:pr is:open draft:false repo:{target.repo} author:{cfg.owner}{sub}"
-    else:
-        sub = f" {query_suffix}".rstrip()
-        query = f"is:pr is:open draft:false author:{cfg.owner}{sub}"
-
-    encoded = urllib.parse.quote(query, safe="")
-    raw = cr.gh(f"search/issues?q={encoded}&sort={sort}&order={order}&per_page=100")
-    data = json.loads(raw)
-    found: list[tuple[RepoTarget, int, str]] = []
-    for item in data.get("items") or []:
-        slug = _slug_from_repository_url(str(item.get("repository_url") or ""))
-        target = by_slug.get(slug.lower())
-        if target is None:
-            continue
-        number = item.get("number")
-        ts = str(item.get("created_at") or item.get("updated_at") or "")
-        if isinstance(number, int) and number > 0:
-            found.append((target, number, ts))
-    return found
-
-
-def discover_candidate_prs(
-    cfg: WatchConfig, *, only_repo: str | None = None
-) -> list[tuple[RepoTarget, int]]:
-    """Find open, non-draft, unreviewed PRs across configured repos in 1 Search query."""
-    items = _search_prs(
-        cfg,
-        f"-label:{cr.LABEL} -label:{cr.FAILED}",
-        only_repo=only_repo,
-        sort="created",
-        order="asc",
-    )
-    return [(t, num) for t, num, _ in items]
-
-
-def discover_reviewed_open_prs(
-    cfg: WatchConfig, *, only_repo: str | None = None
-) -> list[tuple[RepoTarget, int]]:
-    """Find open ready PRs across configured repos in 1 Search query (both pre-review and reviewed)."""
-    items = _search_prs(cfg, "", only_repo=only_repo, sort="updated", order="desc")
-    return [(t, num) for t, num, _ in items]
-
-
-def discover_remediation_candidates(
-    cfg: WatchConfig, *, only_repo: str | None = None
-) -> list[tuple[RepoTarget, int]]:
-    """Find reviewed open PRs without Stage-2 stop labels in 1 Search query when remediation is enabled."""
-    if not cfg.any_remediate_enabled():
-        return []
-    items = _search_prs(
-        cfg,
-        f"label:{cr.LABEL} -label:{cr.FAILED} -label:{cr.REMEDIATED} -label:{cr.REMEDIATION_FAILED}",
-        only_repo=only_repo,
-        sort="updated",
-        order="asc",
-    )
-    return [(t, num) for t, num, _ in items if cfg.is_remediate_enabled(t)]
-
-
 def discover_local_checkouts(local_roots: tuple[Path, ...]) -> dict[str, Path]:
     """Scan depth 0–2 under `local_roots` (including git submodules) mapping lowercased `owner/repo` -> Path."""
     found: dict[str, Path] = {}
@@ -391,6 +339,253 @@ def discover_local_checkouts(local_roots: tuple[Path, ...]) -> dict[str, Path]:
             if slug and slug.lower() not in found:
                 found[slug.lower()] = repo_dir
     return found
+
+
+def _pr_selection_fields(*, include_reviews: bool) -> str:
+    extra = ""
+    if include_reviews:
+        extra = (
+            " timelineItems(last: 20, itemTypes: [UNLABELED_EVENT]) { "
+            "nodes { ... on UnlabeledEvent { createdAt label { name } } } } "
+            "reviews(last: 20) { nodes { body state submittedAt author { login } } } "
+        )
+    return (
+        "number title url updatedAt isDraft baseRefName headRefOid body "
+        "author { login } "
+        "labels(first: 30) { nodes { name } } "
+        "reviewThreads(first: 100) { nodes { isResolved } } "
+        f"{extra}"
+        "commits(last: 1) { nodes { commit { oid status { "
+        f"context(name: {json.dumps(cr.THREAD_STATUS_CONTEXT)}) {{ state description }} "
+        "} } } }"
+    )
+
+
+def _graphql_raw(query: str) -> dict[str, Any]:
+    try:
+        raw = cr.gh("graphql", "-f", f"query={query}")
+    except subprocess.CalledProcessError as exc:
+        err_txt = (exc.stderr or exc.stdout or str(exc)).strip()
+        raise SweepError(err_txt[:300], rate_limited=bool(_RATE_LIMIT_ERR_RE.search(err_txt))) from None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SweepError(f"invalid GraphQL JSON response: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise SweepError("GraphQL response was not a JSON object")
+    errors = parsed.get("errors") or []
+    if errors:
+        err_str = json.dumps(errors)
+        if _RATE_LIMIT_ERR_RE.search(err_str) or not parsed.get("data"):
+            raise SweepError(f"GitHub GraphQL error: {err_str[:300]}", rate_limited=bool(_RATE_LIMIT_ERR_RE.search(err_str)))
+    return parsed
+
+
+def _parse_swept_pr_node(
+    repo_slug: str,
+    node: dict[str, Any],
+    *,
+    expected_owner: str,
+    include_reviews: bool,
+) -> tuple[st.SweepPr | None, bool]:
+    if not isinstance(node, dict):
+        return None, False
+    if bool(node.get("isDraft")):
+        return None, False
+    author_login = str(((node.get("author") or {}).get("login")) or "").strip()
+    if expected_owner and author_login.lower() != expected_owner.strip().lower():
+        return None, False
+    number = node.get("number")
+    if not isinstance(number, int) or number <= 0:
+        return None, False
+
+    head_sha = str(node.get("headRefOid") or "")
+    labels = tuple(
+        sorted(
+            str(lbl.get("name") or "")
+            for lbl in (((node.get("labels") or {}).get("nodes")) or [])
+            if isinstance(lbl, dict) and lbl.get("name")
+        )
+    )
+    t_nodes = ((node.get("reviewThreads") or {}).get("nodes")) or []
+    unresolved = sum(1 for t in t_nodes if isinstance(t, dict) and not t.get("isResolved"))
+
+    st_state, st_desc = "", ""
+    c_nodes = ((node.get("commits") or {}).get("nodes")) or []
+    if c_nodes:
+        commit = (c_nodes[0] or {}).get("commit") or {}
+        commit_oid = str(commit.get("oid") or "")
+        if not commit_oid or not head_sha or commit_oid == head_sha:
+            ctx = (commit.get("status") or {}).get("context")
+            if isinstance(ctx, dict) and ctx.get("state"):
+                st_state = str(ctx["state"]).lower()
+                st_desc = str(ctx.get("description") or "")
+
+    trusted_posted = False
+    if include_reviews:
+        unlabeled_evs = ((node.get("timelineItems") or {}).get("nodes")) or []
+        last_unlabeled = max(
+            (
+                str(ev.get("createdAt") or "")
+                for ev in unlabeled_evs
+                if isinstance(ev, dict) and ((ev.get("label") or {}).get("name") in cr.STOP_LABELS)
+            ),
+            default="",
+        )
+        revs_raw = [r for r in (((node.get("reviews") or {}).get("nodes")) or []) if isinstance(r, dict)]
+        eff_owner = expected_owner or (repo_slug.split("/", 1)[0] if "/" in repo_slug else "")
+        trusted_posted = any(
+            cr._is_trusted_posted_review(r, expected_owner=eff_owner, since_ts=last_unlabeled)[0]
+            for r in revs_raw
+        )
+
+    sp = st.SweepPr(
+        repo=repo_slug,
+        pr_number=number,
+        title=str(node.get("title") or ""),
+        url=str(node.get("url") or f"https://github.com/{repo_slug}/pull/{number}"),
+        author_login=author_login,
+        base_ref=str(node.get("baseRefName") or ""),
+        head_sha=head_sha,
+        is_draft=False,
+        updated_at=str(node.get("updatedAt") or ""),
+        body=str(node.get("body") or ""),
+        labels=labels,
+        unresolved_threads=unresolved,
+        live_status_state=st_state,
+        live_status_desc=st_desc,
+    )
+    return sp, trusted_posted
+
+
+def _paginate_repo_open_prs(
+    target: RepoTarget,
+    cursor: str,
+    *,
+    expected_owner: str,
+    include_reviews: bool,
+) -> tuple[list[st.SweepPr], dict[tuple[str, int], bool], dict[str, Any]]:
+    owner, name = target.repo.split("/", 1)
+    fields = _pr_selection_fields(include_reviews=include_reviews)
+    extra_prs: list[st.SweepPr] = []
+    extra_trusted: dict[tuple[str, int], bool] = {}
+    last_rl: dict[str, Any] = {}
+    cur: str | None = cursor
+    while cur:
+        q = (
+            "query { rateLimit { cost remaining resetAt } "
+            f"repo: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ "
+            f"pullRequests(states: [OPEN], first: 50, after: {json.dumps(cur)}, "
+            f"orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ "
+            f"pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }} }}"
+        )
+        resp = _graphql_raw(q)
+        data = resp.get("data") or {}
+        if isinstance(data.get("rateLimit"), dict):
+            last_rl = data["rateLimit"]
+        pr_conn = ((data.get("repo") or {}).get("pullRequests")) or {}
+        for node in pr_conn.get("nodes") or []:
+            sp, trp = _parse_swept_pr_node(
+                target.repo, node, expected_owner=expected_owner, include_reviews=include_reviews
+            )
+            if sp is not None:
+                extra_prs.append(sp)
+                extra_trusted[(sp.repo.lower(), sp.pr_number)] = trp
+        pinfo = pr_conn.get("pageInfo") or {}
+        cur = str(pinfo.get("endCursor") or "") if pinfo.get("hasNextPage") else None
+    return extra_prs, extra_trusted, last_rl
+
+
+def sweep_open_prs(
+    cfg: WatchConfig,
+    *,
+    only_repo: str | None = None,
+    include_reviews: bool = False,
+) -> SweepResult:
+    """Fetch all open ready owner PRs across configured repos using batched GraphQL (zero Search API)."""
+    targets = cfg.repos
+    if only_repo:
+        target_one = cfg.by_slug().get(only_repo.lower())
+        if target_one is None:
+            raise ValueError(f"--repo {only_repo!r} is not listed in config")
+        targets = (target_one,)
+
+    fields = _pr_selection_fields(include_reviews=include_reviews)
+    all_prs: list[st.SweepPr] = []
+    succeeded: set[str] = set()
+    failed: dict[str, str] = {}
+    trusted_map: dict[tuple[str, int], bool] = {}
+    rate_limit: dict[str, Any] = {}
+
+    for start in range(0, len(targets), SWEEP_BATCH_SIZE):
+        chunk = targets[start : start + SWEEP_BATCH_SIZE]
+        alias_map: dict[str, RepoTarget] = {}
+        repo_queries: list[str] = []
+        for idx, target in enumerate(chunk):
+            owner, name = target.repo.split("/", 1)
+            alias = f"r{idx}"
+            alias_map[alias] = target
+            repo_queries.append(
+                f"{alias}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ "
+                "pullRequests(states: [OPEN], first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { "
+                f"pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }}"
+            )
+        query = "query { rateLimit { cost remaining resetAt } " + " ".join(repo_queries) + " }"
+        resp = _graphql_raw(query)
+        data = resp.get("data") or {}
+        if isinstance(data.get("rateLimit"), dict):
+            rate_limit = data["rateLimit"]
+
+        err_by_alias: dict[str, str] = {}
+        for err in resp.get("errors") or []:
+            if not isinstance(err, dict):
+                continue
+            epath = err.get("path") or []
+            if epath and isinstance(epath[0], str):
+                err_by_alias[epath[0]] = str(err.get("message") or "GraphQL repo error")
+
+        for alias, target in alias_map.items():
+            repo_obj = data.get(alias)
+            if not isinstance(repo_obj, dict) or alias in err_by_alias:
+                failed[target.repo] = err_by_alias.get(alias, "repository unavailable in GraphQL response")
+                continue
+            pr_conn = repo_obj.get("pullRequests") or {}
+            repo_ok = True
+            for node in pr_conn.get("nodes") or []:
+                sp, trp = _parse_swept_pr_node(
+                    target.repo, node, expected_owner=cfg.owner, include_reviews=include_reviews
+                )
+                if sp is not None:
+                    all_prs.append(sp)
+                    trusted_map[(sp.repo.lower(), sp.pr_number)] = trp
+            pinfo = pr_conn.get("pageInfo") or {}
+            if pinfo.get("hasNextPage") and pinfo.get("endCursor"):
+                try:
+                    more_prs, more_trp, more_rl = _paginate_repo_open_prs(
+                        target,
+                        str(pinfo["endCursor"]),
+                        expected_owner=cfg.owner,
+                        include_reviews=include_reviews,
+                    )
+                    all_prs.extend(more_prs)
+                    trusted_map.update(more_trp)
+                    if more_rl:
+                        rate_limit = more_rl
+                except SweepError as exc:
+                    if exc.rate_limited:
+                        raise
+                    failed[target.repo] = str(exc)
+                    repo_ok = False
+            if repo_ok:
+                succeeded.add(target.repo.lower())
+
+    return SweepResult(
+        prs=all_prs,
+        succeeded_repos=succeeded,
+        failed_repos=failed,
+        rate_limit=rate_limit,
+        trusted_reviews_by_pr=trusted_map,
+    )
 
 
 def _write_lock_pid(fh) -> None:
@@ -453,11 +648,11 @@ def _is_pid_alive(pid: int) -> bool:
 def _is_lock_held(lock_path: Path, *, flock_inodes: set[tuple[int, int, int]] | None = None) -> bool:
     """Read-only lock check that NEVER acquires `flock` (cannot collide with `LOCK_NB` writers)."""
     try:
-        st = lock_path.stat()
+        st_res = lock_path.stat()
     except OSError:
         return False
     inodes = flock_inodes if flock_inodes is not None else _proc_locks_flock_inodes()
-    if inodes is not None and (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in inodes:
+    if inodes is not None and (os.major(st_res.st_dev), os.minor(st_res.st_dev), st_res.st_ino) in inodes:
         return True
     try:
         txt = lock_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -471,37 +666,6 @@ def _is_pr_locked(locks_dir: Path, repo_slug: str, pr_number: int) -> bool:
     return _is_lock_held(locks_dir / f"cross-review-{slug}-pr-{pr_number}.lock")
 
 
-def _read_status_file(work_dir: Path) -> dict[str, Any]:
-    status_path = work_dir / "status.json"
-    if not status_path.is_file():
-        return {}
-    try:
-        raw = json.loads(status_path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def _active_phase_map(work_dir: Path) -> dict[tuple[str, int], str]:
-    """Map `(repo_slug.lower(), pr_number) -> phase_desc` for currently running daemon jobs."""
-    data = _read_status_file(work_dir)
-    out: dict[tuple[str, int], str] = {}
-    for entry in data.get("in_flight") or []:
-        if not isinstance(entry, dict):
-            continue
-        rslug = str(entry.get("repo") or "").strip().lower()
-        pr_num = entry.get("pr")
-        if not rslug or not isinstance(pr_num, int):
-            continue
-        desc = str(entry.get("phase_desc") or "").strip()
-        if not desc:
-            prov = str(entry.get("provider") or "model")
-            phase = str(entry.get("phase") or "running")
-            desc = f"Reviewing via {prov} ({phase})"
-        out[(rslug, pr_num)] = desc
-    return out
-
-
 def sync_open_pr_thread_statuses(
     cfg: WatchConfig,
     *,
@@ -509,20 +673,21 @@ def sync_open_pr_thread_statuses(
     only_repo: str | None = None,
     dry_run: bool = False,
 ) -> int:
-    """Sync `cross-review/threads` commit status (`pending` pre-review/active, `failure`, or `success`)."""
-    prs = discover_reviewed_open_prs(cfg, only_repo=only_repo)
-    if not prs:
-        return 0
-    phase_map = _active_phase_map(work_dir) if work_dir is not None else {}
+    """One-shot thread-status sync across open PRs using batched GraphQL (zero Search API)."""
+    sweep = sweep_open_prs(cfg, only_repo=only_repo, include_reviews=False)
     locks_dir = (work_dir / "locks") if work_dir is not None else None
+    by_slug = cfg.by_slug()
     updated = 0
-    for target, pr_num in prs:
+    for sp in sweep.prs:
+        target = by_slug.get(sp.repo.lower())
+        if target is None:
+            continue
         try:
             active_desc: str | None = None
-            if locks_dir is not None and _is_pr_locked(locks_dir, target.repo, pr_num):
-                active_desc = phase_map.get((target.repo.lower(), pr_num)) or "Cross-model review in progress"
+            if locks_dir is not None and _is_pr_locked(locks_dir, target.repo, sp.pr_number):
+                active_desc = "Cross-model review in progress"
             state, desc, unresolved, changed = cr.sync_thread_status(
-                pr_num,
+                sp.pr_number,
                 repo_slug=target.repo,
                 base=target.base,
                 dry_run=dry_run,
@@ -532,12 +697,12 @@ def sync_open_pr_thread_statuses(
             if changed:
                 prefix = "would set" if dry_run else "set"
                 log(
-                    f"{target.repo}#{pr_num}: {prefix} {cr.THREAD_STATUS_CONTEXT}={state} "
+                    f"{target.repo}#{sp.pr_number}: {prefix} {cr.THREAD_STATUS_CONTEXT}={state} "
                     f"({desc}; unresolved={unresolved})"
                 )
                 updated += 1
         except Exception as exc:  # noqa: BLE001
-            log(f"{target.repo}#{pr_num}: thread status sync error: {exc}", err=True)
+            log(f"{target.repo}#{sp.pr_number}: thread status sync error: {exc}", err=True)
     return updated
 
 
@@ -559,7 +724,7 @@ def watcher_lock(work_dir: Path, lock_name: str = "watch.lock"):
 
 
 class ProviderSlotPool:
-    """Cross-process non-blocking provider locks via `flock`."""
+    """Cross-process non-blocking provider and remediation slots via `flock`."""
 
     def __init__(self, locks_dir: Path, budget: SchedulerBudget) -> None:
         self.locks_dir = locks_dir
@@ -619,13 +784,14 @@ class ProviderSlotPool:
 
 
 class WorkScheduler:
-    """Fair round-robin anti-starvation scheduler across repositories, model providers, and Stage-2 remediation."""
+    """Fair round-robin anti-starvation scheduler enforcing per-provider and disjoint-repo remediation caps."""
 
     def __init__(self, budget: SchedulerBudget) -> None:
         self.budget = budget
         self._in_flight: dict[tuple[str, int], FleetWorkItem] = {}
         self._active_by_provider: dict[str, int] = {}
         self._active_remediations: int = 0
+        self._active_remediation_repos: set[str] = set()
         self._cooldown_until: dict[WorkKey, float] = {}
 
     @property
@@ -669,9 +835,9 @@ class WorkScheduler:
         admitted: list[FleetWorkItem] = []
         prov_counts = dict(self._active_by_provider)
         rem_count = self._active_remediations
+        rem_repos = set(self._active_remediation_repos)
         seen_prs = set(self._in_flight.keys())
 
-        # Prioritize fast protected-path escalations and Stage-1 reviews before long-running remediations.
         escalations = [c for c in candidates if c.key.stage == "escalate_protected"]
         reviews = [c for c in candidates if c.key.stage == "review"]
         remediations = [c for c in candidates if c.key.stage == "remediate"]
@@ -684,7 +850,8 @@ class WorkScheduler:
         for item in ordered:
             if len(self._in_flight) + len(admitted) >= cap:
                 break
-            pr_pair = (item.key.repo_slug.lower(), item.key.pr_number)
+            rkey = item.key.repo_slug.lower()
+            pr_pair = (rkey, item.key.pr_number)
             if pr_pair in seen_prs:
                 continue
             cd_until = self._cooldown_until.get(item.key, 0.0)
@@ -693,9 +860,12 @@ class WorkScheduler:
             if item.key.stage == "remediate":
                 if rem_count >= self.budget.max_remediations:
                     continue
+                if rkey in rem_repos:
+                    continue
                 if prov_counts.get(item.provider, 0) >= self.budget.max_per_provider:
                     continue
                 rem_count += 1
+                rem_repos.add(rkey)
                 prov_counts[item.provider] = prov_counts.get(item.provider, 0) + 1
             elif item.key.stage == "review":
                 if prov_counts.get(item.provider, 0) >= self.budget.max_per_provider:
@@ -707,19 +877,23 @@ class WorkScheduler:
         return admitted
 
     def mark_started(self, item: FleetWorkItem) -> None:
-        pr_pair = (item.key.repo_slug.lower(), item.key.pr_number)
+        rkey = item.key.repo_slug.lower()
+        pr_pair = (rkey, item.key.pr_number)
         self._in_flight[pr_pair] = item
         if item.key.stage == "remediate":
             self._active_remediations += 1
+            self._active_remediation_repos.add(rkey)
             self._active_by_provider[item.provider] = self._active_by_provider.get(item.provider, 0) + 1
         elif item.key.stage == "review":
             self._active_by_provider[item.provider] = self._active_by_provider.get(item.provider, 0) + 1
 
     def mark_finished(self, item: FleetWorkItem, *, transient_error: bool, now_monotonic: float) -> None:
-        pr_pair = (item.key.repo_slug.lower(), item.key.pr_number)
+        rkey = item.key.repo_slug.lower()
+        pr_pair = (rkey, item.key.pr_number)
         self._in_flight.pop(pr_pair, None)
         if item.key.stage == "remediate":
             self._active_remediations = max(0, self._active_remediations - 1)
+            self._active_remediation_repos.discard(rkey)
             self._active_by_provider[item.provider] = max(0, self._active_by_provider.get(item.provider, 1) - 1)
         elif item.key.stage == "review":
             self._active_by_provider[item.provider] = max(0, self._active_by_provider.get(item.provider, 1) - 1)
@@ -754,85 +928,297 @@ def plan_daemon_dispatch(
     return "dispatch_review"
 
 
-def _write_status(work_dir: Path, payload: dict[str, Any]) -> None:
-    work_dir.mkdir(parents=True, exist_ok=True)
-    tmp = work_dir / f"status.json.{os.getpid()}.{threading.get_ident()}.tmp"
-    dst = work_dir / "status.json"
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(dst)
+def _state_db_path(work_dir: Path) -> Path:
+    return work_dir / "state.db"
 
 
-class ActiveJobTracker:
-    """Thread-safe tracker writing live `in_flight` phases to `status.json` and GitHub commit statuses."""
+class PollBackoff:
+    """Adaptive poll cadence + exponential backoff with jitter on sweep or rate-limit errors."""
 
-    def __init__(self, work_dir: Path, recent_results: deque[dict[str, Any]], *, dry_run: bool = False) -> None:
-        self._work_dir = work_dir
-        self._recent = recent_results
-        self._dry_run = dry_run
-        self._lock = threading.Lock()
-        self._jobs: dict[tuple[str, int], dict[str, Any]] = {}
+    def __init__(self, *, active_interval_s: int = DEFAULT_INTERVAL_S, idle_interval_s: int = DEFAULT_IDLE_INTERVAL_S) -> None:
+        self.active_interval_s = max(10, int(active_interval_s))
+        self.idle_interval_s = max(self.active_interval_s, int(idle_interval_s))
+        self.consecutive_errors = 0
 
-    def flush(self, *, mode: str = "daemon") -> None:
-        if self._dry_run:
-            return
-        with self._lock:
-            payload = {
-                "timestamp": _now_iso(),
-                "pid": os.getpid(),
-                "mode": mode,
-                "in_flight": list(self._jobs.values()),
-                "recent_results": list(self._recent),
-            }
-            try:
-                _write_status(self._work_dir, payload)
-            except OSError as exc:
-                log(f"status.json write error: {exc}", err=True)
+    def next_delay_after_success(self, *, has_work: bool, graphql_remaining: int | None = None) -> float:
+        self.consecutive_errors = 0
+        base = float(self.active_interval_s if has_work else self.idle_interval_s)
+        if graphql_remaining is not None and graphql_remaining < LOW_QUOTA_THRESHOLD:
+            return max(base, float(LOW_QUOTA_MIN_INTERVAL_S))
+        return base
 
-    def start_job(self, item: FleetWorkItem) -> None:
-        key = (item.key.repo_slug.lower(), item.key.pr_number)
-        if item.key.stage == "remediate":
-            phase_desc = f"Remediating via {item.provider} (starting)"
-        elif item.key.stage == "escalate_protected":
-            phase_desc = "Escalating protected-path PR"
+    def next_delay_after_error(self, *, jitter: bool = True) -> float:
+        self.consecutive_errors += 1
+        idx = min(self.consecutive_errors - 1, len(BACKOFF_STEPS_S) - 1)
+        delay = float(BACKOFF_STEPS_S[idx])
+        if jitter:
+            delay += random.uniform(1.0, 8.0)
+        return delay
+
+
+def _reconcile_one_pr(
+    row: st.PrRecord,
+    target: RepoTarget,
+    cfg: WatchConfig,
+    store: st.StateStore,
+    *,
+    locks_dir: Path,
+    scheduler: WorkScheduler | None = None,
+    dry_run: bool = False,
+) -> tuple[str, int]:
+    """Fetch full PR snapshot for one `dirty` row, sync commit status if drifted, and persist phase.
+
+    Returns `(new_phase, status_updated_int)`.
+    """
+    if scheduler is not None and scheduler.is_in_flight(target.repo, row.pr_number):
+        return row.phase, 0
+
+    policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir, default_remediate=cfg.remediate)
+    snap = cr.fetch_pr_snapshot(target.repo, row.pr_number, expected_owner=cfg.owner)
+    action = cr.plan_pr_action(snap, policy, allow_failed=False, remediate_enabled=policy.remediate_enabled)
+
+    mapping = dict(target.review_map or cfg.review_map or cr.DEFAULT_REVIEW_MAP)
+    author_fam, _ = cr._author_family_from_body(snap.body, mapping)
+    reviewer_fam = mapping.get(author_fam, "") if author_fam else ""
+    trusted_posted = (
+        (reviewer_fam in snap.trusted_reviews_since_reset)
+        if reviewer_fam
+        else bool(snap.trusted_reviews_since_reset)
+    )
+
+    pr_meta = {
+        "labels": snap.labels,
+        "body": snap.body,
+        "baseRefName": snap.base_ref,
+        "isDraft": snap.is_draft,
+        "unaddressed_off_diff": len(snap.off_diff_findings),
+        "trusted_review_posted": trusted_posted,
+    }
+    desired_state, desired_desc = cr._desired_gate_status(
+        snap.total_unresolved_threads,
+        pr_meta,
+        base=target.base,
+        active_phase_desc=None,
+    )
+    status_updated = 0
+    status_sync_failed = False
+    live_state, live_desc = snap.live_thread_status or ("", "")
+    if snap.head_sha and (live_state, live_desc) != (desired_state, desired_desc):
+        if dry_run:
+            log(
+                f"{target.repo}#{row.pr_number}: would set {cr.THREAD_STATUS_CONTEXT}={desired_state} "
+                f"({desired_desc}; unresolved={snap.total_unresolved_threads})"
+            )
+            status_updated = 1
         else:
-            phase_desc = f"Reviewing via {item.provider} (starting)"
-        with self._lock:
-            self._jobs[key] = {
-                "repo": item.key.repo_slug,
-                "pr": item.key.pr_number,
-                "stage": item.key.stage,
-                "provider": item.provider,
-                "phase": "starting",
-                "phase_desc": phase_desc,
-                "head_sha": item.snapshot.head_sha if item.snapshot else "",
-                "started_at": _now_iso(),
-                "updated_at": _now_iso(),
-            }
-        self.flush()
-
-    def update_phase(self, item: FleetWorkItem, phase: str, head_sha: str, desc: str) -> None:
-        key = (item.key.repo_slug.lower(), item.key.pr_number)
-        with self._lock:
-            entry = self._jobs.get(key)
-            if entry is not None:
-                entry["phase"] = phase
-                entry["phase_desc"] = desc
-                if head_sha:
-                    entry["head_sha"] = head_sha
-                entry["updated_at"] = _now_iso()
-        self.flush()
-        if not self._dry_run and head_sha and desc:
             try:
-                cr.post_commit_status(item.target.repo, head_sha, "pending", desc[:140])
+                cr.post_commit_status(target.repo, snap.head_sha, desired_state, desired_desc)
+                live_state, live_desc = desired_state, desired_desc
+                status_updated = 1
+                log(
+                    f"{target.repo}#{row.pr_number}: set {cr.THREAD_STATUS_CONTEXT}={desired_state} "
+                    f"({desired_desc}; unresolved={snap.total_unresolved_threads})"
+                )
             except Exception as exc:  # noqa: BLE001
-                log(f"{item.target.repo}#{item.key.pr_number}: pending status update error: {exc}", err=True)
+                status_sync_failed = True
+                log(f"{target.repo}#{row.pr_number}: status sync error: {exc}", err=True)
 
-    def finish_job(self, item: FleetWorkItem, result: dict[str, Any]) -> None:
-        key = (item.key.repo_slug.lower(), item.key.pr_number)
-        with self._lock:
-            self._jobs.pop(key, None)
-            self._recent.appendleft({**result, "finished_at": _now_iso()})
-        self.flush()
+    phase: str
+    provider = ""
+    reason = ""
+    if isinstance(action, (cr.ReviewAction, cr.HealReviewedAction)):
+        phase = "queued_review"
+        provider = action.reviewer
+        reason = action.reason
+    elif isinstance(action, cr.EscalateProtectedAction):
+        phase = "queued_escalate"
+        provider = action.author
+        reason = action.reason
+    elif isinstance(action, cr.RemediateAction):
+        phase = "queued_remediate"
+        provider = action.author
+        reason = action.reason
+    else:
+        assert isinstance(action, cr.SkipAction)
+        if action.stage == cr.PrStage.READY:
+            if author_fam and cr.LABEL in snap.labels and not trusted_posted:
+                phase = "waiting"
+                reason = "cross-reviewed with 0 reviews posted"
+            else:
+                phase = "ready"
+                reason = action.reason
+        elif action.stage in (cr.PrStage.REVIEW_FAILED, cr.PrStage.REMEDIATION_FAILED, cr.PrStage.NEEDS_AUTHOR):
+            phase = "waiting"
+            if cr.FAILED in snap.labels:
+                reason = cr.FAILED
+            elif cr.REMEDIATION_FAILED in snap.labels:
+                suffix = f" ({snap.total_unresolved_threads} unresolved)" if snap.total_unresolved_threads > 0 else ""
+                reason = f"{cr.REMEDIATION_FAILED}{suffix}"
+            elif author_fam and cr.LABEL in snap.labels and not trusted_posted:
+                reason = "cross-reviewed with 0 reviews posted"
+            elif snap.total_unresolved_threads > 0:
+                n = snap.total_unresolved_threads
+                reason = f"{n} unresolved thread{'s' if n != 1 else ''}"
+            elif snap.off_diff_findings:
+                n = len(snap.off_diff_findings)
+                reason = f"{n} unaddressed off-diff finding{'s' if n != 1 else ''}"
+            else:
+                reason = action.reason
+        else:
+            phase = "untracked"
+            reason = action.reason
+
+    # Recompute fingerprint with post-sync live status so the next identical sweep skips with 0 API calls.
+    updated_sp = st.SweepPr(
+        repo=target.repo,
+        pr_number=row.pr_number,
+        title=snap.title or row.title,
+        url=row.url,
+        author_login=snap.author_login,
+        base_ref=snap.base_ref,
+        head_sha=snap.head_sha,
+        is_draft=snap.is_draft,
+        updated_at=row.updated_at,
+        body=snap.body,
+        labels=tuple(sorted(snap.labels)),
+        unresolved_threads=snap.total_unresolved_threads,
+        live_status_state=live_state,
+        live_status_desc=live_desc,
+    )
+    new_fp = (
+        ""
+        if status_sync_failed
+        else updated_sp.fingerprint(
+            remediate_enabled=policy.remediate_enabled,
+            base_branch=target.base,
+        )
+    )
+    store.set_reconciled(
+        target.repo,
+        row.pr_number,
+        phase=phase,
+        provider=provider,
+        author_model=author_fam or "",
+        reason=reason,
+        trusted_review_posted=trusted_posted,
+        unresolved_threads=snap.total_unresolved_threads,
+        live_status_state=live_state,
+        live_status_desc=live_desc,
+        head_sha=snap.head_sha,
+        labels=tuple(sorted(snap.labels)),
+        fingerprint=new_fp,
+    )
+    return phase, status_updated
+
+
+def reconcile_dirty_prs(
+    cfg: WatchConfig,
+    work_dir: Path,
+    store: st.StateStore,
+    *,
+    scheduler: WorkScheduler | None = None,
+    only_repo: str | None = None,
+    dry_run: bool = False,
+) -> tuple[int, int, list[dict[str, Any]]]:
+    """Reconcile all `dirty` PR rows in `state.db`. Returns `(reconciled_count, statuses_updated, errors)`."""
+    locks_dir = work_dir / "locks"
+    by_slug = cfg.by_slug()
+    dirty_rows = store.list_dirty(only_repo=only_repo)
+    reconciled = 0
+    statuses_updated = 0
+    errors: list[dict[str, Any]] = []
+    for row in dirty_rows:
+        target = by_slug.get(row.repo.lower())
+        if target is None:
+            continue
+        try:
+            _phase, st_upd = _reconcile_one_pr(
+                row,
+                target,
+                cfg,
+                store,
+                locks_dir=locks_dir,
+                scheduler=scheduler,
+                dry_run=dry_run,
+            )
+            reconciled += 1
+            statuses_updated += st_upd
+        except Exception as exc:  # noqa: BLE001
+            log(f"{target.repo}#{row.pr_number}: reconcile error: {exc}", err=True)
+            errors.append({"repo": target.repo, "pr": row.pr_number, "stage": "reconcile", "status": "fetch_error"})
+    return reconciled, statuses_updated, errors
+
+
+def _work_items_from_store(
+    cfg: WatchConfig,
+    store: st.StateStore,
+    *,
+    now_epoch: float,
+    only_repo: str | None = None,
+) -> list[FleetWorkItem]:
+    by_slug = cfg.by_slug()
+    rows = store.list_prs(
+        phases=("queued_escalate", "queued_review", "queued_remediate"),
+        only_repo=only_repo,
+    )
+    items: list[FleetWorkItem] = []
+    for row in rows:
+        if row.next_eligible_at > now_epoch:
+            continue
+        target = by_slug.get(row.repo.lower())
+        if target is None:
+            continue
+        if row.phase == "queued_escalate":
+            stage = "escalate_protected"
+        elif row.phase == "queued_remediate":
+            stage = "remediate"
+        else:
+            stage = "review"
+        items.append(
+            FleetWorkItem(
+                key=WorkKey(repo_slug=target.repo, pr_number=row.pr_number, stage=stage),
+                target=target,
+                provider=row.provider,
+                reason=row.reason,
+                sort_ts=row.updated_at,
+                head_sha=row.head_sha,
+            )
+        )
+    return items
+
+
+def _active_phase_name(stage: str) -> str:
+    if stage == "remediate":
+        return "remediating"
+    if stage == "escalate_protected":
+        return "escalating"
+    return "reviewing"
+
+
+def _emit_phase_update(
+    item: FleetWorkItem,
+    store: st.StateStore | None,
+    phase: str,
+    head_sha: str,
+    desc: str,
+    *,
+    dry_run: bool = False,
+) -> None:
+    if store is not None and not dry_run:
+        try:
+            store.update_active_phase(
+                item.target.repo,
+                item.key.pr_number,
+                phase_desc=f"{phase}: {desc}" if desc else phase,
+                head_sha=head_sha,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"state.db phase update error: {exc}", err=True)
+    if not dry_run and head_sha and desc:
+        try:
+            cr.post_commit_status(item.target.repo, head_sha, "pending", desc[:140])
+        except Exception as exc:  # noqa: BLE001
+            log(f"{item.target.repo}#{item.key.pr_number}: pending status update error: {exc}", err=True)
 
 
 def _execute_review_item(
@@ -841,18 +1227,16 @@ def _execute_review_item(
     work_dir: Path,
     slot_pool: ProviderSlotPool,
     *,
+    store: st.StateStore | None = None,
     stop_event: threading.Event | None = None,
-    tracker: ActiveJobTracker | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Execute one read-only checkout Stage 1 review item inside a worker thread. Returns (result_dict, transient_err)."""
     target = item.target
     pr_num = item.key.pr_number
     locks_dir = work_dir / "locks"
     need_status_recovery = False
 
     def _on_phase(phase: str, sha: str, desc: str) -> None:
-        if tracker is not None:
-            tracker.update_phase(item, phase, sha, desc)
+        _emit_phase_update(item, store, phase, sha, desc)
 
     try:
         with slot_pool.try_acquire(item.provider) as slot:
@@ -930,7 +1314,7 @@ def _execute_review_item(
                 if stop_event is not None and stop_event.is_set():
                     return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "interrupted"}, False
                 log(f"{target.repo}#{pr_num}: review error: {exc}", err=True)
-                return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "error"}, True
+                return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "error", "detail": str(exc)}, True
     finally:
         if need_status_recovery:
             try:
@@ -946,46 +1330,33 @@ def _execute_remediate_item(
     slot_pool: ProviderSlotPool,
     *,
     local_checkouts: dict[str, Path] | None = None,
+    store: st.StateStore | None = None,
     stop_event: threading.Event | None = None,
-    tracker: ActiveJobTracker | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Execute one Stage-2 author remediation or protected-path escalation inside a worker thread."""
     target = item.target
     pr_num = item.key.pr_number
     locks_dir = work_dir / "locks"
     policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir, default_remediate=cfg.remediate)
     need_status_recovery = False
+    posted_pending = False
 
     def _on_phase(phase: str, sha: str, desc: str) -> None:
-        if tracker is not None:
-            tracker.update_phase(item, phase, sha, desc)
+        nonlocal posted_pending
+        if sha and desc:
+            posted_pending = True
+        _emit_phase_update(item, store, phase, sha, desc)
 
     try:
         with contextlib.ExitStack() as stack:
             if item.key.stage == "remediate":
                 rem_slot = stack.enter_context(slot_pool.try_acquire_remediation())
                 if rem_slot is None:
-                    return {
-                        "repo": target.repo,
-                        "pr": pr_num,
-                        "stage": "remediate",
-                        "status": "slot_busy",
-                    }, False
+                    return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "slot_busy"}, False
                 prov_slot = stack.enter_context(slot_pool.try_acquire(item.provider))
                 if prov_slot is None:
-                    return {
-                        "repo": target.repo,
-                        "pr": pr_num,
-                        "stage": "remediate",
-                        "status": "slot_busy",
-                    }, False
+                    return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "slot_busy"}, False
             if stop_event is not None and stop_event.is_set():
-                return {
-                    "repo": target.repo,
-                    "pr": pr_num,
-                    "stage": item.key.stage,
-                    "status": "interrupted",
-                }, False
+                return {"repo": target.repo, "pr": pr_num, "stage": item.key.stage, "status": "interrupted"}, False
             pr_start = time.monotonic()
             local_repo = (local_checkouts or {}).get(target.repo.lower())
             try:
@@ -1013,6 +1384,8 @@ def _execute_remediate_item(
                         err=True,
                     )
                 else:
+                    if outcome.status == "skipped" and posted_pending:
+                        need_status_recovery = True
                     log(
                         f"{target.repo}#{pr_num}: {outcome.status} via {item.provider} in {elapsed}s"
                         + (f" ({outcome.commit_sha[:7]})" if outcome.commit_sha else "")
@@ -1025,6 +1398,7 @@ def _execute_remediate_item(
                         "status": outcome.status,
                         "author": item.provider,
                         "duration_s": elapsed,
+                        "detail": outcome.detail,
                         **({"commit_sha": outcome.commit_sha[:12]} if outcome.commit_sha else {}),
                     },
                     False,
@@ -1032,14 +1406,9 @@ def _execute_remediate_item(
             except Exception as exc:  # noqa: BLE001
                 need_status_recovery = True
                 if stop_event is not None and stop_event.is_set():
-                    return {
-                        "repo": target.repo,
-                        "pr": pr_num,
-                        "stage": "remediate",
-                        "status": "interrupted",
-                    }, False
+                    return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "interrupted"}, False
                 log(f"{target.repo}#{pr_num}: remediation error: {exc}", err=True)
-                return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "error"}, True
+                return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "error", "detail": str(exc)}, True
     finally:
         if need_status_recovery:
             try:
@@ -1055,8 +1424,8 @@ def _execute_work_item(
     slot_pool: ProviderSlotPool,
     *,
     local_checkouts: dict[str, Path] | None = None,
+    store: st.StateStore | None = None,
     stop_event: threading.Event | None = None,
-    tracker: ActiveJobTracker | None = None,
 ) -> tuple[dict[str, Any], bool]:
     if item.key.stage in ("remediate", "escalate_protected"):
         return _execute_remediate_item(
@@ -1065,143 +1434,64 @@ def _execute_work_item(
             work_dir,
             slot_pool,
             local_checkouts=local_checkouts,
+            store=store,
             stop_event=stop_event,
-            tracker=tracker,
         )
     return _execute_review_item(
         item,
         cfg,
         work_dir,
         slot_pool,
+        store=store,
         stop_event=stop_event,
-        tracker=tracker,
     )
 
 
-def _discover_remediation_items(
+def _sweep_and_reconcile(
     cfg: WatchConfig,
     work_dir: Path,
+    store: st.StateStore,
     *,
     scheduler: WorkScheduler | None = None,
     only_repo: str | None = None,
-) -> tuple[list[FleetWorkItem], list[dict[str, Any]], list[str], int]:
-    """Discover Stage-2 remediation and protected-path escalation candidates with batched clean-PR filtering."""
-    if not cfg.any_remediate_enabled():
-        return [], [], [], 0
-    locks_dir = work_dir / "locks"
-    work_items: list[FleetWorkItem] = []
-    early_results: list[dict[str, Any]] = []
-    discovery_errors: list[str] = []
+    dry_run: bool = False,
+) -> tuple[SweepResult, int, int, int, int, list[dict[str, Any]]]:
+    """Run one batched GraphQL sweep -> SQLite upsert/prune -> dirty PR reconciliation."""
+    sweep = sweep_open_prs(cfg, only_repo=only_repo, include_reviews=False)
+    for slug, err_msg in sorted(sweep.failed_repos.items()):
+        log(f"sweep warning for {slug}: {err_msg}", err=True)
 
-    try:
-        raw_candidates = discover_remediation_candidates(cfg, only_repo=only_repo)
-    except Exception as exc:  # noqa: BLE001
-        log(f"remediation candidate search error: {exc}", err=True)
-        discovery_errors.append(f"remediation_search: {exc}")
-        return [], [], discovery_errors, 0
-
-    if not raw_candidates:
-        return [], [], [], 0
-
-    # Batch-check thread counts & status first so already-green READY PRs cost 1/25th of a query.
-    batch_info = _batch_fetch_reviewed_thread_counts(
-        [(t.repo, num) for t, num in raw_candidates],
-        expected_owner=cfg.owner,
+    remediate_by_repo = {r.repo.lower(): cfg.is_remediate_enabled(r) for r in cfg.repos}
+    base_by_repo = {r.repo.lower(): r.base for r in cfg.repos}
+    dirty_cnt, unchanged_cnt, pruned_cnt = store.apply_sweep(
+        sweep.prs,
+        succeeded_repos=sweep.succeeded_repos,
+        remediate_by_repo=remediate_by_repo,
+        base_by_repo=base_by_repo,
     )
-    actionable_candidates = 0
-    for target, pr_num in raw_candidates:
-        if scheduler is not None and scheduler.is_in_flight(target.repo, pr_num):
-            continue
-        binfo = batch_info.get((target.repo.lower(), pr_num))
-        if binfo is not None:
-            unresolved, st_state, _, trusted_posted = binfo
-            if unresolved == 0 and st_state == "success" and trusted_posted:
-                continue
-        actionable_candidates += 1
-        policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir, default_remediate=cfg.remediate)
-        try:
-            snap = cr.fetch_pr_snapshot(target.repo, pr_num, expected_owner=cfg.owner)
-        except Exception as exc:  # noqa: BLE001
-            log(f"{target.repo}#{pr_num}: failed to fetch remediation snapshot: {exc}", err=True)
-            early_results.append({"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "fetch_error"})
-            continue
-        disp = plan_daemon_dispatch(scheduler, snap, policy, remediate_enabled=True) if scheduler is not None else None
-        action = cr.plan_pr_action(snap, policy, allow_failed=False, remediate_enabled=True)
-        if disp == "in_flight_skip":
-            continue
-        if isinstance(action, cr.EscalateProtectedAction):
-            work_items.append(
-                FleetWorkItem(
-                    key=WorkKey(repo_slug=target.repo, pr_number=pr_num, stage="escalate_protected"),
-                    target=target,
-                    provider=action.author,
-                    reason=action.reason,
-                    snapshot=snap,
-                )
-            )
-        elif isinstance(action, cr.RemediateAction):
-            work_items.append(
-                FleetWorkItem(
-                    key=WorkKey(repo_slug=target.repo, pr_number=pr_num, stage="remediate"),
-                    target=target,
-                    provider=action.author,
-                    reason=action.reason,
-                    snapshot=snap,
-                )
-            )
-    return work_items, early_results, discovery_errors, actionable_candidates
-
-
-def _discover_review_items(
-    cfg: WatchConfig,
-    work_dir: Path,
-    *,
-    scheduler: WorkScheduler | None = None,
-    only_repo: str | None = None,
-) -> tuple[list[FleetWorkItem], list[dict[str, Any]], list[str], int]:
-    """Discover and route Stage 1 review candidates via `fetch_pr_snapshot`, `plan_pr_action`, and `plan_daemon_dispatch`."""
-    locks_dir = work_dir / "locks"
-    work_items: list[FleetWorkItem] = []
-    early_results: list[dict[str, Any]] = []
-    discovery_errors: list[str] = []
-
-    try:
-        raw_rev_candidates = discover_candidate_prs(cfg, only_repo=only_repo)
-    except Exception as exc:  # noqa: BLE001
-        log(f"candidate search error: {exc}", err=True)
-        discovery_errors.append(f"review_search: {exc}")
-        raw_rev_candidates = []
-
-    for target, pr_num in raw_rev_candidates:
-        if scheduler is not None and scheduler.is_in_flight(target.repo, pr_num):
-            continue
-        policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir)
-        try:
-            snap = cr.fetch_pr_snapshot(target.repo, pr_num, expected_owner=cfg.owner)
-        except Exception as exc:  # noqa: BLE001
-            log(f"{target.repo}#{pr_num}: failed to fetch PR snapshot: {exc}", err=True)
-            early_results.append({"repo": target.repo, "pr": pr_num, "stage": "review", "status": "fetch_error"})
-            continue
-        disp = plan_daemon_dispatch(scheduler, snap, policy) if scheduler is not None else None
-        action = cr.plan_pr_action(snap, policy, allow_failed=False)
-        if (disp is not None and disp != "dispatch_review") or isinstance(action, cr.SkipAction):
-            reason = action.reason if isinstance(action, cr.SkipAction) else (disp or "skipped")
-            log(f"{target.repo}#{pr_num}: skip ({reason})")
-            early_results.append(
-                {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "skipped", "reason": reason}
-            )
-            continue
-        work_items.append(
-            FleetWorkItem(
-                key=WorkKey(repo_slug=target.repo, pr_number=pr_num, stage="review"),
-                target=target,
-                provider=action.reviewer,
-                reason=action.reason,
-                snapshot=snap,
-            )
-        )
-
-    return work_items, early_results, discovery_errors, len(raw_rev_candidates)
+    if pruned_cnt:
+        log(f"pruned {pruned_cnt} closed/merged PR(s) from state.db")
+    reconciled_cnt, statuses_upd, rec_errors = reconcile_dirty_prs(
+        cfg,
+        work_dir,
+        store,
+        scheduler=scheduler,
+        only_repo=only_repo,
+        dry_run=dry_run,
+    )
+    meta_updates: dict[str, Any] = {
+        "pid": os.getpid(),
+        "last_sweep_at": _now_iso(),
+        "last_sweep_error": "",
+        "backoff_until": "",
+        "remediate_enabled": "1" if cfg.any_remediate_enabled() else "0",
+    }
+    if sweep.rate_limit:
+        meta_updates["graphql_cost"] = sweep.rate_limit.get("cost", "")
+        meta_updates["graphql_remaining"] = sweep.rate_limit.get("remaining", "")
+        meta_updates["graphql_reset_at"] = sweep.rate_limit.get("resetAt", "")
+    store.set_meta(meta_updates)
+    return sweep, dirty_cnt, unchanged_cnt, pruned_cnt, statuses_upd, rec_errors
 
 
 def run_tick(
@@ -1212,145 +1502,165 @@ def run_tick(
     dry_run: bool = False,
     sync_threads: bool = True,
 ) -> dict[str, Any]:
-    """Run one bounded-parallel discovery and zero-tool review pass (`--once`)."""
+    """Run one batched-GraphQL sweep, reconcile dirty PRs, and execute bounded work (`--once`)."""
+    del sync_threads  # Thread status sync happens inline during dirty-PR reconciliation.
     started = time.monotonic()
     summary: dict[str, Any] = {
         "timestamp": _now_iso(),
         "candidates": 0,
         "reviewed": 0,
+        "remediated": 0,
+        "escalated": 0,
         "skipped": 0,
         "failed": 0,
+        "pruned": 0,
+        "unchanged_skipped": 0,
         "thread_statuses_updated": 0,
         "dry_run": dry_run,
         "results": [],
     }
 
-    def _run_thread_sync() -> int:
-        try:
-            with watcher_lock(work_dir, "thread-sync.lock"):
-                return sync_open_pr_thread_statuses(cfg, work_dir=work_dir, only_repo=only_repo, dry_run=dry_run)
-        except cr.LockBusyError:
-            log("tick: skipped thread status sync (another sync holds thread-sync.lock)")
-            return 0
-        except Exception as exc:  # noqa: BLE001
-            log(f"tick: thread status sync error: {exc}", err=True)
-            summary["thread_status_sync_error"] = str(exc)
-            return 0
-
     scheduler = WorkScheduler(cfg.budget)
-    work_items, early_results, disc_errors, rev_cnt = _discover_review_items(
-        cfg, work_dir, scheduler=scheduler, only_repo=only_repo
-    )
-    rem_items, rem_early, rem_errors, rem_cnt = _discover_remediation_items(
-        cfg, work_dir, scheduler=scheduler, only_repo=only_repo
-    )
-    work_items.extend(rem_items)
-    early_results.extend(rem_early)
-    disc_errors.extend(rem_errors)
-    if disc_errors:
-        summary["discovery_errors"] = disc_errors
-    summary["candidates"] = rev_cnt + rem_cnt
-    summary["remediated"] = 0
-    summary["escalated"] = 0
-    for er in early_results:
-        if er["status"] == "skipped":
-            summary["skipped"] += 1
+    with st.StateStore(None if dry_run else _state_db_path(work_dir)) as store:
+        store.recover_interrupted()
+        try:
+            sweep, dirty_cnt, unchanged_cnt, pruned_cnt, st_upd, rec_errors = _sweep_and_reconcile(
+                cfg, work_dir, store, scheduler=scheduler, only_repo=only_repo, dry_run=dry_run
+            )
+            summary["pruned"] = pruned_cnt
+            summary["unchanged_skipped"] = unchanged_cnt
+            summary["thread_statuses_updated"] = st_upd
+            if sweep.failed_repos:
+                summary["failed_repos"] = sweep.failed_repos
+            for er in rec_errors:
+                summary["failed"] += 1
+                summary["results"].append(er)
+        except SweepError as exc:
+            log(f"tick sweep error: {exc}", err=True)
+            summary["discovery_errors"] = [str(exc)]
+            store.set_meta({"last_sweep_error": str(exc)[:300]})
+            summary["duration_s"] = round(time.monotonic() - started, 2)
+            return summary
+
+        work_items = _work_items_from_store(cfg, store, now_epoch=time.time(), only_repo=only_repo)
+        summary["candidates"] = len(work_items)
+
+        if not work_items:
+            log(
+                f"tick: 0 actionable PRs across {len(cfg.repos)} repo(s) "
+                f"(dirty={dirty_cnt}, unchanged={unchanged_cnt}, pruned={pruned_cnt})"
+            )
         else:
-            summary["failed"] += 1
-        summary["results"].append(er)
+            admitted = scheduler.select_dispatchable(
+                work_items,
+                now_monotonic=time.monotonic(),
+                max_total=cfg.max_reviews_per_tick,
+            )
+            if len(admitted) < len(work_items):
+                log(f"tick: dispatching {len(admitted)}/{len(work_items)} queued item(s) within tick budget")
 
-    if not work_items and (rev_cnt + rem_cnt) == 0:
-        log(f"tick: 0 actionable PRs across {len(cfg.repos)} configured repo(s)")
-    else:
-        if sync_threads:
-            summary["thread_statuses_updated"] += _run_thread_sync()
-
-        admitted = scheduler.select_dispatchable(
-            work_items,
-            now_monotonic=time.monotonic(),
-            max_total=cfg.max_reviews_per_tick,
-        )
-        if len(admitted) < len(work_items):
-            log(f"tick: dispatching {len(admitted)}/{len(work_items)} queued item(s) within tick budget")
-
-        if dry_run:
-            for item in admitted:
-                if item.key.stage == "escalate_protected":
-                    log(f"{item.target.repo}#{item.key.pr_number}: would escalate protected paths ({item.reason})")
-                    summary["escalated"] += 1
-                    summary["results"].append(
-                        {
-                            "repo": item.target.repo,
-                            "pr": item.key.pr_number,
-                            "stage": "remediate",
-                            "status": "would_escalate_protected",
-                            "author": item.provider,
-                        }
-                    )
-                elif item.key.stage == "remediate":
-                    log(f"{item.target.repo}#{item.key.pr_number}: would remediate via {item.provider} ({item.reason})")
-                    summary["remediated"] += 1
-                    summary["results"].append(
-                        {
-                            "repo": item.target.repo,
-                            "pr": item.key.pr_number,
-                            "stage": "remediate",
-                            "status": "would_remediate",
-                            "author": item.provider,
-                        }
-                    )
-                else:
-                    model_name = (
-                        cr.selected_claude_model(override=item.target.claude_model)
-                        if item.provider == "claude"
-                        else cr.selected_gemini_model(override=item.target.gemini_model)
-                    )
-                    log(f"{item.target.repo}#{item.key.pr_number}: would review via {item.provider} ({model_name}; {item.reason})")
-                    summary["reviewed"] += 1
-                    summary["results"].append(
-                        {
-                            "repo": item.target.repo,
-                            "pr": item.key.pr_number,
-                            "stage": "review",
-                            "status": "would_review",
-                            "reviewer": item.provider,
-                        }
-                    )
-        elif admitted:
-            local_checkouts = discover_local_checkouts(cfg.local_roots) if cfg.any_remediate_enabled() else {}
-            slot_pool = ProviderSlotPool(work_dir / "locks", cfg.budget)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(admitted))) as pool:
-                fut_map = {
-                    pool.submit(
-                        _execute_work_item,
-                        item,
-                        cfg,
-                        work_dir,
-                        slot_pool,
-                        local_checkouts=local_checkouts,
-                    ): item
-                    for item in admitted
-                }
-                for fut in concurrent.futures.as_completed(fut_map):
-                    res, _ = fut.result()
-                    summary["results"].append(res)
-                    st = res.get("status")
-                    if st == "reviewed":
-                        summary["reviewed"] += 1
-                    elif st == "remediated":
-                        summary["remediated"] += 1
-                    elif st in ("escalated_protected", "escalated"):
+            if dry_run:
+                for item in admitted:
+                    if item.key.stage == "escalate_protected":
+                        log(f"{item.target.repo}#{item.key.pr_number}: would escalate protected paths ({item.reason})")
                         summary["escalated"] += 1
-                    elif st in ("skipped", "slot_busy"):
-                        summary["skipped"] += 1
+                        summary["results"].append(
+                            {
+                                "repo": item.target.repo,
+                                "pr": item.key.pr_number,
+                                "stage": "remediate",
+                                "status": "would_escalate_protected",
+                                "author": item.provider,
+                            }
+                        )
+                    elif item.key.stage == "remediate":
+                        log(f"{item.target.repo}#{item.key.pr_number}: would remediate via {item.provider} ({item.reason})")
+                        summary["remediated"] += 1
+                        summary["results"].append(
+                            {
+                                "repo": item.target.repo,
+                                "pr": item.key.pr_number,
+                                "stage": "remediate",
+                                "status": "would_remediate",
+                                "author": item.provider,
+                            }
+                        )
                     else:
-                        summary["failed"] += 1
+                        model_name = (
+                            cr.selected_claude_model(override=item.target.claude_model)
+                            if item.provider == "claude"
+                            else cr.selected_gemini_model(override=item.target.gemini_model)
+                        )
+                        log(
+                            f"{item.target.repo}#{item.key.pr_number}: would review via {item.provider} "
+                            f"({model_name}; {item.reason})"
+                        )
+                        summary["reviewed"] += 1
+                        summary["results"].append(
+                            {
+                                "repo": item.target.repo,
+                                "pr": item.key.pr_number,
+                                "stage": "review",
+                                "status": "would_review",
+                                "reviewer": item.provider,
+                            }
+                        )
+            elif admitted:
+                local_checkouts = discover_local_checkouts(cfg.local_roots) if cfg.any_remediate_enabled() else {}
+                slot_pool = ProviderSlotPool(work_dir / "locks", cfg.budget)
+                for item in admitted:
+                    scheduler.mark_started(item)
+                    store.mark_active(
+                        item.target.repo,
+                        item.key.pr_number,
+                        phase=_active_phase_name(item.key.stage),
+                        provider=item.provider,
+                        phase_desc=f"{_active_phase_name(item.key.stage)} via {item.provider}",
+                        head_sha=item.head_sha,
+                    )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(admitted))) as pool:
+                    fut_map = {
+                        pool.submit(
+                            _execute_work_item,
+                            item,
+                            cfg,
+                            work_dir,
+                            slot_pool,
+                            local_checkouts=local_checkouts,
+                            store=store,
+                        ): item
+                        for item in admitted
+                    }
+                    for fut in concurrent.futures.as_completed(fut_map):
+                        item = fut_map[fut]
+                        res, transient_err = fut.result()
+                        scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=time.monotonic())
+                        store.mark_finished(
+                            item.target.repo,
+                            item.key.pr_number,
+                            stage=str(res.get("stage") or item.key.stage),
+                            provider=item.provider,
+                            status=str(res.get("status") or "unknown"),
+                            duration_s=res.get("duration_s"),
+                            detail=str(res.get("detail") or ""),
+                            transient_error=transient_err,
+                            cooldown_s=float(cfg.budget.retry_cooldown_s),
+                        )
+                        summary["results"].append(res)
+                        status_s = res.get("status")
+                        if status_s == "reviewed":
+                            summary["reviewed"] += 1
+                        elif status_s == "remediated":
+                            summary["remediated"] += 1
+                        elif status_s in ("escalated_protected", "escalated"):
+                            summary["escalated"] += 1
+                        elif status_s in ("skipped", "slot_busy"):
+                            summary["skipped"] += 1
+                        else:
+                            summary["failed"] += 1
 
-    if sync_threads:
-        summary["thread_statuses_updated"] += _run_thread_sync()
+        store.set_meta({"mode": "once"})
     summary["duration_s"] = round(time.monotonic() - started, 2)
-    if not dry_run:
-        _write_status(work_dir, summary)
     return summary
 
 
@@ -1358,13 +1668,15 @@ def run_daemon(
     cfg: WatchConfig,
     work_dir: Path,
     *,
-    interval_s: int,
-    thread_sync_interval_s: int,
+    interval_s: int = DEFAULT_INTERVAL_S,
+    idle_interval_s: int = DEFAULT_IDLE_INTERVAL_S,
+    thread_sync_interval_s: int = DEFAULT_INTERVAL_S,
     only_repo: str | None = None,
     dry_run: bool = False,
     no_thread_sync: bool = False,
 ) -> int:
-    """Non-blocking continuous fleet supervisor dispatching read-only reviews across provider slots."""
+    """Single-process level-triggered GraphQL + SQLite reconciler daemon."""
+    del thread_sync_interval_s, no_thread_sync  # Thread sync is unified into the single reconciler loop.
     stop_event = threading.Event()
     if not dry_run:
         swept = cr.sweep_stale_checkouts(work_dir)
@@ -1384,144 +1696,186 @@ def run_daemon(
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
-    sync_thread: threading.Thread | None = None
-    if not no_thread_sync:
-
-        def _thread_sync_loop() -> None:
-            while not stop_event.is_set():
-                try:
-                    with watcher_lock(work_dir, "thread-sync.lock"):
-                        sync_open_pr_thread_statuses(cfg, work_dir=work_dir, only_repo=only_repo, dry_run=dry_run)
-                except cr.LockBusyError:
-                    pass
-                except Exception as exc:  # noqa: BLE001
-                    log(f"background thread status sync error: {exc}", err=True)
-                stop_event.wait(thread_sync_interval_s)
-
-        sync_thread = threading.Thread(
-            target=_thread_sync_loop, name="cross-review-thread-sync", daemon=True
-        )
-        sync_thread.start()
-
     scheduler = WorkScheduler(cfg.budget)
     slot_pool = ProviderSlotPool(work_dir / "locks", cfg.budget)
-    recent_results: deque[dict[str, Any]] = deque(maxlen=50)
-    tracker = ActiveJobTracker(work_dir, recent_results, dry_run=dry_run)
+    backoff = PollBackoff(active_interval_s=interval_s, idle_interval_s=idle_interval_s)
     active_futures: dict[concurrent.futures.Future, FleetWorkItem] = {}
-
     local_checkouts = discover_local_checkouts(cfg.local_roots) if cfg.any_remediate_enabled() else {}
-    rem_mode_note = (
-        f", remediate=on(max={cfg.budget.max_remediations}, local_checkouts={len(local_checkouts)})"
-        if cfg.any_remediate_enabled()
-        else ", remediate=off"
-    )
-    log(
-        f"watcher daemon starting: {len(cfg.repos)} repo(s), "
-        f"workers={cfg.budget.max_workers}, per_provider={cfg.budget.max_per_provider}"
-        f"{rem_mode_note}, interval={interval_s}s"
-    )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=cfg.budget.max_workers) as executor:
-        next_poll_at = 0.0
+    with st.StateStore(None if dry_run else _state_db_path(work_dir)) as store:
+        recovered = store.recover_interrupted()
+        if recovered:
+            log(f"recovered {recovered} previously in-flight PR(s) in state.db for clean re-reconciliation")
+        store.set_meta(
+            {
+                "pid": os.getpid(),
+                "mode": "daemon",
+                "remediate_enabled": "1" if cfg.any_remediate_enabled() else "0",
+            }
+        )
 
-        while not stop_event.is_set():
-            now = time.monotonic()
+        rem_mode_note = (
+            f", remediate=on(max={cfg.budget.max_remediations}, disjoint_repos=1, local_checkouts={len(local_checkouts)})"
+            if cfg.any_remediate_enabled()
+            else ", remediate=off"
+        )
+        log(
+            f"reconciler daemon starting: {len(cfg.repos)} repo(s), "
+            f"workers={cfg.budget.max_workers}, per_provider={cfg.budget.max_per_provider}"
+            f"{rem_mode_note}, cadence={backoff.active_interval_s}s/{backoff.idle_interval_s}s"
+        )
 
-            done_futs = [f for f in active_futures if f.done()]
-            for fut in done_futs:
-                item = active_futures.pop(fut)
-                try:
-                    res, transient_err = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    log(f"{item.target.repo}#{item.key.pr_number}: worker crash: {exc}", err=True)
-                    res = {
-                        "repo": item.target.repo,
-                        "pr": item.key.pr_number,
-                        "stage": item.key.stage,
-                        "status": "error",
-                    }
-                    transient_err = True
-                scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=now)
-                tracker.finish_job(item, res)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=cfg.budget.max_workers) as executor:
+            next_poll_at = 0.0
 
-            if now >= next_poll_at:
-                try:
-                    work_items, _, _, _ = _discover_review_items(
-                        cfg,
-                        work_dir,
-                        scheduler=scheduler,
-                        only_repo=only_repo,
-                    )
-                    rem_items, _, _, _ = _discover_remediation_items(
-                        cfg,
-                        work_dir,
-                        scheduler=scheduler,
-                        only_repo=only_repo,
-                    )
-                    work_items.extend(rem_items)
-                    if rem_items and cfg.local_roots:
-                        local_checkouts = discover_local_checkouts(cfg.local_roots)
-                    admitted = scheduler.select_dispatchable(work_items, now_monotonic=now)
-                    for item in admitted:
-                        if dry_run:
-                            log(
-                                f"dry-run: would dispatch {item.key.stage} for "
-                                f"{item.target.repo}#{item.key.pr_number} via {item.provider}"
-                            )
-                            continue
-                        scheduler.mark_started(item)
-                        tracker.start_job(item)
-                        fut = executor.submit(
-                            _execute_work_item,
-                            item,
-                            cfg,
-                            work_dir,
-                            slot_pool,
-                            local_checkouts=local_checkouts,
-                            stop_event=stop_event,
-                            tracker=tracker,
-                        )
-                        active_futures[fut] = item
-                except Exception as exc:  # noqa: BLE001
-                    log(f"daemon discovery error: {exc}", err=True)
+            while not stop_event.is_set():
+                now_mono = time.monotonic()
 
-                next_poll_at = time.monotonic() + interval_s
-                tracker.flush(mode="daemon")
-
-            wait_s = max(0.5, next_poll_at - time.monotonic())
-            if active_futures:
-                concurrent.futures.wait(
-                    list(active_futures.keys()),
-                    timeout=min(wait_s, 5.0),
-                    return_when=concurrent.futures.FIRST_COMPLETED,
-                )
-            else:
-                stop_event.wait(wait_s)
-
-        if active_futures:
-            log(f"waiting up to 1440s for {len(active_futures)} in-flight worker(s) to finish cleanly")
-            concurrent.futures.wait(list(active_futures.keys()), timeout=1440)
-            drain_now = time.monotonic()
-            for fut, item in list(active_futures.items()):
-                if fut.done():
-                    active_futures.pop(fut, None)
+                done_futs = [f for f in active_futures if f.done()]
+                any_finished = False
+                for fut in done_futs:
+                    any_finished = True
+                    item = active_futures.pop(fut)
                     try:
                         res, transient_err = fut.result()
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"{item.target.repo}#{item.key.pr_number}: worker crash: {exc}", err=True)
                         res = {
                             "repo": item.target.repo,
                             "pr": item.key.pr_number,
                             "stage": item.key.stage,
-                            "status": "interrupted",
+                            "status": "error",
+                            "detail": str(exc),
                         }
-                        transient_err = False
-                    scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=drain_now)
-                    tracker.finish_job(item, res)
+                        transient_err = True
+                    scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=now_mono)
+                    store.mark_finished(
+                        item.target.repo,
+                        item.key.pr_number,
+                        stage=str(res.get("stage") or item.key.stage),
+                        provider=item.provider,
+                        status=str(res.get("status") or "unknown"),
+                        duration_s=res.get("duration_s"),
+                        detail=str(res.get("detail") or ""),
+                        transient_error=transient_err,
+                        cooldown_s=float(cfg.budget.retry_cooldown_s),
+                    )
+                if any_finished:
+                    # Trigger a prompt sweep/reconcile soon after a worker finishes (unless in rate-limit backoff).
+                    if backoff.consecutive_errors == 0:
+                        next_poll_at = min(next_poll_at, time.monotonic() + 2.0)
 
-    tracker.flush(mode="daemon_stopped")
-    if sync_thread is not None:
-        sync_thread.join(timeout=5)
-    log("watcher daemon stopped cleanly")
+                if now_mono >= next_poll_at:
+                    try:
+                        sweep, _dirty, _unchanged, _pruned, _st_upd, _errs = _sweep_and_reconcile(
+                            cfg,
+                            work_dir,
+                            store,
+                            scheduler=scheduler,
+                            only_repo=only_repo,
+                            dry_run=dry_run,
+                        )
+                        work_items = _work_items_from_store(cfg, store, now_epoch=time.time(), only_repo=only_repo)
+                        if any(it.key.stage == "remediate" for it in work_items) and cfg.local_roots:
+                            local_checkouts = discover_local_checkouts(cfg.local_roots)
+                        admitted = scheduler.select_dispatchable(work_items, now_monotonic=now_mono)
+                        for item in admitted:
+                            if dry_run:
+                                log(
+                                    f"dry-run: would dispatch {item.key.stage} for "
+                                    f"{item.target.repo}#{item.key.pr_number} via {item.provider}"
+                                )
+                                continue
+                            scheduler.mark_started(item)
+                            store.mark_active(
+                                item.target.repo,
+                                item.key.pr_number,
+                                phase=_active_phase_name(item.key.stage),
+                                provider=item.provider,
+                                phase_desc=f"{_active_phase_name(item.key.stage)} via {item.provider} (starting)",
+                                head_sha=item.head_sha,
+                            )
+                            fut = executor.submit(
+                                _execute_work_item,
+                                item,
+                                cfg,
+                                work_dir,
+                                slot_pool,
+                                local_checkouts=local_checkouts,
+                                store=store,
+                                stop_event=stop_event,
+                            )
+                            active_futures[fut] = item
+
+                        rl_rem_raw = sweep.rate_limit.get("remaining")
+                        rl_rem = int(rl_rem_raw) if isinstance(rl_rem_raw, int) else None
+                        has_work = bool(active_futures) or store.has_active_or_queued(now_epoch=time.time())
+                        delay_s = backoff.next_delay_after_success(has_work=has_work, graphql_remaining=rl_rem)
+                    except SweepError as exc:
+                        delay_s = backoff.next_delay_after_error(jitter=True)
+                        backoff_until = dt.datetime.fromtimestamp(
+                            time.time() + delay_s, tz=dt.timezone.utc
+                        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        log(
+                            f"sweep {'rate-limited' if exc.rate_limited else 'error'}: {exc}; "
+                            f"backing off {delay_s:.1f}s until {backoff_until}",
+                            err=True,
+                        )
+                        store.set_meta(
+                            {
+                                "last_sweep_error": str(exc)[:300],
+                                "backoff_until": backoff_until,
+                            }
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        delay_s = backoff.next_delay_after_error(jitter=True)
+                        log(f"daemon tick error: {exc}; backing off {delay_s:.1f}s", err=True)
+                        store.set_meta({"last_sweep_error": str(exc)[:300]})
+
+                    next_poll_at = time.monotonic() + delay_s
+
+                wait_s = max(0.5, next_poll_at - time.monotonic())
+                if active_futures:
+                    concurrent.futures.wait(
+                        list(active_futures.keys()),
+                        timeout=min(wait_s, 5.0),
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                else:
+                    stop_event.wait(wait_s)
+
+            if active_futures:
+                log(f"waiting up to 1440s for {len(active_futures)} in-flight worker(s) to finish cleanly")
+                concurrent.futures.wait(list(active_futures.keys()), timeout=1440)
+                drain_now = time.monotonic()
+                for fut, item in list(active_futures.items()):
+                    if fut.done():
+                        active_futures.pop(fut, None)
+                        try:
+                            res, transient_err = fut.result()
+                        except Exception:  # noqa: BLE001
+                            res = {
+                                "repo": item.target.repo,
+                                "pr": item.key.pr_number,
+                                "stage": item.key.stage,
+                                "status": "interrupted",
+                            }
+                            transient_err = False
+                        scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=drain_now)
+                        store.mark_finished(
+                            item.target.repo,
+                            item.key.pr_number,
+                            stage=str(res.get("stage") or item.key.stage),
+                            provider=item.provider,
+                            status=str(res.get("status") or "interrupted"),
+                            duration_s=res.get("duration_s"),
+                            detail=str(res.get("detail") or ""),
+                            transient_error=transient_err,
+                            cooldown_s=float(cfg.budget.retry_cooldown_s),
+                        )
+
+        store.set_meta({"mode": "daemon_stopped"})
+    log("reconciler daemon stopped cleanly")
     return 0
 
 
@@ -1588,14 +1942,14 @@ def _read_proc_no_new_privs(pid: int | str = "self") -> int | None:
     return None
 
 
-def _query_systemd_unit(*, user_scope: bool) -> dict[str, Any] | None:
+def _query_systemd_unit(unit: str = "cross-review-watch.service", *, user_scope: bool) -> dict[str, Any] | None:
     cmd = ["systemctl"]
     if user_scope:
         cmd.append("--user")
     cmd.extend(
         [
             "show",
-            "cross-review-watch.service",
+            unit,
             "--property=ActiveState,MainPID,KillMode,LoadState",
         ]
     )
@@ -1625,7 +1979,7 @@ def _query_systemd_unit(*, user_scope: bool) -> dict[str, Any] | None:
     }
 
 
-def _inspect_systemd_daemon() -> dict[str, Any]:
+def _inspect_systemd_daemon(unit: str = "cross-review-watch.service") -> dict[str, Any]:
     fallback: dict[str, Any] = {
         "scope": "",
         "systemd_state": "unknown",
@@ -1635,10 +1989,10 @@ def _inspect_systemd_daemon() -> dict[str, Any]:
     }
     if not shutil.which("systemctl"):
         return fallback
-    user_info = _query_systemd_unit(user_scope=True)
+    user_info = _query_systemd_unit(unit, user_scope=True)
     if user_info and user_info["systemd_state"] == "active":
         return user_info
-    sys_info = _query_systemd_unit(user_scope=False)
+    sys_info = _query_systemd_unit(unit, user_scope=False)
     if sys_info and sys_info["systemd_state"] == "active":
         return sys_info
     if user_info:
@@ -1671,72 +2025,11 @@ def _provider_slot_usage(
     return out
 
 
-def _batch_fetch_reviewed_thread_counts(
-    prs: list[tuple[str, int]],
-    *,
-    expected_owner: str | None = None,
-) -> dict[tuple[str, int], tuple[int, str, str, bool]]:
-    """Fetch `(unresolved_threads, status_state, status_desc, trusted_review_posted)` in 1 GraphQL query per chunk."""
-    if not prs:
-        return {}
-    out: dict[tuple[str, int], tuple[int, str, str, bool]] = {}
-    for start in range(0, len(prs), 25):
-        chunk = prs[start : start + 25]
-        fields: list[str] = []
-        alias_map: dict[str, tuple[str, int]] = {}
-        for idx, (slug, num) in enumerate(chunk):
-            owner, name = slug.split("/", 1)
-            alias = f"p{idx}"
-            alias_map[alias] = (slug.lower(), num)
-            fields.append(
-                f'{alias}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ '
-                f"pullRequest(number: {num}) {{ "
-                "reviewThreads(first: 100) { nodes { isResolved } } "
-                "timelineItems(last: 30, itemTypes: [UNLABELED_EVENT]) { nodes { ... on UnlabeledEvent { createdAt label { name } } } } "
-                "reviews(last: 30) { nodes { body state submittedAt author { login } } } "
-                f'commits(last: 1) {{ nodes {{ commit {{ status {{ context(name: {json.dumps(cr.THREAD_STATUS_CONTEXT)}) {{ state description }} }} }} }} }} '
-                "} }"
-            )
-        query = "query { " + " ".join(fields) + " }"
-        try:
-            data = cr._graphql(query)
-        except Exception:  # noqa: BLE001
-            continue
-        for alias, key in alias_map.items():
-            pr_node = ((data.get(alias) or {}).get("pullRequest")) or {}
-            t_nodes = ((pr_node.get("reviewThreads") or {}).get("nodes")) or []
-            unresolved = sum(1 for t in t_nodes if isinstance(t, dict) and not t.get("isResolved"))
-            unlabeled_evs = ((pr_node.get("timelineItems") or {}).get("nodes")) or []
-            last_unlabeled = max(
-                (
-                    str(ev.get("createdAt") or "")
-                    for ev in unlabeled_evs
-                    if isinstance(ev, dict) and ((ev.get("label") or {}).get("name") in cr.STOP_LABELS)
-                ),
-                default="",
-            )
-            revs_raw = [r for r in (((pr_node.get("reviews") or {}).get("nodes")) or []) if isinstance(r, dict)]
-            eff_owner = expected_owner or key[0].split("/", 1)[0]
-            trusted_posted = any(
-                cr._is_trusted_posted_review(r, expected_owner=eff_owner, since_ts=last_unlabeled)[0]
-                for r in revs_raw
-            )
-            st_state, st_desc = "", ""
-            c_nodes = ((pr_node.get("commits") or {}).get("nodes")) or []
-            if c_nodes:
-                ctx = ((((c_nodes[0] or {}).get("commit") or {}).get("status") or {}).get("context")) or {}
-                if isinstance(ctx, dict) and ctx.get("state"):
-                    st_state = str(ctx["state"]).lower()
-                    st_desc = str(ctx.get("description") or "")
-            out[key] = (unresolved, st_state, st_desc, trusted_posted)
-    return out
-
-
 def _find_split_brain_workflows(cfg: WatchConfig) -> tuple[list[str], str]:
     """Check all watched repos in batched GraphQL queries for active `.github/workflows/cross-review.yml`."""
     conflicting: list[str] = []
-    for start in range(0, len(cfg.repos), 25):
-        chunk = cfg.repos[start : start + 25]
+    for start in range(0, len(cfg.repos), SWEEP_BATCH_SIZE):
+        chunk = cfg.repos[start : start + SWEEP_BATCH_SIZE]
         fields: list[str] = []
         alias_map: dict[str, str] = {}
         for idx, target in enumerate(chunk):
@@ -1745,8 +2038,8 @@ def _find_split_brain_workflows(cfg: WatchConfig) -> tuple[list[str], str]:
             alias_map[alias] = target.repo
             expr = f"{target.base}:.github/workflows/cross-review.yml"
             fields.append(
-                f'{alias}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ '
-                f'wf: object(expression: {json.dumps(expr)}) {{ ... on Blob {{ text }} }} '
+                f"{alias}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ "
+                f"wf: object(expression: {json.dumps(expr)}) {{ ... on Blob {{ text }} }} "
                 "}"
             )
         query = "query { " + " ".join(fields) + " }"
@@ -1763,180 +2056,229 @@ def _find_split_brain_workflows(cfg: WatchConfig) -> tuple[list[str], str]:
     return conflicting, ""
 
 
+def _status_from_live_sweep(
+    cfg: WatchConfig,
+    *,
+    only_repo: str | None = None,
+    in_flight_keys: set[tuple[str, int]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], str]:
+    queued: list[dict[str, Any]] = []
+    queued_rem: list[dict[str, Any]] = []
+    escalated: list[dict[str, Any]] = []
+    ready: list[dict[str, Any]] = []
+    untracked: list[dict[str, Any]] = []
+    rate_limit: dict[str, Any] = {}
+    github_error = ""
+    skip_keys = in_flight_keys or set()
+    by_slug = cfg.by_slug()
+
+    try:
+        sweep = sweep_open_prs(cfg, only_repo=only_repo, include_reviews=True)
+        rate_limit = sweep.rate_limit
+        if sweep.failed_repos:
+            github_error = "; ".join(f"{k}: {v}" for k, v in sorted(sweep.failed_repos.items())[:3])
+        for sp in sweep.prs:
+            target = by_slug.get(sp.repo.lower())
+            if target is None or (sp.repo.lower(), sp.pr_number) in skip_keys:
+                continue
+            mapping = dict(target.review_map or cfg.review_map or cr.DEFAULT_REVIEW_MAP)
+            author_fam, _ = cr._author_family_from_body(sp.body, mapping)
+            label_set = set(sp.labels)
+            trusted_posted = sweep.trusted_reviews_by_pr.get((sp.repo.lower(), sp.pr_number), False)
+            rec: dict[str, Any] = {
+                "repo": target.repo,
+                "pr": sp.pr_number,
+                "title": sp.title,
+                "labels": list(sp.labels),
+                "author_model": author_fam or "",
+                "unresolved_threads": sp.unresolved_threads,
+                "trusted_review_posted": trusted_posted,
+                "url": sp.url,
+            }
+            if cr.FAILED in label_set:
+                rec["blocker"] = cr.FAILED
+                escalated.append(rec)
+            elif cr.LABEL in label_set:
+                if author_fam and not trusted_posted:
+                    rec["blocker"] = "cross-reviewed with 0 reviews posted"
+                    escalated.append(rec)
+                elif sp.unresolved_threads > 0 or sp.live_status_state == "failure":
+                    has_stage2_stop = any(lbl in label_set for lbl in cr.STAGE2_STOP_LABELS)
+                    if (
+                        cfg.is_remediate_enabled(target)
+                        and author_fam
+                        and trusted_posted
+                        and not has_stage2_stop
+                    ):
+                        rec["next_stage"] = "remediate"
+                        rec["provider"] = author_fam
+                        rec["reason"] = (
+                            f"{sp.unresolved_threads} unresolved thread{'s' if sp.unresolved_threads != 1 else ''}"
+                            if sp.unresolved_threads > 0
+                            else (sp.live_status_desc or "off-diff finding(s)")
+                        )
+                        queued_rem.append(rec)
+                    else:
+                        if cr.REMEDIATION_FAILED in label_set:
+                            suffix = f" ({sp.unresolved_threads} unresolved)" if sp.unresolved_threads > 0 else ""
+                            rec["blocker"] = f"{cr.REMEDIATION_FAILED}{suffix}"
+                        elif sp.unresolved_threads > 0:
+                            rec["blocker"] = (
+                                f"{sp.unresolved_threads} unresolved thread{'s' if sp.unresolved_threads != 1 else ''}"
+                            )
+                        else:
+                            rec["blocker"] = sp.live_status_desc or "cross-review/threads failing"
+                        escalated.append(rec)
+                else:
+                    ready.append(rec)
+            elif author_fam is None or sp.base_ref != target.base:
+                untracked.append(rec)
+            else:
+                rec["next_stage"] = "review"
+                rec["provider"] = mapping[author_fam]
+                queued.append(rec)
+    except Exception as exc:  # noqa: BLE001
+        github_error = str(exc)
+
+    return queued, queued_rem, escalated, ready, untracked, rate_limit, github_error
+
+
 def collect_fleet_status(
     cfg: WatchConfig,
     work_dir: Path,
     *,
     only_repo: str | None = None,
     offline: bool = False,
+    live: bool = False,
 ) -> dict[str, Any]:
-    """Build a read-only fleet snapshot combining local daemon locks, `status.json`, and open GitHub PRs."""
+    """Build a read-only fleet status snapshot from local `state.db` (0 API calls) or `--live` GraphQL sweep."""
+    if only_repo and only_repo.lower() not in cfg.by_slug():
+        raise ValueError(f"--repo {only_repo!r} is not listed in config")
+
     now_dt = dt.datetime.now(dt.timezone.utc)
     locks_dir = work_dir / "locks"
     daemon_locked = _is_lock_held(work_dir / "watch-daemon.lock")
     once_locked = _is_lock_held(work_dir / "watch.lock")
     sysd = _inspect_systemd_daemon()
-    status_data = _read_status_file(work_dir)
     remediate_enabled = cfg.any_remediate_enabled()
     slots = _provider_slot_usage(locks_dir, cfg.budget, include_remediate=remediate_enabled)
 
+    db_path = _state_db_path(work_dir)
+    meta: dict[str, str] = {}
+    recent: list[dict[str, Any]] = []
+    db_prs: list[st.PrRecord] = []
+    has_db = db_path.is_file()
+
+    if has_db:
+        try:
+            with st.StateStore(db_path, read_only=True) as store:
+                meta = store.get_meta()
+                db_prs = store.list_prs(only_repo=only_repo)
+                recent = [
+                    {
+                        "repo": ev.repo,
+                        "pr": ev.pr_number,
+                        "stage": ev.stage,
+                        "provider": ev.provider,
+                        "status": ev.status,
+                        **({"duration_s": ev.duration_s} if ev.duration_s is not None else {}),
+                        **({"detail": ev.detail} if ev.detail else {}),
+                        "finished_at": ev.ts,
+                    }
+                    for ev in store.list_events(limit=10, only_repo=only_repo)
+                ]
+        except sqlite3.Error as exc:
+            meta = {"last_sweep_error": f"state.db read error: {exc}"}
+            has_db = False
+
     in_flight: list[dict[str, Any]] = []
     in_flight_keys: set[tuple[str, int]] = set()
-    for raw_job in status_data.get("in_flight") or []:
-        if not isinstance(raw_job, dict):
-            continue
-        rslug = str(raw_job.get("repo") or "").strip()
-        pr_num = raw_job.get("pr")
-        if not rslug or not isinstance(pr_num, int):
-            continue
-        if only_repo and rslug.lower() != only_repo.lower():
-            continue
-        pr_locked = _is_pr_locked(locks_dir, rslug, pr_num)
-        if not (daemon_locked or once_locked or pr_locked):
-            continue
-        started_str = str(raw_job.get("started_at") or "")
-        started_dt = _parse_iso_utc(started_str)
-        elapsed_s = round((now_dt - started_dt).total_seconds(), 1) if started_dt else None
-        in_flight_keys.add((rslug.lower(), pr_num))
-        in_flight.append(
-            {
-                "repo": rslug,
-                "pr": pr_num,
-                "stage": str(raw_job.get("stage") or "review"),
-                "provider": str(raw_job.get("provider") or ""),
-                "phase": str(raw_job.get("phase") or "running"),
-                "phase_desc": str(raw_job.get("phase_desc") or ""),
-                "started_at": started_str,
-                "elapsed_s": elapsed_s,
-                "url": f"https://github.com/{rslug}/pull/{pr_num}",
-            }
-        )
-
     queued: list[dict[str, Any]] = []
     queued_remediation: list[dict[str, Any]] = []
     escalated: list[dict[str, Any]] = []
     ready: list[dict[str, Any]] = []
     untracked: list[dict[str, Any]] = []
-    github_error = ""
-
-    if not offline:
-        by_slug = cfg.by_slug()
-        if only_repo:
-            target_one = by_slug.get(only_repo.lower())
-            if target_one is None:
-                raise ValueError(f"--repo {only_repo!r} is not listed in config")
-            by_slug = {only_repo.lower(): target_one}
-            q = f"is:pr is:open draft:false repo:{target_one.repo} author:{cfg.owner}"
-        else:
-            q = f"is:pr is:open draft:false author:{cfg.owner}"
+    github_error = meta.get("last_sweep_error", "")
+    rate_limit: dict[str, Any] = {}
+    if meta.get("graphql_remaining"):
         try:
-            encoded = urllib.parse.quote(q, safe="")
-            raw = cr.gh(f"search/issues?q={encoded}&sort=updated&order=desc&per_page=100")
-            items = (json.loads(raw) or {}).get("items") or []
-            parsed_items: list[tuple[RepoTarget, int, list[str], str, str, str | None, dict[str, str]]] = []
-            reviewed_pairs: list[tuple[str, int]] = []
+            rate_limit["remaining"] = int(meta["graphql_remaining"])
+        except ValueError:
+            pass
+    if meta.get("graphql_reset_at"):
+        rate_limit["resetAt"] = meta["graphql_reset_at"]
 
-            for item in items:
-                slug = _slug_from_repository_url(str(item.get("repository_url") or ""))
-                target = by_slug.get(slug.lower())
-                if target is None:
-                    continue
-                num = item.get("number")
-                if not isinstance(num, int) or num <= 0:
-                    continue
-                labels = sorted(
-                    str(lbl.get("name") or "")
-                    for lbl in (item.get("labels") or [])
-                    if isinstance(lbl, dict) and lbl.get("name")
-                )
-                title = str(item.get("title") or "")
-                url = str(item.get("html_url") or f"https://github.com/{target.repo}/pull/{num}")
-                body = str(item.get("body") or "")
-                mapping = dict(target.review_map or cfg.review_map or cr.DEFAULT_REVIEW_MAP)
-                author_fam, _ = cr._author_family_from_body(body, mapping)
-
-                if (target.repo.lower(), num) in in_flight_keys:
-                    for job in in_flight:
-                        if job["repo"].lower() == target.repo.lower() and job["pr"] == num:
-                            job["title"] = title
-                            job["labels"] = labels
-                    continue
-
-                if cr.LABEL in labels and cr.FAILED not in labels:
-                    reviewed_pairs.append((target.repo, num))
-                parsed_items.append((target, num, labels, title, url, author_fam, mapping))
-
-            thread_info = _batch_fetch_reviewed_thread_counts(reviewed_pairs, expected_owner=cfg.owner)
-
-            for target, num, labels, title, url, author_fam, mapping in parsed_items:
-                label_set = set(labels)
-                rec: dict[str, Any] = {
-                    "repo": target.repo,
-                    "pr": num,
-                    "title": title,
-                    "labels": labels,
-                    "author_model": author_fam or "",
-                    "url": url,
+    for row in db_prs:
+        if row.phase in st.ACTIVE_PHASES:
+            pr_locked = _is_pr_locked(locks_dir, row.repo, row.pr_number)
+            if not (daemon_locked or once_locked or pr_locked):
+                continue
+            started_dt = _parse_iso_utc(row.started_at)
+            elapsed_s = round((now_dt - started_dt).total_seconds(), 1) if started_dt else None
+            stage = "remediate" if row.phase == "remediating" else ("escalate" if row.phase == "escalating" else "review")
+            in_flight_keys.add((row.repo.lower(), row.pr_number))
+            in_flight.append(
+                {
+                    "repo": row.repo,
+                    "pr": row.pr_number,
+                    "stage": stage,
+                    "provider": row.provider,
+                    "phase": row.phase_desc or row.phase,
+                    "title": row.title,
+                    "started_at": row.started_at,
+                    "elapsed_s": elapsed_s,
+                    "url": row.url,
                 }
-                if cr.FAILED in label_set:
-                    rec["blocker"] = cr.FAILED
-                    escalated.append(rec)
-                elif cr.LABEL in label_set:
-                    info = thread_info.get((target.repo.lower(), num))
-                    if info is None:
-                        rec["blocker"] = "thread count unknown (GraphQL error)"
-                        escalated.append(rec)
-                    else:
-                        unresolved, st_state, st_desc, trusted_posted = info
-                        rec["unresolved_threads"] = unresolved
-                        rec["trusted_review_posted"] = trusted_posted
-                        if author_fam and not trusted_posted:
-                            rec["blocker"] = "cross-reviewed with 0 reviews posted"
-                            escalated.append(rec)
-                        elif unresolved > 0 or st_state == "failure":
-                            has_stage2_stop = any(lbl in label_set for lbl in cr.STAGE2_STOP_LABELS)
-                            if (
-                                cfg.is_remediate_enabled(target)
-                                and author_fam
-                                and trusted_posted
-                                and not has_stage2_stop
-                            ):
-                                rec["next_stage"] = "remediate"
-                                rec["provider"] = author_fam
-                                rec["reason"] = (
-                                    f"{unresolved} unresolved thread{'s' if unresolved != 1 else ''}"
-                                    if unresolved > 0
-                                    else (st_desc or "off-diff finding(s)")
-                                )
-                                queued_remediation.append(rec)
-                            else:
-                                if cr.REMEDIATION_FAILED in label_set:
-                                    suffix = f" ({unresolved} unresolved)" if unresolved > 0 else ""
-                                    rec["blocker"] = f"{cr.REMEDIATION_FAILED}{suffix}"
-                                elif unresolved > 0:
-                                    rec["blocker"] = f"{unresolved} unresolved thread{'s' if unresolved != 1 else ''}"
-                                else:
-                                    rec["blocker"] = st_desc or "cross-review/threads failing"
-                                escalated.append(rec)
-                        else:
-                            ready.append(rec)
-                elif author_fam is None:
-                    untracked.append(rec)
-                else:
-                    rec["next_stage"] = "review"
-                    rec["provider"] = mapping[author_fam]
-                    queued.append(rec)
-        except Exception as exc:  # noqa: BLE001
-            github_error = str(exc)
+            )
 
-    recent = [
-        r
-        for r in (status_data.get("recent_results") or [])
-        if isinstance(r, dict) and (not only_repo or str(r.get("repo") or "").lower() == only_repo.lower())
-    ][:10]
+    use_live = live or (not has_db and not offline)
+    source = "live_graphql" if use_live else ("state.db" if has_db else "offline_empty")
+
+    if use_live:
+        queued, queued_remediation, escalated, ready, untracked, live_rl, live_err = _status_from_live_sweep(
+            cfg, only_repo=only_repo, in_flight_keys=in_flight_keys
+        )
+        if live_rl:
+            rate_limit = live_rl
+        github_error = live_err
+    elif has_db:
+        for row in db_prs:
+            if (row.repo.lower(), row.pr_number) in in_flight_keys:
+                continue
+            rec: dict[str, Any] = {
+                "repo": row.repo,
+                "pr": row.pr_number,
+                "title": row.title,
+                "labels": list(row.labels),
+                "author_model": row.author_model,
+                "unresolved_threads": row.unresolved_threads,
+                "trusted_review_posted": row.trusted_review_posted,
+                "url": row.url,
+            }
+            if row.phase in ("queued_review", "dirty"):
+                rec["next_stage"] = "review" if row.phase == "queued_review" else "reconcile"
+                rec["provider"] = row.provider or "pending"
+                queued.append(rec)
+            elif row.phase in ("queued_remediate", "queued_escalate"):
+                rec["next_stage"] = "escalate" if row.phase == "queued_escalate" else "remediate"
+                rec["provider"] = row.provider
+                rec["reason"] = (
+                    f"{row.unresolved_threads} unresolved thread{'s' if row.unresolved_threads != 1 else ''}"
+                    if row.unresolved_threads > 0 and row.phase == "queued_remediate"
+                    else row.reason
+                )
+                queued_remediation.append(rec)
+            elif row.phase == "ready":
+                ready.append(rec)
+            elif row.phase == "waiting":
+                rec["blocker"] = row.reason or "needs author / operator"
+                escalated.append(rec)
+            else:
+                untracked.append(rec)
 
     return {
         "timestamp": _now_iso(),
+        "source": source,
         "daemon": {
             "running": daemon_locked or sysd["systemd_state"] == "active",
             "lock_held": daemon_locked,
@@ -1944,8 +2286,10 @@ def collect_fleet_status(
             "main_pid": sysd["main_pid"],
             "kill_mode": sysd["kill_mode"],
             "apparmor": sysd["apparmor"],
-            "last_status_at": str(status_data.get("timestamp") or ""),
+            "last_status_at": meta.get("last_sweep_at", ""),
             "remediate_enabled": remediate_enabled,
+            "backoff_until": meta.get("backoff_until", ""),
+            "graphql_rate_limit": rate_limit,
             "provider_slots": slots,
         },
         "in_flight": in_flight,
@@ -1967,19 +2311,25 @@ def format_fleet_status(report: dict[str, Any]) -> str:
     slots = d["provider_slots"]
     slot_str = ", ".join(f"{k} {v['busy']}/{v['capacity']}" for k, v in sorted(slots.items()))
     poll_str = d["last_status_at"] or "never"
+    rl = d.get("graphql_rate_limit") or {}
+    rl_str = f" | graphql: {rl['remaining']}/5000" if "remaining" in rl else ""
+    src_str = f" | src: {report.get('source', 'state.db')}"
     lines = [
-        f"DAEMON   {state_word} ({pid_part}{aa_part}) | slots: {slot_str} | last poll: {poll_str}"
+        f"DAEMON   {state_word} ({pid_part}{aa_part}) | slots: {slot_str} | last sweep: {poll_str}{rl_str}{src_str}"
     ]
+    if d.get("backoff_until"):
+        lines.append(f"BACKOFF  until {d['backoff_until']}")
     if report.get("github_error"):
-        lines.append(f"GITHUB   offline/unavailable ({report['github_error']})")
+        lines.append(f"GITHUB   error ({report['github_error']})")
 
     lines.append(f"IN FLIGHT ({len(report['in_flight'])})")
     if report["in_flight"]:
         for j in report["in_flight"]:
             ref = f"{j['repo']}#{j['pr']}"
             stage = str(j.get("stage") or "review")
+            phase_txt = str(j.get("phase") or "running")[:20]
             lines.append(
-                f"  {ref:<32} {stage:<10} ({j['provider']})  {j['phase']:<10} {_fmt_elapsed(j['elapsed_s']):<8} {j['url']}"
+                f"  {ref:<32} {stage:<10} ({j['provider']})  {phase_txt:<20} {_fmt_elapsed(j['elapsed_s']):<8} {j['url']}"
             )
     else:
         lines.append("  none")
@@ -1988,7 +2338,7 @@ def format_fleet_status(report: dict[str, Any]) -> str:
     if report["queued"]:
         for q in report["queued"]:
             ref = f"{q['repo']}#{q['pr']}"
-            lines.append(f"  {ref:<32} review    ({q['provider']})  {q['url']}")
+            lines.append(f"  {ref:<32} {q.get('next_stage', 'review'):<9} ({q['provider']})  {q['url']}")
     else:
         lines.append("  none")
 
@@ -1998,8 +2348,10 @@ def format_fleet_status(report: dict[str, Any]) -> str:
         if qrem:
             for q in qrem:
                 ref = f"{q['repo']}#{q['pr']}"
-                reason = str(q.get("reason") or "")
-                lines.append(f"  {ref:<32} remediate ({q['provider']})  {reason:<20} {q['url']}")
+                reason = str(q.get("reason") or "")[:24]
+                lines.append(
+                    f"  {ref:<32} {q.get('next_stage', 'remediate'):<9} ({q['provider']})  {reason:<24} {q['url']}"
+                )
         else:
             lines.append("  none")
 
@@ -2007,7 +2359,7 @@ def format_fleet_status(report: dict[str, Any]) -> str:
     if report["escalated"]:
         for e in report["escalated"]:
             ref = f"{e['repo']}#{e['pr']}"
-            lines.append(f"  {ref:<32} {e['blocker']:<28} {e['url']}")
+            lines.append(f"  {ref:<32} {e['blocker']:<34} {e['url']}")
     else:
         lines.append("  none")
 
@@ -2030,8 +2382,7 @@ def format_fleet_status(report: dict[str, Any]) -> str:
 
 
 def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> dict[str, Any]:
-    """Run deterministic host, AppArmor, systemd unit, split-brain workflow, and reviewer CLI preflight."""
-    del work_dir
+    """Run deterministic host, AppArmor, systemd unit, SQLite store, split-brain workflow, and CLI preflight."""
     checks: list[dict[str, Any]] = []
 
     def _add(name: str, status: str, detail: str) -> None:
@@ -2045,7 +2396,7 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
         else:
             _add("process_apparmor", "ok", f"AppArmor profile='{aa}', NoNewPrivs={nnp}")
 
-        sysd = _inspect_systemd_daemon()
+        sysd = _inspect_systemd_daemon("cross-review-watch.service")
         if sysd["systemd_state"] == "active" and sysd["main_pid"] > 0:
             if "unprivileged_userns" in sysd["apparmor"]:
                 _add(
@@ -2069,8 +2420,33 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
                 )
         else:
             _add("daemon_service", "warn", f"cross-review-watch.service state={sysd['systemd_state']}")
+
+        legacy_timer = _inspect_systemd_daemon("cross-review-threads.timer")
+        if legacy_timer["systemd_state"] == "active":
+            _add(
+                "legacy_threads_timer",
+                "warn",
+                "legacy cross-review-threads.timer is still active (re-run install-systemd.sh to retire it; "
+                "the reconciler daemon now syncs thread statuses inline)",
+            )
     else:
         _add("host_platform", "ok", f"non-Linux platform ({sys.platform})")
+
+    db_path = _state_db_path(work_dir)
+    if db_path.is_file():
+        try:
+            with st.StateStore(db_path, read_only=True) as store:
+                prs_cnt = len(store.list_prs())
+                meta = store.get_meta()
+            _add(
+                "state_db",
+                "ok",
+                f"{db_path} readable ({prs_cnt} open PR(s) tracked, last_sweep={meta.get('last_sweep_at') or 'never'})",
+            )
+        except sqlite3.Error as exc:
+            _add("state_db", "fail", f"{db_path} unreadable: {exc}")
+    else:
+        _add("state_db", "ok", f"{db_path} will initialize on first daemon/tick run")
 
     git_bin = shutil.which("git")
     if not git_bin:
@@ -2145,13 +2521,13 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
         else:
             _add("split_brain_workflows", "ok", f"0/{len(cfg.repos)} watched repo(s) have conflicting cross-review.yml")
 
-    if cfg.any_remediate_enabled():
+    if rem_on:
         local_map = discover_local_checkouts(cfg.local_roots)
         matched = sum(1 for r in cfg.repos if r.repo.lower() in local_map)
         _add(
             "stage2_remediation",
             "ok",
-            f"enabled (max_remediations={cfg.budget.max_remediations}, "
+            f"enabled (max_remediations={cfg.budget.max_remediations}, disjoint_repos=1, "
             f"local_checkouts={matched}/{len(cfg.repos)})",
         )
 
@@ -2171,12 +2547,12 @@ def format_doctor_report(report: dict[str, Any]) -> str:
     lines = [f"DOCTOR   {'PASS' if report['ok'] else 'FAIL'} ({report['timestamp']})"]
     for c in report["checks"]:
         tag = c["status"].upper()
-        lines.append(f"  [{tag:<4}] {c['name']:<20} {c['detail']}")
+        lines.append(f"  [{tag:<4}] {c['name']:<21} {c['detail']}")
     return "\n".join(lines)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Deployable read-only cross-model PR review watcher.")
+    p = argparse.ArgumentParser(description="Single-process cross-model PR review & remediation reconciler.")
     p.add_argument(
         "--config",
         default=os.environ.get("CROSS_REVIEW_CONFIG", ""),
@@ -2185,11 +2561,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--work-dir",
         default="",
-        help="Lock and status directory (or set CROSS_REVIEW_WORK_DIR)",
+        help="SQLite state.db, lock, and ephemeral checkout directory (or set CROSS_REVIEW_WORK_DIR)",
     )
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--once", action="store_true", help="Run one bounded-parallel review pass and exit (default)")
-    mode.add_argument("--daemon", action="store_true", help="Run non-blocking continuous supervisor until SIGTERM/SIGINT")
+    mode.add_argument("--once", action="store_true", help="Run one batched-GraphQL reconcile pass and exit (default)")
+    mode.add_argument("--daemon", action="store_true", help="Run continuous reconciler daemon until SIGTERM/SIGINT")
     mode.add_argument(
         "--ensure-labels",
         action="store_true",
@@ -2198,41 +2574,46 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--sync-thread-status",
         action="store_true",
-        help="Only sync cross-review/threads commit statuses on open PRs",
+        help="One-shot sync of cross-review/threads commit statuses across open PRs",
     )
     mode.add_argument(
         "--status",
         action="store_true",
-        help="Show live fleet daemon health, in-flight reviews, queued/blocked/ready PRs, and recent runs",
+        help="Show live fleet status instantly from local state.db (pass --live for a fresh GraphQL sweep)",
     )
     mode.add_argument(
         "--doctor",
         action="store_true",
-        help="Verify host AppArmor, systemd unit, and gh/claude/agy CLI readiness",
+        help="Verify host AppArmor, systemd unit, state.db, split-brain workflows, and gh/claude/agy readiness",
     )
     p.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON output for --status or --doctor")
+    p.add_argument("--live", action="store_true", help="Run a fresh batched GraphQL sweep in --status mode")
     p.add_argument("--offline", action="store_true", help="Skip live GitHub API calls in --status or --doctor")
     p.add_argument(
         "--interval",
         type=int,
         default=int(os.environ.get("CROSS_REVIEW_INTERVAL", str(DEFAULT_INTERVAL_S))),
-        help=f"Seconds between discovery polls in --daemon mode (default {DEFAULT_INTERVAL_S})",
+        help=f"Seconds between sweeps when work is active/queued in --daemon mode (default {DEFAULT_INTERVAL_S})",
+    )
+    p.add_argument(
+        "--idle-interval",
+        type=int,
+        default=int(os.environ.get("CROSS_REVIEW_IDLE_INTERVAL", str(DEFAULT_IDLE_INTERVAL_S))),
+        help=f"Seconds between sweeps when all PRs are idle/ready in --daemon mode (default {DEFAULT_IDLE_INTERVAL_S})",
     )
     p.add_argument(
         "--thread-sync-interval",
         type=int,
-        default=int(
-            os.environ.get("CROSS_REVIEW_THREAD_SYNC_INTERVAL", str(DEFAULT_THREAD_SYNC_INTERVAL_S))
-        ),
-        help=f"Seconds between background thread-status syncs in --daemon mode (default {DEFAULT_THREAD_SYNC_INTERVAL_S})",
+        default=DEFAULT_INTERVAL_S,
+        help=argparse.SUPPRESS,
     )
     p.add_argument(
         "--no-thread-sync",
         action="store_true",
-        help="Skip thread-status syncing during --once/--daemon (use when a separate --sync-thread-status timer runs)",
+        help=argparse.SUPPRESS,
     )
     p.add_argument("--repo", default="", help="Restrict this run to one configured owner/repo")
-    p.add_argument("--dry-run", action="store_true", help="Discover and route PRs without invoking reviewers or posting")
+    p.add_argument("--dry-run", action="store_true", help="Reconcile and preview actions without invoking models or posting")
     return p
 
 
@@ -2277,7 +2658,9 @@ def main(argv: list[str]) -> int:
 
     if args.status:
         try:
-            report = collect_fleet_status(cfg, work_dir, only_repo=only_repo, offline=args.offline)
+            report = collect_fleet_status(
+                cfg, work_dir, only_repo=only_repo, offline=args.offline, live=args.live
+            )
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -2307,8 +2690,8 @@ def main(argv: list[str]) -> int:
         if args.interval < 10:
             print("error: --interval must be >= 10 seconds", file=sys.stderr)
             return 2
-        if not args.no_thread_sync and args.thread_sync_interval < 10:
-            print("error: --thread-sync-interval must be >= 10 seconds", file=sys.stderr)
+        if args.idle_interval < args.interval:
+            print("error: --idle-interval must be >= --interval", file=sys.stderr)
             return 2
         try:
             with watcher_lock(work_dir, "watch-daemon.lock"):
@@ -2316,10 +2699,9 @@ def main(argv: list[str]) -> int:
                     cfg,
                     work_dir,
                     interval_s=args.interval,
-                    thread_sync_interval_s=args.thread_sync_interval,
+                    idle_interval_s=args.idle_interval,
                     only_repo=only_repo,
                     dry_run=args.dry_run,
-                    no_thread_sync=args.no_thread_sync,
                 )
         except cr.LockBusyError:
             log("daemon already running (holds watch-daemon.lock)", err=True)
@@ -2332,7 +2714,6 @@ def main(argv: list[str]) -> int:
                 work_dir,
                 only_repo=only_repo,
                 dry_run=args.dry_run,
-                sync_threads=not args.no_thread_sync,
             )
     except cr.LockBusyError:
         log("tick skipped: another --once watcher tick holds watch.lock")

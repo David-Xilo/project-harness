@@ -63,22 +63,37 @@ backed by an exhaustive Lean 4 formal proof over all 12,288 protocol states.
    `skip`. Removing a stop label as the repository owner is the explicit one-shot retry
    trigger.
 
-## Deployable watcher mode (sole runner, zero workflow files in target repos)
+## Deployable single-process reconciler (sole runner, zero workflow files in target repos)
 
 Run [watch.py](watch.py) from `project-harness` (on a laptop or server) as the **sole**
-review runner across many repositories and submodules with zero workflow files, zero
-self-hosted Actions runners, zero per-repo secrets, and zero build-cache dependencies
-(ephemeral shallow read-only checkouts are deleted immediately after each review):
+review and Stage-2 remediation runner across many repositories and submodules with zero
+workflow files, zero self-hosted Actions runners, zero per-repo secrets, and zero REST
+`/search/issues` polling:
+
+- **One batched GraphQL sweep (`sweep_open_prs`):** queries up to 25 configured repos per
+  HTTP request (`repository { pullRequests(states: [OPEN]) }` + `rateLimit`), never hitting
+  the Search API secondary rate limit, with adaptive cadence (20s active / 60s idle) and
+  exponential backoff with jitter on errors.
+- **Lightweight stdlib SQLite WAL state store ([state.py](state.py), `state.db`):** tracks
+  open PRs with a change-detection fingerprint, skips untouched `ready`/`waiting` PRs with
+  zero extra API calls, prunes merged/closed PRs automatically, reconciles `cross-review/threads`
+  commit statuses inline, recovers interrupted in-flight rows cleanly on restart, and serves
+  instant zero-API-call `cross-review-status` (`--live` forces a fresh batched sweep).
+- **Disjoint-repo Stage-2 concurrency:** `max_remediations` (e.g. `2`) allows concurrent
+  remediation across distinct repositories (still at most 1 active remediation per repo and
+  bounded by `max_per_provider`), hydrating local `.lake/packages` and `.lake/build` caches
+  read-only for fast incremental Lean builds.
 
 1. Copy [watch.example.json](watch.example.json) to a gitignored config file (such as
    `local/watch-repos.json` locally, or `/etc/cross-review/repos.json` on a server).
-2. Ensure both stop labels exist across configured repositories:
+2. Ensure all four stop labels exist across configured repositories:
    ```sh
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --ensure-labels
    ```
-3. Check live fleet status, run host preflight, preview routing, or run one pass:
+3. Check instant fleet status, run host preflight, preview routing, or run one pass:
    ```sh
-   cross-review-status
+   cross-review-status            # instant read from state.db (0 GitHub calls)
+   cross-review-status --live     # fresh batched GraphQL sweep
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --doctor
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --dry-run
    python3 -I shared/cross-review/watch.py --config local/watch-repos.json --once
@@ -88,10 +103,9 @@ self-hosted Actions runners, zero per-repo secrets, and zero build-cache depende
    by `install-systemd.sh --user`) for zero-flag fleet status and version-matched thread/off-diff
    resolution across every repository.
 4. **Deploy on a laptop (`systemd --user`, zero `sudo`) or Linux server (`systemd --system`):**
-   installs `cross-review-watch.service` (`Type=simple`, `KillMode=mixed`, `Restart=always`,
-   `StartLimitIntervalSec=0`, 20s poll interval with per-provider `flock` slot pools and
-   round-robin repo fairness) plus an independent `cross-review-threads.timer` (20s
-   thread-status sync):
+   installs the single `cross-review-watch.service` unit (`Type=simple`, `KillMode=mixed`,
+   `Restart=always`, `StartLimitIntervalSec=0`, adaptive 20s/60s cadence) and retires any
+   legacy `cross-review-threads.timer`:
    ```sh
    ./shared/cross-review/deploy/install-systemd.sh --config /abs/path/to/watch-repos.json --user
    # Or on a cloud Linux VM:

@@ -3952,20 +3952,28 @@ def _hydrate_offline_lean_packages(
     *,
     git_dir: Path,
 ) -> None:
-    """Copy read-only `.lake/packages` caches from `local_repo` into `checkout_dir` for offline Lean builds."""
+    """Copy read-only `.lake/packages` and `.lake/build` caches from `local_repo` for fast offline Lean builds."""
     if local_repo is None:
         return
+    local_real = local_repo.resolve()
+    checkout_real = checkout_dir.resolve()
     hydrated = False
-    for rel in ("lean/.lake/packages", ".lake/packages"):
+    for rel in ("lean/.lake/packages", "lean/.lake/build", ".lake/packages", ".lake/build"):
         src = local_repo / rel
         dst = checkout_dir / rel
-        if src.is_dir() and not dst.exists():
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src, dst, symlinks=True)
-                hydrated = True
-            except OSError:
-                shutil.rmtree(dst, ignore_errors=True)
+        if not src.is_dir() or src.is_symlink() or dst.exists() or dst.is_symlink():
+            continue
+        try:
+            if not src.resolve().is_relative_to(local_real):
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.parent.is_symlink() or not dst.parent.resolve().is_relative_to(checkout_real):
+                continue
+            shutil.copytree(src, dst, symlinks=True)
+            _strip_escaping_symlinks(dst.parent)
+            hydrated = True
+        except OSError:
+            shutil.rmtree(dst, ignore_errors=True)
     if hydrated:
         exclude = git_dir / "info" / "exclude"
         try:

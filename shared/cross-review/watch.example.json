@@ -11,7 +11,7 @@
   "max_workers": 4,
   "max_per_provider": 2,
   "remediate": false,
-  "max_remediations": 1,
+  "max_remediations": 2,
   "local_roots": [
     "~/projects"
   ],
