@@ -1,7 +1,7 @@
 """Exhaustive differential conformance & formal verification tests against `CrossReviewSpec` (Lean 4).
 
-Verifies 100% state-space agreement across all 36,864 Lean-exported states in
-`shared/cross-review/lean/spec-vectors.json` (the entire 2-stage + CodeQL `PrState` universe) against:
+Verifies 100% state-space agreement across all 73,728 Lean-exported states in
+`shared/cross-review/lean/spec-vectors.json` (the entire 2-stage + CodeQL + protected-finding `PrState` universe) against:
   1. `crossreview.plan_pr_action` (`remediate_enabled=False`, `remediate_enabled=True`, and `allow_failed=True`)
   2. `crossreview._desired_gate_status` (idle and active reviewing/remediating `pending` phases)
   3. `watch.WorkScheduler` + `watch.plan_daemon_dispatch` (Stage 1 and Stage 2)
@@ -52,7 +52,7 @@ def _strip_lean_comments(src: str) -> str:
     return re.sub(r"--[^\n]*", "", text)
 
 
-def _make_threads(unresolved_n: int) -> tuple:
+def _make_threads(unresolved_n: int, *, first_protected: bool = False) -> tuple:
     opener = cr.TrustedComment(
         comment_id="C_OPEN",
         author_login="David-Xilo",
@@ -63,7 +63,7 @@ def _make_threads(unresolved_n: int) -> tuple:
     return tuple(
         cr.TrustedThread(
             thread_id=f"T_U_{idx}",
-            path="src/lib.py",
+            path="AGENTS.md" if (first_protected and idx == 0) else "src/lib.py",
             line=idx + 1,
             is_resolved=False,
             opening_comment=opener,
@@ -83,16 +83,26 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         labels.add(cr.REMEDIATED)
 
     body = "Summary\n\nAuthor-model: gemini\n" if vec["hasAuthorModel"] else "Manual change\n"
+    ftp = bool(vec["findingsTouchProtected"])
+    unres_n = int(vec["unresolvedThreads"])
+    off_n = int(vec["unaddressedOffDiff"])
+    cq_state = vec.get("codeql", "clean")
+
+    # Place protected finding target on whichever active finding kind exists when findingsTouchProtected=True,
+    # keeping non-protected paths on all active findings when findingsTouchProtected=False.
+    thread_prot = ftp and unres_n > 0
+    off_prot = ftp and not thread_prot and off_n > 0
+    cq_prot = ftp and not thread_prot and not off_prot and cq_state == "failing"
+
     off_diff = tuple(
         cr.OffDiffFinding(
             review_id=f"R_{i}",
             submitted_at="2026-12-04T10:00:00Z",
-            body=f"`a.py` **medium**: item {i}",
+            body=f"`{'AGENTS.md' if (off_prot and i == 0) else 'a.py'}` **medium**: item {i}",
         )
-        for i in range(vec["unaddressedOffDiff"])
+        for i in range(off_n)
     )
-    changed_files = ("AGENTS.md",) if vec["touchesProtected"] else ("src/lib.py",)
-    cq_state = vec.get("codeql", "clean")
+    changed_files = ("AGENTS.md", "src/lib.py") if vec["touchesProtected"] else ("src/lib.py",)
     failing_checks = (
         (
             cr.CheckRunSummary(
@@ -101,6 +111,22 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
                 conclusion="FAILURE",
                 app_slug="github-advanced-security",
                 database_id=300,
+            ),
+        )
+        if cq_state == "failing"
+        else ()
+    )
+    codeql_findings = (
+        (
+            cr.CodeqlFinding(
+                check_name="CodeQL",
+                check_run_id=300,
+                path="AGENTS.md" if cq_prot else "src/lib.py",
+                start_line=1,
+                end_line=1,
+                level="failure",
+                title="py/test-alert",
+                message="alert",
             ),
         )
         if cq_state == "failing"
@@ -138,7 +164,7 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         changed_files=changed_files,
         last_stage1_unlabeled_at="",
         trusted_reviews_since_reset=frozenset({"claude"}) if vec["trustedReviewPosted"] else frozenset(),
-        trusted_threads=_make_threads(vec["unresolvedThreads"]),
+        trusted_threads=_make_threads(unres_n, first_protected=thread_prot),
         other_unresolved_threads=0,
         off_diff_findings=off_diff,
         live_thread_status=None,
@@ -146,6 +172,7 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         ci_rollup_state="FAILURE" if cq_state == "failing" else ("PENDING" if cq_state == "pending" else "SUCCESS"),
         failing_checks=failing_checks,
         pending_checks=pending_checks,
+        codeql_findings=codeql_findings,
     )
     policy = cr.RepoPolicy(
         repo_slug="David-Xilo/demo",
@@ -185,7 +212,34 @@ class FormalConformanceTests(unittest.TestCase):
         raw = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and "columns" in raw and "rows" in raw:
             cols = raw["columns"]
-            cls.vectors = [dict(zip(cols, row, strict=True)) for row in raw["rows"]]
+            enums = raw.get("enums") or {}
+            bool_cols = {
+                "isOpen",
+                "isDraft",
+                "sameRepoSafeHead",
+                "baseMatches",
+                "hasAuthorModel",
+                "lblReviewed",
+                "lblReviewFailed",
+                "lblStage2Stop",
+                "touchesProtected",
+                "findingsTouchProtected",
+                "trustedReviewPosted",
+                "hubMerge",
+                "hubMergeOverride",
+            }
+            decoded = []
+            for row in raw["rows"]:
+                item = {}
+                for col, val in zip(cols, row, strict=True):
+                    if col in enums and isinstance(val, int):
+                        item[col] = enums[col][val]
+                    elif col in bool_cols:
+                        item[col] = bool(val)
+                    else:
+                        item[col] = val
+                decoded.append(item)
+            cls.vectors = decoded
         else:
             cls.vectors = raw
 
@@ -208,6 +262,8 @@ class FormalConformanceTests(unittest.TestCase):
             "stop_labels_block_automation",
             "codeql_pending_waits_before_stage2",
             "protected_paths_block_remediation",
+            "hub_merge_rejects_protected_diff",
+            "protected_diff_allows_remediation_when_findings_clean",
             "in_flight_blocks_daemon_dispatch",
             "sigterm_never_poisons_stop_labels",
             "sigterm_after_start_recovers_dispatch",
@@ -227,8 +283,8 @@ class FormalConformanceTests(unittest.TestCase):
         for thm in expected_theorems:
             self.assertIn(f"theorem {thm}", proofs_src)
 
-    def test_exhaustive_36864_state_conformance_plan_gate_and_daemon_dispatch(self) -> None:
-        self.assertEqual(len(self.vectors), 36864)
+    def test_exhaustive_73728_state_conformance_plan_gate_and_daemon_dispatch(self) -> None:
+        self.assertEqual(len(self.vectors), 73728)
         dummy_target = watch.RepoTarget(repo="David-Xilo/demo", base="development")
 
         for idx, vec in enumerate(self.vectors):
@@ -251,6 +307,7 @@ class FormalConformanceTests(unittest.TestCase):
             if (
                 not vec["lblStage2Stop"]
                 and not vec["touchesProtected"]
+                and not vec["findingsTouchProtected"]
                 and vec["codeql"] == "clean"
                 and vec["worker"] == "idle"
             ):

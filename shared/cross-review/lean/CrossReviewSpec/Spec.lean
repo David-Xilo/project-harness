@@ -77,6 +77,7 @@ structure PrState where
   lblReviewFailed : Bool
   lblStage2Stop : Bool
   touchesProtected : Bool
+  findingsTouchProtected : Bool
   unresolvedThreads : CountClass
   unaddressedOffDiff : CountClass
   codeql : CodeqlStatus
@@ -104,7 +105,7 @@ def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : Pl
       if s.codeql == .pending then
         .skip
       else if hasFindings s then
-        if s.touchesProtected then .escalateProtected else .remediate
+        if s.findingsTouchProtected then .escalateProtected else .remediate
       else
         .skip
     else
@@ -117,7 +118,7 @@ def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : Pl
 /-- Raw-`Nat` + raw-flag planner to prove quotient bisimulation over arbitrary counts and CodeQL flags. -/
 def planActionNat
     (isOpen isDraft sameRepoSafeHead baseMatches hasAuthorModel : Bool)
-    (lblReviewed lblReviewFailed lblStage2Stop touchesProtected trustedReviewPosted : Bool)
+    (lblReviewed lblReviewFailed lblStage2Stop _touchesProtected findingsTouchProtected trustedReviewPosted : Bool)
     (codeqlPending codeqlFailing : Bool)
     (unresolvedThreads unaddressedOffDiff : Nat)
     (allowFailed remediateEnabled : Bool) : PlannedAction :=
@@ -130,7 +131,7 @@ def planActionNat
       if codeqlPending then
         .skip
       else if unresolvedThreads != 0 || unaddressedOffDiff != 0 || codeqlFailing then
-        if touchesProtected then .escalateProtected else .remediate
+        if findingsTouchProtected then .escalateProtected else .remediate
       else
         .skip
     else
