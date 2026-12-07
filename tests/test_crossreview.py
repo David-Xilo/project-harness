@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -21,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("crossreview", ROOT / "shared/cross-review/crossreview.py")
 assert SPEC and SPEC.loader
 cr = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = cr
 SPEC.loader.exec_module(cr)
 
 
@@ -1285,11 +1287,32 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
             self.assertEqual(cfg.repos[0].prompt_text, "No binary floats.")
             self.assertEqual(cfg.repos[0].extra_rule_files, ("docs/exact.md",))
 
-            search_resp = {
-                "items": [
-                    {"number": 10, "repository_url": "https://api.github.com/repos/alice/app"},
-                    {"number": 99, "repository_url": "https://api.github.com/repos/alice/unlisted"},
-                ]
+            sweep_resp = {
+                "data": {
+                    "rateLimit": {"cost": 1, "remaining": 4990, "resetAt": "2026-12-07T16:00:00Z"},
+                    "r0": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "number": 10,
+                                    "title": "Feat",
+                                    "url": "https://github.com/alice/app/pull/10",
+                                    "updatedAt": "2026-12-07T10:00:00Z",
+                                    "isDraft": False,
+                                    "baseRefName": "development",
+                                    "headRefOid": "a" * 40,
+                                    "body": "Author-model: claude",
+                                    "author": {"login": "alice"},
+                                    "labels": {"nodes": []},
+                                    "reviewThreads": {"nodes": []},
+                                    "commits": {"nodes": []},
+                                }
+                            ],
+                        }
+                    },
+                    "r1": {"pullRequests": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}},
+                }
             }
             snap_resp = {
                 "data": {
@@ -1323,14 +1346,12 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
             }
 
             def fake_gh(*args, **kwargs):
-                path = args[0]
-                if path.startswith("search/issues?"):
-                    if "-label%3Across-reviewed" in path:
-                        return json.dumps(search_resp)
-                    return json.dumps({"items": []})
-                if path == "graphql":
+                if args[0] == "graphql":
+                    q = " ".join(args)
+                    if "rateLimit" in q:
+                        return json.dumps(sweep_resp)
                     return json.dumps(snap_resp)
-                raise AssertionError(f"unexpected gh call: {args}")
+                raise AssertionError(f"unexpected gh call (Search API must never be called!): {args}")
 
             out = io.StringIO()
             with mock.patch.object(watch.cr, "gh", side_effect=fake_gh), contextlib.redirect_stdout(out):
@@ -1339,56 +1360,49 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
             self.assertEqual(summary["reviewed"], 1)
             self.assertEqual(summary["results"][0]["reviewer"], "gemini")
 
-            # Fail-closed status reporting when batched GraphQL thread query fails
-            reviewed_search = {
-                "items": [
-                    {
-                        "number": 12,
-                        "title": "Reviewed PR",
-                        "html_url": "https://github.com/alice/app/pull/12",
-                        "repository_url": "https://api.github.com/repos/alice/app",
-                        "labels": [{"name": "cross-reviewed"}],
-                        "body": "Author-model: claude",
-                    }
-                ]
-            }
-
+            # Live GraphQL error surfaces in github_error and never reports false READY PRs
             def fake_status_gql_fail(*args, **kwargs):
-                if args[0].startswith("search/issues?"):
-                    return json.dumps(reviewed_search)
                 if args[0] == "graphql":
-                    raise RuntimeError("GraphQL rate limit")
+                    raise subprocess.CalledProcessError(1, ["gh"], "", "HTTP 403 secondary rate limit")
                 raise AssertionError(f"unexpected gh call: {args}")
 
             with mock.patch.object(watch.cr, "gh", side_effect=fake_status_gql_fail):
-                fleet = watch.collect_fleet_status(cfg, root / "work", offline=False)
+                fleet = watch.collect_fleet_status(cfg, root / "work", live=True)
             self.assertEqual(fleet["ready"], [])
-            self.assertEqual(len(fleet["escalated"]), 1)
-            self.assertIn("unknown", fleet["escalated"][0]["blocker"])
+            self.assertIn("secondary rate limit", fleet.get("github_error", ""))
 
             # Empty cross-reviewed label with 0 posted reviews must appear in NEEDS AUTHOR / OPERATOR, never READY
-            def fake_status_empty_label(*args, **kwargs):
-                if args[0].startswith("search/issues?"):
-                    return json.dumps(reviewed_search)
-                if args[0] == "graphql":
-                    return json.dumps(
-                        {
-                            "data": {
-                                "p0": {
-                                    "pullRequest": {
-                                        "reviewThreads": {"nodes": []},
-                                        "timelineItems": {"nodes": []},
-                                        "reviews": {"nodes": []},
-                                        "commits": {"nodes": []},
-                                    }
+            empty_label_sweep = {
+                "data": {
+                    "rateLimit": {"cost": 1, "remaining": 4985, "resetAt": "2026-12-07T16:00:00Z"},
+                    "r0": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "number": 12,
+                                    "title": "Reviewed PR",
+                                    "url": "https://github.com/alice/app/pull/12",
+                                    "updatedAt": "2026-12-07T10:05:00Z",
+                                    "isDraft": False,
+                                    "baseRefName": "development",
+                                    "headRefOid": "b" * 40,
+                                    "body": "Author-model: claude",
+                                    "author": {"login": "alice"},
+                                    "labels": {"nodes": [{"name": "cross-reviewed"}]},
+                                    "reviewThreads": {"nodes": []},
+                                    "timelineItems": {"nodes": []},
+                                    "reviews": {"nodes": []},
+                                    "commits": {"nodes": []},
                                 }
-                            }
+                            ],
                         }
-                    )
-                raise AssertionError(f"unexpected gh call: {args}")
-
-            with mock.patch.object(watch.cr, "gh", side_effect=fake_status_empty_label):
-                fleet_empty = watch.collect_fleet_status(cfg, root / "work", offline=False)
+                    },
+                    "r1": {"pullRequests": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}},
+                }
+            }
+            with mock.patch.object(watch.cr, "gh", return_value=json.dumps(empty_label_sweep)):
+                fleet_empty = watch.collect_fleet_status(cfg, root / "work", live=True)
             self.assertEqual(fleet_empty["ready"], [])
             self.assertEqual(len(fleet_empty["escalated"]), 1)
             self.assertIn("0 reviews posted", fleet_empty["escalated"][0]["blocker"])
@@ -2129,6 +2143,7 @@ class Stage2RemediationTests(unittest.TestCase):
         wspec = importlib.util.spec_from_file_location("watch_stage2_test", ROOT / "shared/cross-review/watch.py")
         assert wspec and wspec.loader
         watch_mod = importlib.util.module_from_spec(wspec)
+        sys.modules[wspec.name] = watch_mod
         wspec.loader.exec_module(watch_mod)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "projects"
@@ -2149,67 +2164,110 @@ class Stage2RemediationTests(unittest.TestCase):
             self.assertEqual(found["alice/safehouse"], sub_parent)
             self.assertEqual(found["alice/pkg-guard"], sub_repo)
 
-            # Verify max_remediations=1 caps concurrent Stage-2 remediations while admitting reviews & escalations
-            budget = watch_mod.SchedulerBudget(max_workers=4, max_per_provider=2, max_remediations=1)
-            sched = watch_mod.WorkScheduler(budget)
+            # Verify max_remediations=2 admits 2 remediations across DISJOINT repos, but caps same-repo at 1
+            budget2 = watch_mod.SchedulerBudget(max_workers=4, max_per_provider=2, max_remediations=2)
+            sched2 = watch_mod.WorkScheduler(budget2)
             t1 = watch_mod.RepoTarget(repo="alice/app-one", remediate=True)
             t2 = watch_mod.RepoTarget(repo="alice/pkg-guard", remediate=True)
-            candidates = [
+            candidates_disjoint = [
                 watch_mod.FleetWorkItem(watch_mod.WorkKey("alice/app-one", 1, "remediate"), t1, "gemini", "rem1"),
+                watch_mod.FleetWorkItem(watch_mod.WorkKey("alice/app-one", 9, "remediate"), t1, "gemini", "rem1b"),
                 watch_mod.FleetWorkItem(watch_mod.WorkKey("alice/pkg-guard", 2, "remediate"), t2, "gemini", "rem2"),
                 watch_mod.FleetWorkItem(watch_mod.WorkKey("alice/app-one", 3, "review"), t1, "claude", "rev3"),
                 watch_mod.FleetWorkItem(
                     watch_mod.WorkKey("alice/pkg-guard", 4, "escalate_protected"), t2, "gemini", "esc4"
                 ),
             ]
-            admitted = sched.select_dispatchable(candidates, now_monotonic=100.0)
-            stages = [(it.key.pr_number, it.key.stage) for it in admitted]
-            self.assertIn((4, "escalate_protected"), stages)
-            self.assertIn((3, "review"), stages)
-            rem_admitted = [it for it in admitted if it.key.stage == "remediate"]
-            self.assertEqual(len(rem_admitted), 1)
+            admitted2 = sched2.select_dispatchable(candidates_disjoint, now_monotonic=100.0)
+            stages2 = [(it.key.pr_number, it.key.stage) for it in admitted2]
+            self.assertIn((4, "escalate_protected"), stages2)
+            self.assertIn((3, "review"), stages2)
+            rem_admitted2 = [it for it in admitted2 if it.key.stage == "remediate"]
+            self.assertEqual(len(rem_admitted2), 2)
+            self.assertEqual({it.key.repo_slug for it in rem_admitted2}, {"alice/app-one", "alice/pkg-guard"})
 
-            # Verify --status places eligible PRs into QUEUED FOR REMEDIATION when remediate=True
+            # Verify max_remediations=1 strictly caps concurrent remediations to 1
+            budget = watch_mod.SchedulerBudget(max_workers=4, max_per_provider=2, max_remediations=1)
+            sched = watch_mod.WorkScheduler(budget)
+            admitted1 = sched.select_dispatchable(candidates_disjoint, now_monotonic=100.0)
+            self.assertEqual(len([it for it in admitted1 if it.key.stage == "remediate"]), 1)
+
+            # Verify --status reads instantaneously from state.db (0 GitHub calls!) AND supports --live batched GraphQL
             cfg = watch_mod.WatchConfig(
                 owner="alice",
                 repos=(t1, t2),
                 remediate=True,
                 budget=budget,
             )
-            fake_search = {
-                "items": [
-                    {
-                        "number": 10,
-                        "repository_url": "https://api.github.com/repos/alice/app-one",
-                        "title": "feat: eligible",
-                        "html_url": "https://github.com/alice/app-one/pull/10",
-                        "body": "Author-model: gemini\n",
-                        "labels": [{"name": cr.LABEL}],
-                    },
-                    {
-                        "number": 11,
-                        "repository_url": "https://api.github.com/repos/alice/pkg-guard",
-                        "title": "feat: blocked",
-                        "html_url": "https://github.com/alice/pkg-guard/pull/11",
-                        "body": "Author-model: gemini\n",
-                        "labels": [{"name": cr.LABEL}, {"name": cr.REMEDIATION_FAILED}],
-                    },
-                ]
-            }
-            batch_counts = {
-                ("alice/app-one", 10): (3, "failure", "3 unresolved review threads", True),
-                ("alice/pkg-guard", 11): (2, "failure", "2 unresolved review threads", True),
-            }
+            work_dir = Path(tmp) / "work"
+            with watch_mod.st.StateStore(work_dir / "state.db") as store:
+                sp10 = watch_mod.st.SweepPr(
+                    repo="alice/app-one",
+                    pr_number=10,
+                    title="feat: eligible",
+                    url="https://github.com/alice/app-one/pull/10",
+                    author_login="alice",
+                    base_ref="development",
+                    head_sha="a" * 40,
+                    is_draft=False,
+                    updated_at="2026-12-07T10:00:00Z",
+                    body="Author-model: gemini\n",
+                    labels=(cr.LABEL,),
+                    unresolved_threads=3,
+                    live_status_state="failure",
+                    live_status_desc="3 unresolved review threads",
+                )
+                sp11 = watch_mod.st.SweepPr(
+                    repo="alice/pkg-guard",
+                    pr_number=11,
+                    title="feat: blocked",
+                    url="https://github.com/alice/pkg-guard/pull/11",
+                    author_login="alice",
+                    base_ref="development",
+                    head_sha="b" * 40,
+                    is_draft=False,
+                    updated_at="2026-12-07T10:01:00Z",
+                    body="Author-model: gemini\n",
+                    labels=(cr.LABEL, cr.REMEDIATION_FAILED),
+                    unresolved_threads=2,
+                    live_status_state="failure",
+                    live_status_desc="2 unresolved review threads",
+                )
+                store.apply_sweep(
+                    [sp10, sp11],
+                    succeeded_repos={"alice/app-one", "alice/pkg-guard"},
+                    remediate_by_repo={"alice/app-one": True, "alice/pkg-guard": True},
+                    base_by_repo={"alice/app-one": "development", "alice/pkg-guard": "development"},
+                )
+                store.set_reconciled(
+                    "alice/app-one",
+                    10,
+                    phase="queued_remediate",
+                    provider="gemini",
+                    author_model="gemini",
+                    reason="3 unresolved threads",
+                    review_posted=True,
+                )
+                store.set_reconciled(
+                    "alice/pkg-guard",
+                    11,
+                    phase="waiting",
+                    author_model="gemini",
+                    reason=f"{cr.REMEDIATION_FAILED} (2 unresolved)",
+                    review_posted=True,
+                )
+                store.set_meta({"last_sweep_at": "2026-12-07T10:02:00Z", "graphql_remaining": "4950"})
+
             with (
-                mock.patch.object(watch_mod.cr, "gh", return_value=json.dumps(fake_search)),
-                mock.patch.object(watch_mod, "_batch_fetch_reviewed_thread_counts", return_value=batch_counts),
+                mock.patch.object(watch_mod.cr, "gh", side_effect=AssertionError("default --status must make 0 GitHub calls")),
                 mock.patch.object(
                     watch_mod,
                     "_inspect_systemd_daemon",
                     return_value={"scope": "user", "systemd_state": "active", "main_pid": 123, "kill_mode": "mixed", "apparmor": "unconfined"},
                 ),
             ):
-                rep = watch_mod.collect_fleet_status(cfg, Path(tmp) / "work")
+                rep = watch_mod.collect_fleet_status(cfg, work_dir)
+            self.assertEqual(rep["source"], "state.db")
             self.assertEqual(len(rep["queued_remediation"]), 1)
             self.assertEqual(rep["queued_remediation"][0]["pr"], 10)
             self.assertEqual(len(rep["escalated"]), 1)
@@ -2218,6 +2276,312 @@ class Stage2RemediationTests(unittest.TestCase):
             rendered = watch_mod.format_fleet_status(rep)
             self.assertIn("QUEUED FOR REMEDIATION (1)", rendered)
             self.assertIn("remediate 0/1", rendered)
+            self.assertIn("graphql: 4950/5000", rendered)
+
+    def test_sqlite_reconciler_pruning_crash_recovery_backoff_and_lean_build_cache(self) -> None:
+        wspec = importlib.util.spec_from_file_location("watch_reconciler_test", ROOT / "shared/cross-review/watch.py")
+        assert wspec and wspec.loader
+        watch_mod = importlib.util.module_from_spec(wspec)
+        sys.modules[wspec.name] = watch_mod
+        wspec.loader.exec_module(watch_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with watch_mod.st.StateStore(tmp_path / "state.db") as store:
+                sp1 = watch_mod.st.SweepPr(
+                    repo="alice/r1",
+                    pr_number=1,
+                    title="Open PR",
+                    url="https://github.com/alice/r1/pull/1",
+                    author_login="alice",
+                    base_ref="development",
+                    head_sha="1" * 40,
+                    is_draft=False,
+                    updated_at="2026-12-07T10:00:00Z",
+                    body="Author-model: gemini",
+                    labels=(cr.LABEL,),
+                    unresolved_threads=0,
+                    live_status_state="success",
+                    live_status_desc="All review threads resolved",
+                )
+                sp2 = watch_mod.st.SweepPr(
+                    repo="alice/r2",
+                    pr_number=2,
+                    title="Other repo PR",
+                    url="https://github.com/alice/r2/pull/2",
+                    author_login="alice",
+                    base_ref="development",
+                    head_sha="2" * 40,
+                    is_draft=False,
+                    updated_at="2026-12-07T10:00:00Z",
+                    body="Author-model: claude",
+                    labels=(),
+                    unresolved_threads=0,
+                    live_status_state="",
+                    live_status_desc="",
+                )
+                rem_map = {"alice/r1": True, "alice/r2": True}
+                base_map = {"alice/r1": "development", "alice/r2": "development"}
+
+                # Initial sweep marks both dirty
+                d1, u1, p1 = store.apply_sweep(
+                    [sp1, sp2], succeeded_repos={"alice/r1", "alice/r2"}, remediate_by_repo=rem_map, base_by_repo=base_map
+                )
+                self.assertEqual((d1, u1, p1), (2, 0, 0))
+                store.set_reconciled("alice/r1", 1, phase="ready", author_model="gemini", review_posted=True)
+                store.set_reconciled("alice/r2", 2, phase="queued_review", provider="gemini", author_model="claude")
+
+                # Identical sweep skips both with 0 dirty rows
+                d2, u2, p2 = store.apply_sweep(
+                    [sp1, sp2], succeeded_repos={"alice/r1", "alice/r2"}, remediate_by_repo=rem_map, base_by_repo=base_map
+                )
+                self.assertEqual((d2, u2, p2), (0, 2, 0))
+
+                # If r1 merges (absent from r1 sweep) while r2 failed sweep (not in succeeded_repos):
+                # r1#1 MUST be pruned, while r2#2 MUST be preserved!
+                d3, u3, p3 = store.apply_sweep(
+                    [], succeeded_repos={"alice/r1"}, remediate_by_repo=rem_map, base_by_repo=base_map
+                )
+                self.assertEqual((d3, u3, p3), (0, 0, 1))
+                remaining = store.list_prs()
+                self.assertEqual([(r.repo, r.pr_number) for r in remaining], [("alice/r2", 2)])
+
+                # Simulate crash during active review -> startup recover_interrupted resets to dirty cleanly
+                store.mark_active("alice/r2", 2, phase="reviewing", provider="gemini", phase_desc="reviewing")
+                self.assertTrue(store.has_active_or_queued())
+                rec_cnt = store.recover_interrupted()
+                self.assertEqual(rec_cnt, 1)
+                self.assertEqual(store.list_dirty()[0].pr_number, 2)
+
+                # Transient failure cooldown must survive unchanged sweeps, yet wake immediately on GitHub mutation!
+                store.mark_finished(
+                    "alice/r2",
+                    2,
+                    stage="review",
+                    provider="gemini",
+                    status="error",
+                    detail="transient 502",
+                    transient_error=True,
+                    cooldown_s=300.0,
+                    now_epoch=1000.0,
+                )
+                store.apply_sweep(
+                    [sp2], succeeded_repos={"alice/r2"}, remediate_by_repo=rem_map, base_by_repo=base_map
+                )
+                r2_row = store.list_prs(only_repo="alice/r2")[0]
+                self.assertEqual(r2_row.next_eligible_at, 1300.0)
+                store.set_reconciled("alice/r2", 2, phase="queued_review", provider="gemini", author_model="claude")
+                self.assertFalse(store.has_active_or_queued(now_epoch=1100.0))
+                self.assertTrue(store.has_active_or_queued(now_epoch=1301.0))
+
+                sp2_mutated = watch_mod.st.SweepPr(
+                    repo=sp2.repo,
+                    pr_number=sp2.pr_number,
+                    title=sp2.title,
+                    url=sp2.url,
+                    author_login=sp2.author_login,
+                    base_ref=sp2.base_ref,
+                    head_sha="3" * 40,
+                    is_draft=False,
+                    updated_at="2026-12-07T10:05:00Z",
+                    body=sp2.body,
+                    labels=sp2.labels,
+                    unresolved_threads=0,
+                    live_status_state="",
+                    live_status_desc="",
+                )
+                store.apply_sweep(
+                    [sp2_mutated], succeeded_repos={"alice/r2"}, remediate_by_repo=rem_map, base_by_repo=base_map
+                )
+                self.assertEqual(store.list_prs(only_repo="alice/r2")[0].next_eligible_at, 0.0)
+
+                # Non-transient contention (`slot_busy`) applies short persisted cooldown via `apply_cooldown=True`
+                store.mark_finished(
+                    "alice/r2",
+                    2,
+                    stage="review",
+                    provider="gemini",
+                    status="slot_busy",
+                    detail="PR lock held",
+                    transient_error=False,
+                    cooldown_s=30.0,
+                    apply_cooldown=True,
+                    now_epoch=2000.0,
+                )
+                self.assertEqual(store.list_prs(only_repo="alice/r2")[0].next_eligible_at, 2030.0)
+
+                # Deconfigured repos are pruned via configured_repos and ignored by allowed_repos queries
+                store.set_reconciled("alice/r2", 2, phase="queued_review", provider="gemini", author_model="claude")
+                self.assertFalse(store.has_active_or_queued(now_epoch=2100.0, allowed_repos={"alice/r1"}))
+                self.assertEqual(store.list_prs(allowed_repos={"alice/r1"}), [])
+                _d4, _u4, p4 = store.apply_sweep(
+                    [],
+                    succeeded_repos={"alice/r1"},
+                    remediate_by_repo={"alice/r1": True},
+                    base_by_repo={"alice/r1": "development"},
+                    configured_repos={"alice/r1"},
+                )
+                self.assertEqual(p4, 1)
+                self.assertEqual(store.list_prs(), [])
+
+            # Batched GraphQL sweep: HTTP 403 raises SweepError(rate_limited=True);
+            # real `gh api graphql` non-zero exit with partial JSON isolates the failing repo without aborting healthy repos!
+            t1 = watch_mod.RepoTarget(repo="alice/r1", base="development")
+            t2 = watch_mod.RepoTarget(repo="alice/r2", base="development")
+            cfg_sw = watch_mod.WatchConfig(owner="alice", repos=(t1, t2))
+            err_403 = subprocess.CalledProcessError(
+                1, ["gh", "api", "graphql"], stderr="gh: You have exceeded a secondary rate limit (HTTP 403)"
+            )
+            with mock.patch.object(watch_mod.cr, "gh", side_effect=err_403):
+                with self.assertRaises(watch_mod.SweepError) as cm:
+                    watch_mod.sweep_open_prs(cfg_sw)
+                self.assertTrue(cm.exception.rate_limited)
+
+            partial_gql = json.dumps(
+                {
+                    "data": {
+                        "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": "2026-12-07T11:00:00Z"},
+                        "r0": {
+                            "pullRequests": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [
+                                    {
+                                        "number": 7,
+                                        "title": "feat: healthy repo",
+                                        "url": "https://github.com/alice/r1/pull/7",
+                                        "updatedAt": "2026-12-07T10:00:00Z",
+                                        "isDraft": False,
+                                        "baseRefName": "development",
+                                        "headRefOid": "7" * 40,
+                                        "body": "Author-model: claude\n",
+                                        "author": {"login": "alice"},
+                                        "labels": {"nodes": []},
+                                        "reviewThreads": {"nodes": []},
+                                        "commits": {"nodes": []},
+                                    }
+                                ],
+                            }
+                        },
+                        "r1": None,
+                    },
+                    "errors": [{"path": ["r1"], "message": "Could not resolve to a Repository"}],
+                }
+            )
+            partial_err = subprocess.CalledProcessError(
+                1,
+                ["gh", "api", "graphql"],
+                output=partial_gql,
+                stderr="gh: Could not resolve to a Repository",
+            )
+            with mock.patch.object(watch_mod.cr, "gh", side_effect=partial_err):
+                sw_res = watch_mod.sweep_open_prs(cfg_sw)
+            self.assertEqual(sw_res.succeeded_repos, {"alice/r1"})
+            self.assertIn("alice/r2", sw_res.failed_repos)
+            self.assertEqual([(p.repo, p.pr_number) for p in sw_res.prs], [("alice/r1", 7)])
+            self.assertEqual(sw_res.rate_limit["remaining"], 4999)
+
+            # `--once` (`run_tick`) must NOT reset live daemon's active rows while watch-daemon.lock is held!
+            work_once = tmp_path / "work_once"
+            with watch_mod.st.StateStore(work_once / "state.db") as st_live:
+                st_live.apply_sweep(
+                    [sp1],
+                    succeeded_repos={"alice/r1"},
+                    remediate_by_repo={"alice/r1": True},
+                    base_by_repo={"alice/r1": "development"},
+                    configured_repos={"alice/r1"},
+                )
+                st_live.mark_active(
+                    "alice/r1", 1, phase="reviewing", provider="claude", phase_desc="reviewing via claude"
+                )
+            with watch_mod.watcher_lock(work_once, "watch-daemon.lock"):
+                with mock.patch.object(
+                    watch_mod,
+                    "sweep_open_prs",
+                    return_value=watch_mod.SweepResult(
+                        prs=[sp1],
+                        succeeded_repos={"alice/r1"},
+                        failed_repos={},
+                        rate_limit={"cost": 1, "remaining": 4999},
+                    ),
+                ):
+                    watch_mod.run_tick(
+                        watch_mod.WatchConfig(owner="alice", repos=(t1,)),
+                        work_once,
+                        dry_run=False,
+                    )
+            with watch_mod.st.StateStore(work_once / "state.db", read_only=True) as st_check:
+                self.assertEqual(st_check.list_prs()[0].phase, "reviewing")
+
+            # Status sync failure clears fingerprint so the next sweep retries posting cross-review/threads
+            with watch_mod.st.StateStore(tmp_path / "retry_status.db") as store2:
+                store2.apply_sweep(
+                    [sp1],
+                    succeeded_repos={"alice/r1"},
+                    remediate_by_repo={"alice/r1": True},
+                    base_by_repo={"alice/r1": "development"},
+                )
+                row1 = store2.list_dirty()[0]
+                fake_snap = cr.PrSnapshot(
+                    repo_slug="alice/r1",
+                    number=1,
+                    title="Open PR",
+                    body="Author-model: gemini\n",
+                    state="open",
+                    is_draft=False,
+                    author_login="alice",
+                    base_ref="development",
+                    head_ref="gemini/feat",
+                    head_sha="1" * 40,
+                    base_repo="alice/r1",
+                    head_repo="alice/r1",
+                    mergeable="MERGEABLE",
+                    diff_lines=10,
+                    labels=frozenset({cr.LABEL}),
+                    changed_files=("README.md",),
+                    last_stage1_unlabeled_at="",
+                    trusted_reviews_since_reset=frozenset({"claude"}),
+                    trusted_threads=(),
+                    other_unresolved_threads=0,
+                    off_diff_findings=(),
+                    live_thread_status=("pending", "Waiting for cross-model review"),
+                )
+                with (
+                    mock.patch.object(watch_mod.cr, "fetch_pr_snapshot", return_value=fake_snap),
+                    mock.patch.object(watch_mod.cr, "post_commit_status", side_effect=RuntimeError("502 bad gateway")),
+                ):
+                    ph, upd = watch_mod._reconcile_one_pr(
+                        row1, t1, cfg_sw, store2, locks_dir=tmp_path / "locks"
+                    )
+                self.assertEqual((ph, upd), ("ready", 0))
+                self.assertEqual(store2.list_prs()[0].fingerprint, "")
+
+            # Adaptive cadence + low-quota stretch + exponential backoff
+            bo = watch_mod.PollBackoff(active_interval_s=20, idle_interval_s=60)
+            self.assertEqual(bo.next_delay_after_success(has_work=True, graphql_remaining=4500), 20.0)
+            self.assertEqual(bo.next_delay_after_success(has_work=False, graphql_remaining=4500), 60.0)
+            self.assertEqual(bo.next_delay_after_success(has_work=True, graphql_remaining=200), 120.0)
+            self.assertEqual(bo.next_delay_after_error(jitter=False), 30.0)
+            self.assertEqual(bo.next_delay_after_error(jitter=False), 60.0)
+            self.assertEqual(bo.next_delay_after_error(jitter=False), 120.0)
+            self.assertEqual(bo.next_delay_after_error(jitter=False), 300.0)
+            self.assertEqual(bo.next_delay_after_error(jitter=False), 300.0)
+            self.assertEqual(bo.next_delay_after_success(has_work=False, graphql_remaining=4500), 60.0)
+            self.assertEqual(bo.consecutive_errors, 0)
+
+            # Incremental Lean .lake/packages AND .lake/build hydration with git_dir/info/exclude
+            local_lean = tmp_path / "local_lean"
+            (local_lean / "lean" / ".lake" / "packages" / "dep").mkdir(parents=True)
+            (local_lean / "lean" / ".lake" / "packages" / "dep" / "a.txt").write_text("pkg", encoding="utf-8")
+            (local_lean / "lean" / ".lake" / "build" / "lib").mkdir(parents=True)
+            (local_lean / "lean" / ".lake" / "build" / "lib" / "Mod.olean").write_bytes(b"olean")
+            wt_lean = tmp_path / "wt_lean"
+            git_lean = tmp_path / "git_lean"
+            wt_lean.mkdir()
+            git_lean.mkdir()
+            cr._hydrate_offline_lean_packages(local_lean, wt_lean, git_dir=git_lean)
+            self.assertTrue((wt_lean / "lean" / ".lake" / "packages" / "dep" / "a.txt").is_file())
+            self.assertTrue((wt_lean / "lean" / ".lake" / "build" / "lib" / "Mod.olean").is_file())
+            self.assertIn(".lake/", (git_lean / "info" / "exclude").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -483,13 +483,19 @@ class FormalConformanceTests(unittest.TestCase):
             self.assertEqual(label_calls, [True])
 
     def test_status_flush_errors_isolated_and_lock_probe_never_calls_flock(self) -> None:
-        from collections import deque
         import fcntl as _fcntl
 
         with tempfile.TemporaryDirectory() as tmp:
-            tracker = watch.ActiveJobTracker(Path(tmp), deque(maxlen=5), dry_run=False)
-            with mock.patch.object(watch, "_write_status", side_effect=OSError("disk full")):
-                tracker.flush()
+            dummy_item = watch.FleetWorkItem(
+                key=watch.WorkKey(repo_slug="David-Xilo/demo", pr_number=42, stage="review"),
+                target=watch.RepoTarget(repo="David-Xilo/demo", base="development"),
+                provider="claude",
+                reason="active",
+            )
+            fake_store = mock.Mock()
+            fake_store.update_active_phase.side_effect = OSError("disk full")
+            with mock.patch.object(watch.cr, "post_commit_status", side_effect=OSError("net down")):
+                watch._emit_phase_update(dummy_item, fake_store, "reviewing", "a" * 40, "desc")
             cr._safe_emit_phase(lambda *_a: (_ for _ in ()).throw(OSError("ro fs")), "reviewing", "a" * 40, "desc")
 
             with watch.watcher_lock(Path(tmp), "watch-daemon.lock"):
@@ -512,7 +518,7 @@ class FormalConformanceTests(unittest.TestCase):
             mock.patch.object(
                 watch,
                 "_query_systemd_unit",
-                side_effect=lambda *, user_scope: (
+                side_effect=lambda _unit="cross-review-watch.service", *, user_scope: (
                     None
                     if user_scope
                     else {
@@ -543,8 +549,10 @@ class FormalConformanceTests(unittest.TestCase):
             self.assertIn("KillMode=mixed", user_out)
             self.assertIn("TimeoutStopSec=1500", user_out)
             self.assertIn("StartLimitIntervalSec=0", user_out)
-            self.assertIn("--interval 20", user_out)
-            self.assertIn("OnUnitActiveSec=20s", user_out)
+            self.assertIn("--interval 20 --idle-interval 60", user_out)
+            self.assertIn("retire   cross-review-threads.{timer,service}", user_out)
+            self.assertNotIn("cross-review-threads.timer ===", user_out)
+            self.assertNotIn("--no-thread-sync", user_out)
             self.assertNotIn("PrivateTmp=true", user_out)
             self.assertNotIn("NoNewPrivileges=true", user_out)
             self.assertIn("cross-review-status ->", user_out)
@@ -575,25 +583,16 @@ class FormalConformanceTests(unittest.TestCase):
             )
             work_dir = tmp_path / "work"
             work_dir.mkdir()
-            (work_dir / "status.json").write_text(
-                json.dumps(
-                    {
-                        "timestamp": "2026-12-04T21:00:00Z",
-                        "mode": "daemon",
-                        "in_flight": [],
-                        "recent_results": [
-                            {
-                                "repo": "David-Xilo/demo",
-                                "pr": 7,
-                                "stage": "review",
-                                "status": "reviewed",
-                                "duration_s": 12.3,
-                            }
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
+            with watch.st.StateStore(work_dir / "state.db") as store:
+                store.set_meta({"last_sweep_at": "2026-12-04T21:00:00Z", "graphql_remaining": "4980"})
+                store.mark_finished(
+                    "David-Xilo/demo",
+                    7,
+                    stage="review",
+                    provider="claude",
+                    status="reviewed",
+                    duration_s=12.3,
+                )
 
             rc = watch.main(
                 ["watch.py", "--config", str(cfg_file), "--work-dir", str(work_dir), "--status", "--offline", "--json"]
@@ -609,6 +608,8 @@ class FormalConformanceTests(unittest.TestCase):
                 check=True,
             )
             parsed = json.loads(wrap.stdout)
+            self.assertEqual(parsed["source"], "state.db")
+            self.assertEqual(parsed["daemon"]["graphql_rate_limit"]["remaining"], 4980)
             self.assertEqual(len(parsed["recent_results"]), 1)
             self.assertEqual(parsed["recent_results"][0]["pr"], 7)
 
@@ -647,6 +648,7 @@ class FormalConformanceTests(unittest.TestCase):
                 cfg_obj = watch.load_watch_config(cfg_file)
                 doc = watch.run_doctor(cfg_obj, work_dir, offline=True)
                 by_name = {c["name"]: c for c in doc["checks"]}
+                self.assertEqual(by_name["state_db"]["status"], "ok")
                 self.assertEqual(by_name["git_cli"]["status"], "ok")
                 self.assertEqual(by_name["gh_cli"]["status"], "ok")
                 self.assertEqual(by_name["claude_cli"]["status"], "ok")

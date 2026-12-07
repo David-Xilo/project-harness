@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Print live cross-review fleet status across watched repositories.
-# Usage: cross-review-status [--json] [--offline] [--repo OWNER/REPO] [--config PATH] [--work-dir DIR]
+# Print live cross-review fleet status instantaneously from local state.db (pass --live for a fresh GraphQL sweep).
+# Usage: cross-review-status [--json] [--live] [--offline] [--repo OWNER/REPO] [--config PATH] [--work-dir DIR]
 set -euo pipefail
 
 src="${BASH_SOURCE[0]}"
