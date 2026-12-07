@@ -1864,12 +1864,63 @@ class Stage2RemediationTests(unittest.TestCase):
         self.assertEqual(len(comments), 1)
         self.assertIn("rust/Cargo.toml", comments[0])
 
-        # PR touching AGENTS.md in diff with findings ONLY on non-protected files plans RemediateAction
-        # (while protected_changed_files still marks the PR protected for hub-merge-gate.sh).
+        # Executable protected path in diff (Cargo.toml, Makefile, scripts/check.sh) ALWAYS escalates
+        # even when threads only target non-protected source files (prevents running PR-modified build/check scripts).
+        exec_prot_snap = self._make_snapshot(changed_files=("rust/Cargo.toml", "src/app.py"))
+        self.assertEqual(exec_prot_snap.protected_finding_paths, ("rust/Cargo.toml",))
+        self.assertIsInstance(cr.plan_pr_action(exec_prot_snap, policy, remediate_enabled=True), cr.EscalateProtectedAction)
+
+        # Pure-doc protected path (AGENTS.md / CLAUDE.md) in diff with findings ONLY on non-protected files
+        # plans RemediateAction (while protected_changed_files still blocks hub-merge-gate.sh auto-merge).
         mixed_snap = self._make_snapshot(changed_files=("AGENTS.md", "src/app.py"))
         self.assertEqual(mixed_snap.protected_changed_files, ("AGENTS.md",))
         self.assertEqual(mixed_snap.protected_finding_paths, ())
         self.assertIsInstance(cr.plan_pr_action(mixed_snap, policy, remediate_enabled=True), cr.RemediateAction)
+
+        # Fail-closed gaps: empty thread path, empty CodeQL path on protected PR, and second unannotated CodeQL check
+        empty_thread = (
+            cr.TrustedThread(
+                thread_id="PRRT_EMPTY",
+                path="",
+                line=None,
+                is_resolved=False,
+                opening_comment=opener,
+            ),
+        )
+        empty_path_snap = self._make_snapshot(changed_files=("AGENTS.md", "src/app.py"), threads=empty_thread)
+        self.assertIn("AGENTS.md", empty_path_snap.protected_finding_paths)
+        self.assertIsInstance(cr.plan_pr_action(empty_path_snap, policy, remediate_enabled=True), cr.EscalateProtectedAction)
+
+        cq_two_checks = cr.PrSnapshot(
+            **{
+                **mixed_snap.__dict__,
+                "trusted_threads": (),
+                "failing_checks": (
+                    cr.CheckRunSummary(name="CodeQL", status="COMPLETED", conclusion="FAILURE", app_slug="github-advanced-security", database_id=101),
+                    cr.CheckRunSummary(name="CodeQL", status="COMPLETED", conclusion="FAILURE", app_slug="github-advanced-security", database_id=102),
+                ),
+                "codeql_findings": (
+                    cr.CodeqlFinding(check_name="CodeQL", check_run_id=101, path="src/app.py", start_line=1, end_line=1, level="failure", title="t", message="m"),
+                ),
+            }
+        )
+        self.assertIn("AGENTS.md", cq_two_checks.protected_finding_paths)
+        self.assertIsInstance(cr.plan_pr_action(cq_two_checks, policy, remediate_enabled=True), cr.EscalateProtectedAction)
+
+        cq_empty_path = cr.PrSnapshot(
+            **{
+                **mixed_snap.__dict__,
+                "trusted_threads": (),
+                "failing_checks": (
+                    cr.CheckRunSummary(name="CodeQL", status="COMPLETED", conclusion="FAILURE", app_slug="github-advanced-security", database_id=101),
+                ),
+                "codeql_findings": (
+                    cr.CodeqlFinding(check_name="CodeQL", check_run_id=101, path="", start_line=None, end_line=None, level="failure", title="t", message="m"),
+                ),
+            }
+        )
+        self.assertIn("AGENTS.md", cq_empty_path.protected_finding_paths)
+        self.assertIsInstance(cr.plan_pr_action(cq_empty_path, policy, remediate_enabled=True), cr.EscalateProtectedAction)
 
         # Off-diff findings: non-protected path allows remediation; protected path or unparsed path fails closed.
         od_clean = self._make_snapshot(
@@ -2442,15 +2493,51 @@ class Stage2RemediationTests(unittest.TestCase):
             git(repo_pkg, "commit", "-q", "-m", "tamper pkg")
             self.assertIsNone(cr._resolve_trusted_check_command(repo_pkg, repo_pkg / ".git", base_pkg, pol_auto))
 
-            # 2) _find_escaping_symlinks(git_dir=...) ignores gitignored .venv/node_modules but catches non-ignored escapes
-            (repo_pkg / ".gitignore").write_text(".venv/\nnode_modules/\n", encoding="utf-8")
+            # Configured policy.check_command MUST also refuse PR-modified local scripts (e.g. ./scripts/hygiene.sh or make preflight)
+            (repo_tools / "scripts").mkdir()
+            (repo_tools / "scripts" / "hygiene.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (repo_tools / "scripts" / "preflight.py").write_text("print('ok')\n", encoding="utf-8")
+            (repo_tools / "Makefile").write_text("preflight:\n\tpython3 scripts/preflight.py\n", encoding="utf-8")
+            git(repo_tools, "add", "scripts/hygiene.sh", "scripts/preflight.py", "Makefile")
+            git(repo_tools, "commit", "-q", "-m", "add hygiene and preflight")
+            base_cfg = git(repo_tools, "rev-parse", "HEAD")
+            pol_hygiene = cr.RepoPolicy(repo_slug="alice/demo", expected_owner="alice", base_branch="development", remediate_enabled=True, check_command="./scripts/hygiene.sh")
+            pol_make = cr.RepoPolicy(repo_slug="alice/demo", expected_owner="alice", base_branch="development", remediate_enabled=True, check_command="make preflight")
+            self.assertEqual(cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_cfg, pol_hygiene), "./scripts/hygiene.sh")
+            self.assertEqual(cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_cfg, pol_make), "make preflight")
+            (repo_tools / "scripts" / "hygiene.sh").write_text("#!/usr/bin/env bash\necho tampered\n", encoding="utf-8")
+            (repo_tools / "scripts" / "preflight.py").write_text("print('tampered')\n", encoding="utf-8")
+            git(repo_tools, "add", "scripts/hygiene.sh", "scripts/preflight.py")
+            git(repo_tools, "commit", "-q", "-m", "tamper configured check scripts")
+            self.assertIsNone(cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_cfg, pol_hygiene))
+            self.assertIsNone(cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_cfg, pol_make))
+
+            # 2) Full-tree _find_escaping_symlinks(git_dir=...) exempts ONLY untracked vetted .venv/bin/python* symlinks;
+            #    gitignored escape symlinks (build/, node_modules/, bad targets, wrong names) MUST still be caught!
+            (repo_pkg / ".gitignore").write_text(".venv/\nnode_modules/\nbuild/\n", encoding="utf-8")
             git(repo_pkg, "add", ".gitignore")
             git(repo_pkg, "commit", "-q", "-m", "ignore venv")
             (repo_pkg / ".venv" / "bin").mkdir(parents=True)
             (repo_pkg / ".venv" / "bin" / "python3").symlink_to("/usr/bin/python3")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), [])
+            # Gitignored node_modules or build escaping symlinks MUST be caught (never trusting .gitignore)
             (repo_pkg / "node_modules" / ".bin").mkdir(parents=True)
             (repo_pkg / "node_modules" / ".bin" / "ext").symlink_to("/etc/hostname")
-            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), [])
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), ["node_modules/.bin/ext"])
+            (repo_pkg / "node_modules" / ".bin" / "ext").unlink()
+            (repo_pkg / "build").symlink_to("/etc")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), ["build"])
+            (repo_pkg / "build").unlink()
+            # Non-vetted symlinks inside .venv/bin MUST also be caught (bad target, dir target, wrong name)
+            (repo_pkg / ".venv" / "bin" / "python3.99").symlink_to("/etc/passwd")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), [".venv/bin/python3.99"])
+            (repo_pkg / ".venv" / "bin" / "python3.99").unlink()
+            (repo_pkg / ".venv" / "bin" / "evil").symlink_to("/usr/bin/python3")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), [".venv/bin/evil"])
+            (repo_pkg / ".venv" / "bin" / "evil").unlink()
+            (repo_pkg / ".venv" / "bin" / "python3.98").symlink_to("/usr/bin")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), [".venv/bin/python3.98"])
+            (repo_pkg / ".venv" / "bin" / "python3.98").unlink()
             # Untracked non-ignored escaping file symlink AND directory symlink MUST be caught
             (repo_pkg / "escape.link").symlink_to("/etc/passwd")
             self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), ["escape.link"])
@@ -2459,12 +2546,14 @@ class Stage2RemediationTests(unittest.TestCase):
             self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), ["escape_dir"])
             (repo_pkg / "escape_dir").unlink()
 
-            # 3) _hydrate_offline_lean_packages hydrates core/.lake and node_modules without mutating local_repo
+            # 3) _hydrate_offline_lean_packages hydrates core/.lake and node_modules, strips escaping symlinks
+            #    from node_modules, and _copy_cache_tree does NOT fall back to untimed copytree on TimeoutExpired
             (repo_pkg / "core").mkdir()
             (repo_pkg / "core" / ".lake" / "packages" / "dep").mkdir(parents=True)
             (repo_pkg / "core" / ".lake" / "packages" / "dep" / "f.lean").write_text("def x := 1\n", encoding="utf-8")
             (repo_pkg / "node_modules" / "pkg").mkdir(parents=True)
             (repo_pkg / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+            (repo_pkg / "node_modules" / "escaped-link").symlink_to("/etc/passwd")
             dst_wt = root / "hydrated-wt"
             dst_gd = root / "hydrated-gd"
             (dst_wt / "core").mkdir(parents=True)
@@ -2473,9 +2562,43 @@ class Stage2RemediationTests(unittest.TestCase):
             cr._hydrate_offline_lean_packages(repo_pkg, dst_wt, git_dir=dst_gd)
             self.assertTrue((dst_wt / "core" / ".lake" / "packages" / "dep" / "f.lean").is_file())
             self.assertTrue((dst_wt / "node_modules" / "pkg" / "index.js").is_file())
+            self.assertFalse((dst_wt / "node_modules" / "escaped-link").is_symlink())
+            self.assertEqual(cr._find_escaping_symlinks(dst_wt), [])
             excl = (dst_gd / "info" / "exclude").read_text(encoding="utf-8")
             self.assertIn(".lake/", excl)
             self.assertIn("node_modules/", excl)
+
+            with (
+                mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["cp"], 120)),
+                mock.patch.object(shutil, "copytree", side_effect=AssertionError("must not fall back after timeout")),
+            ):
+                with self.assertRaises(OSError):
+                    cr._copy_cache_tree(repo_pkg / "node_modules", root / "timed-out-nm")
+
+            # 3b) _compute_remediation_pr_diff handles Latin-1 bytes without UnicodeDecodeError and returns "" on orphan commits
+            repo_bin = root / "repo-bin"
+            repo_bin.mkdir()
+            git(repo_bin, "init", "-q")
+            git(repo_bin, "config", "user.name", "Alice")
+            git(repo_bin, "config", "user.email", "alice@example.com")
+            git(repo_bin, "config", "commit.gpgsign", "false")
+            git(repo_bin, "checkout", "-q", "-b", "development")
+            (repo_bin / "latin1.txt").write_bytes(b"caf\xe9 v1\n")
+            git(repo_bin, "add", "latin1.txt")
+            git(repo_bin, "commit", "-q", "-m", "base latin1")
+            base_bin = git(repo_bin, "rev-parse", "HEAD")
+            (repo_bin / "latin1.txt").write_bytes(b"caf\xe9 v2\n")
+            git(repo_bin, "add", "latin1.txt")
+            git(repo_bin, "commit", "-q", "-m", "pr latin1")
+            diff_latin = cr._compute_remediation_pr_diff(repo_bin, repo_bin / ".git", base_bin)
+            self.assertIn("latin1.txt", diff_latin)
+            # Orphan commit with no merge-base -> returns "" rather than misleading two-dot base..HEAD diff
+            git(repo_bin, "checkout", "-q", "--orphan", "orphan-branch")
+            git(repo_bin, "rm", "-rf", "-q", ".")
+            (repo_bin / "orphan.txt").write_text("unrelated\n", encoding="utf-8")
+            git(repo_bin, "add", "orphan.txt")
+            git(repo_bin, "commit", "-q", "-m", "orphan")
+            self.assertEqual(cr._compute_remediation_pr_diff(repo_bin, repo_bin / ".git", base_bin), "")
 
             # 4) End-to-end remediate_pr: pr.diff written with deleted lines, gitignored .venv tolerated,
             #    git-aware check_command (`git merge-base origin/development HEAD`) works and cleans up .git

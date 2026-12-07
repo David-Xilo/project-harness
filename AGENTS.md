@@ -24,9 +24,10 @@ guard scripts for coding agents.
   findings and zero unresolved threads remain, `cross-review/threads` turns `success`
   immediately. When findings are posted, either optional Stage-2 auto-remediation in
   [watch.py](shared/cross-review/watch.py) (running
-  [/desk:address-review](desk/skills/address-review/SKILL.md) once on non-protected PRs and
-  applying `cross-remediated` / `cross-remediation-failed`, while escalating protected paths
-  directly to the operator) or a manual checkout fixes/answers each finding, runs
+  [/desk:address-review](desk/skills/address-review/SKILL.md) once when no executable/CI/build/check
+  protected path is modified in the PR and no finding targets any protected path (including
+  `AGENTS.md` / `CLAUDE.md`), applying `cross-remediated` / `cross-remediation-failed` while
+  escalating executable protected diffs and protected-path findings directly to the operator) or a manual checkout fixes/answers each finding, runs
   `cross-review-resolve <PR>` (or `python3 -I scripts/crossreview.py resolve-threads <PR>`,
   adding `--ack-off-diff "<summary>"` when off-diff findings were posted — or post a PR
   comment with `Off-diff-ack: <summary>` on its own line when no local script is installed),

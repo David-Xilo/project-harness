@@ -859,6 +859,38 @@ def _is_codeql_pending_check(check: CheckRunSummary) -> bool:
     )
 
 
+_DOC_ONLY_PROTECTED_BASENAMES = frozenset({"AGENTS.md", "CLAUDE.md"})
+
+
+def is_doc_only_protected_path(path: str) -> bool:
+    """True when `path` is a pure-documentation governance file (`AGENTS.md` / `CLAUDE.md`) not inside protected dirs."""
+    raw = (path or "").strip()
+    if not raw or raw.startswith("/") or raw.startswith("-"):
+        return False
+    norm = raw.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return False
+    parts = tuple(p for p in norm.split("/") if p)
+    if not parts or ".." in parts:
+        return False
+    if parts[-1] not in _DOC_ONLY_PROTECTED_BASENAMES:
+        return False
+    if any(part in _PROTECTED_DIR_PARTS for part in parts):
+        return False
+    if any(sub in norm for sub in _PROTECTED_SUBSTRINGS):
+        return False
+    if norm == "shared/cross-review" or norm.startswith("shared/cross-review/") or "/shared/cross-review/" in norm:
+        return False
+    return True
+
+
+def is_executable_protected_path(path: str) -> bool:
+    """True when `path` is a protected CI, hook, build-manifest, check-script, or cross-review file (not AGENTS/CLAUDE docs)."""
+    return is_protected_remediation_path(path) and not is_doc_only_protected_path(path)
+
+
 _OFF_DIFF_PATH_RE = re.compile(r"^\s*`([^`\n]+)`")
 
 
@@ -916,10 +948,17 @@ class PrSnapshot:
 
     @property
     def protected_finding_paths(self) -> tuple[str, ...]:
-        """Protected paths directly targeted by unresolved review threads, off-diff items, or CodeQL alerts.
+        """Protected paths that must escalate Stage 2 immediately without calling an LLM or running checks.
 
-        Fails closed to `protected_changed_files` when a CodeQL check fails without structured
-        file annotations or an off-diff finding lacks a parseable file path on a protected PR.
+        Includes:
+        - Any executable/build/CI/hook/check/cross-review protected file in `changed_files`
+          (everything in `protected_changed_files` except pure doc files `AGENTS.md` / `CLAUDE.md`),
+          preventing any PR-modified check script or manifest from executing during Stage 2.
+        - Any protected path (including `AGENTS.md` / `CLAUDE.md`) targeted by an unresolved
+          trusted review thread, off-diff finding, or CodeQL alert.
+        - Fail-closed fallback to `protected_changed_files` (or an explicit sentinel) when any
+          unresolved thread or CodeQL alert has an empty path, when any failing CodeQL check has
+          zero matching annotations, or when an off-diff finding lacks a parseable path.
         """
         found: list[str] = []
         seen: set[str] = set()
@@ -929,23 +968,51 @@ class PrSnapshot:
                 seen.add(path)
                 found.append(path)
 
-        for t in self.trusted_threads:
-            if not t.is_resolved and is_protected_remediation_path(t.path):
-                _add(t.path)
-        for cq in self.codeql_findings:
-            if cq.path and is_protected_remediation_path(cq.path):
-                _add(cq.path)
-        if self.failing_codeql_checks and not self.codeql_findings:
-            for p in self.protected_changed_files:
+        def _add_fail_closed(fallback_label: str) -> None:
+            if self.protected_changed_files:
+                for p in self.protected_changed_files:
+                    _add(p)
+            else:
+                _add(fallback_label)
+
+        for p in self.protected_changed_files:
+            if is_executable_protected_path(p):
                 _add(p)
+
+        for t in self.trusted_threads:
+            if t.is_resolved:
+                continue
+            tpath = (t.path or "").strip()
+            if not tpath:
+                _add_fail_closed("<unknown-thread-path>")
+            elif is_protected_remediation_path(tpath):
+                _add(tpath)
+
+        annotated_ids = {cq.check_run_id for cq in self.codeql_findings if cq.check_run_id}
+        annotated_names = {cq.check_name for cq in self.codeql_findings if cq.check_name}
+        for cq in self.codeql_findings:
+            cpath = (cq.path or "").strip()
+            if not cpath:
+                if self.protected_changed_files:
+                    _add_fail_closed("<unknown-codeql-path>")
+            elif is_protected_remediation_path(cpath):
+                _add(cpath)
+
+        for chk in self.failing_codeql_checks:
+            if chk.database_id is not None:
+                has_ann = chk.database_id in annotated_ids
+            else:
+                has_ann = bool(chk.name) and chk.name in annotated_names
+            if not has_ann and self.protected_changed_files:
+                _add_fail_closed("<unannotated-codeql-check>")
+
         for od in self.off_diff_findings:
             od_path = _extract_off_diff_path(od.body)
             if od_path:
                 if is_protected_remediation_path(od_path):
                     _add(od_path)
             elif self.protected_changed_files:
-                for p in self.protected_changed_files:
-                    _add(p)
+                _add_fail_closed("<unknown-off-diff-path>")
         return tuple(found)
 
     @property
@@ -4141,59 +4208,86 @@ def _remediate_exec_env() -> dict[str, str]:
     return env
 
 
+_VENV_PYTHON_NAME_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+
+
+def _trusted_python_interpreter_roots() -> tuple[Path, ...]:
+    home = Path.home()
+    roots = [
+        Path("/usr/bin"),
+        Path("/usr/local/bin"),
+        Path("/bin"),
+        Path("/opt"),
+        Path("/Library/Frameworks/Python.framework"),
+        Path("/System/Library/Frameworks/Python.framework"),
+        home / ".pyenv",
+        home / ".local" / "share" / "uv",
+        home / ".asdf",
+        home / ".mise",
+    ]
+    resolved: list[Path] = []
+    for r in roots:
+        try:
+            resolved.append(r.resolve())
+        except OSError:
+            resolved.append(r)
+    return tuple(resolved)
+
+
+def _is_vetted_venv_python_symlink(
+    rel_posix: str,
+    target: Path,
+    *,
+    tracked_paths: frozenset[str],
+    trusted_roots: tuple[Path, ...],
+) -> bool:
+    """True only for untracked `.venv/bin/python*` symlinks pointing to a vetted executable interpreter file."""
+    if rel_posix in tracked_paths:
+        return False
+    parts = [p for p in rel_posix.split("/") if p]
+    if len(parts) < 3 or parts[-2] != "bin" or parts[-3] not in (".venv", "venv"):
+        return False
+    if not _VENV_PYTHON_NAME_RE.match(parts[-1]):
+        return False
+    try:
+        if not target.is_file() or target.is_dir() or not os.access(target, os.X_OK):
+            return False
+        return any(target.is_relative_to(r) for r in trusted_roots)
+    except OSError:
+        return False
+
+
 def _find_escaping_symlinks(root: Path, *, git_dir: Path | None = None) -> list[str]:
     """Return repo-relative paths of any symlinks under `root` resolving outside `root`.
 
-    When `git_dir` is supplied, checks only stageable (tracked + untracked non-ignored) paths
-    and their parent directory components so gitignored tool caches such as `.venv/` or
-    `node_modules/` created during test runs do not trigger false positives. Falls back to a
-    full tree walk if `git ls-files` cannot be executed.
+    Always performs a full filesystem walk (never trusting `.gitignore` or `info/exclude`).
+    When `git_dir` is supplied (post-LLM / post-check), exempts only untracked Python
+    interpreter symlinks inside `.venv/bin/python*` (or `venv/bin/python*`) whose resolved
+    targets are executable files under vetted system/toolchain interpreter roots.
     """
     root_real = root.resolve()
+    tracked_paths: frozenset[str] = frozenset()
+    trusted_roots: tuple[Path, ...] = ()
+    allow_venv_python = False
     if git_dir is not None:
         try:
             gbase = _git_remediate_base(git_dir, root_real)
             raw = subprocess.run(
-                [*gbase, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                [*gbase, "ls-files", "-z", "--cached"],
                 env=_remediate_exec_env(),
                 capture_output=True,
                 timeout=30,
                 check=True,
             ).stdout
+            tracked_paths = frozenset(
+                entry.decode("utf-8", errors="replace") for entry in raw.split(b"\x00") if entry
+            )
+            trusted_roots = _trusted_python_interpreter_roots()
+            allow_venv_python = True
         except (OSError, subprocess.SubprocessError):
-            raw = None
-        if raw is not None:
-            escaping: list[str] = []
-            seen_checked: set[str] = set()
-            seen_escaping: set[str] = set()
-            for entry in raw.split(b"\x00"):
-                if not entry:
-                    continue
-                rel = entry.decode("utf-8", errors="replace")
-                parts = [part for part in rel.split("/") if part and part != "."]
-                cur = root_real
-                rel_acc = ""
-                for part in parts:
-                    cur = cur / part
-                    rel_acc = f"{rel_acc}/{part}" if rel_acc else part
-                    if rel_acc in seen_checked:
-                        continue
-                    seen_checked.add(rel_acc)
-                    if not cur.is_symlink():
-                        continue
-                    try:
-                        target = cur.resolve(strict=False)
-                        is_escape = not target.is_relative_to(root_real)
-                    except OSError:
-                        is_escape = True
-                    if is_escape:
-                        if rel_acc not in seen_escaping:
-                            seen_escaping.add(rel_acc)
-                            escaping.append(rel_acc)
-                        break
-            return escaping
+            allow_venv_python = False
 
-    escaping = []
+    escaping: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
         if ".git" in dirnames:
             dirnames.remove(".git")
@@ -4202,13 +4296,22 @@ def _find_escaping_symlinks(root: Path, *, git_dir: Path | None = None) -> list[
             p = dp / name
             if not p.is_symlink():
                 continue
+            rel = p.relative_to(root_real).as_posix()
             try:
                 target = p.resolve(strict=False)
                 is_escape = not target.is_relative_to(root_real)
             except OSError:
+                target = Path("/")
                 is_escape = True
             if is_escape:
-                escaping.append(p.relative_to(root_real).as_posix())
+                if allow_venv_python and _is_vetted_venv_python_symlink(
+                    rel,
+                    target,
+                    tracked_paths=tracked_paths,
+                    trusted_roots=trusted_roots,
+                ):
+                    continue
+                escaping.append(rel)
                 if name in dirnames:
                     dirnames.remove(name)
     return escaping
@@ -4472,8 +4575,14 @@ def _copy_cache_tree(src: Path, dst: Path) -> None:
     try:
         subprocess.run(["cp", "-a", str(src), str(dst)], check=True, capture_output=True, timeout=120)
         return
-    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+    except subprocess.TimeoutExpired:
         shutil.rmtree(dst, ignore_errors=True)
+        raise OSError(f"timed out copying cache tree {src}") from None
+    except FileNotFoundError:
+        shutil.rmtree(dst, ignore_errors=True)
+    except (OSError, subprocess.SubprocessError):
+        shutil.rmtree(dst, ignore_errors=True)
+        raise OSError(f"failed copying cache tree {src}") from None
     shutil.copytree(src, dst, symlinks=True, ignore_dangling_symlinks=True)
 
 
@@ -4547,6 +4656,7 @@ def _hydrate_offline_lean_packages(
             if dst.parent.is_symlink() or not dst.parent.resolve().is_relative_to(checkout_real):
                 continue
             _copy_cache_tree(src, dst)
+            _strip_escaping_symlinks(dst)
             node_hydrated = True
         except OSError:
             shutil.rmtree(dst, ignore_errors=True)
@@ -4732,6 +4842,78 @@ def _prepare_remediation_checkout(
     return base_oid
 
 
+_SHELL_SEPS = frozenset({"&&", "||", ";", "|"})
+_SCRIPT_RUNNERS = frozenset({"bash", "sh", "zsh", "dash", "python", "python3", "node", "env"})
+
+
+def _configured_check_referenced_paths(check_cmd: str, checkout_dir: Path) -> list[str]:
+    """Identify repo-relative executable script/manifest paths referenced by an operator-configured check command."""
+    try:
+        tokens = shlex.split(check_cmd)
+    except ValueError:
+        tokens = check_cmd.split()
+    root_real = checkout_dir.resolve()
+    refs: list[str] = []
+    seen: set[str] = set()
+
+    def _add_if_local(rel_cand: str) -> None:
+        cleaned = rel_cand.strip()
+        if not cleaned or cleaned.startswith("/") or cleaned.startswith("-"):
+            return
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        if not cleaned or ".." in Path(cleaned).parts:
+            return
+        p = checkout_dir / cleaned
+        try:
+            if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(root_real):
+                rel = p.resolve().relative_to(root_real).as_posix()
+                if rel not in seen:
+                    seen.add(rel)
+                    refs.append(rel)
+        except OSError:
+            pass
+
+    segments: list[list[str]] = [[]]
+    for tok in tokens:
+        if tok in _SHELL_SEPS:
+            segments.append([])
+        else:
+            segments[-1].append(tok)
+
+    for seg in segments:
+        if not seg:
+            continue
+        idx = 0
+        # Skip leading VAR=val env assignments
+        while idx < len(seg) and "=" in seg[idx] and not seg[idx].startswith((".", "/")):
+            idx += 1
+        if idx >= len(seg):
+            continue
+        cmd_tok = seg[idx]
+        cmd_base = Path(cmd_tok).name
+        _add_if_local(cmd_tok)
+        if cmd_base in _SCRIPT_RUNNERS:
+            for arg in seg[idx + 1 :]:
+                if arg in (">", ">>", "<", "2>&1"):
+                    break
+                if arg.startswith("-"):
+                    continue
+                _add_if_local(arg)
+                break
+        if cmd_base == "make":
+            _add_if_local("Makefile")
+            if "preflight" in seg[idx + 1 :]:
+                _add_if_local("scripts/preflight.py")
+        elif cmd_base in ("npm", "npx", "pnpm", "yarn"):
+            _add_if_local("package.json")
+        elif cmd_base == "cargo":
+            _add_if_local("Cargo.toml")
+        elif cmd_base in ("uv", "pytest", "ruff"):
+            _add_if_local("pyproject.toml")
+    return refs
+
+
 def _resolve_trusted_check_command(
     checkout_dir: Path,
     git_dir: Path,
@@ -4739,12 +4921,20 @@ def _resolve_trusted_check_command(
     policy: RepoPolicy,
 ) -> str | None:
     """Resolve the check command strictly from trusted operator config or trusted base-branch files."""
-    if policy.check_command and policy.check_command.strip():
-        return policy.check_command.strip()
-    if not base_oid:
-        return None
     gbase = _git_remediate_base(git_dir, checkout_dir)
     safe_env = _remediate_exec_env()
+    if policy.check_command and policy.check_command.strip():
+        cmd = policy.check_command.strip()
+        if base_oid:
+            for rel in _configured_check_referenced_paths(cmd, checkout_dir):
+                try:
+                    run([*gbase, "cat-file", "-e", f"{base_oid}:{rel}"], timeout=15, env=safe_env)
+                    run([*gbase, "diff", "--quiet", base_oid, "HEAD", "--", rel], timeout=15, env=safe_env)
+                except subprocess.CalledProcessError:
+                    return None
+        return cmd
+    if not base_oid:
+        return None
     for candidate in ("scripts/check.sh", "check.sh", "tools/check.sh"):
         cand_path = checkout_dir / candidate
         if not cand_path.is_file() or cand_path.is_symlink():
@@ -4780,25 +4970,31 @@ _MAX_REMEDIATE_DIFF_BYTES = 2 * 1024 * 1024
 
 
 def _compute_remediation_pr_diff(checkout_dir: Path, git_dir: Path, base_oid: str) -> str:
-    """Compute the PR diff (`merge-base..HEAD` or `base_oid..HEAD`) from isolated `git_dir`."""
+    """Compute the PR diff (`merge-base..HEAD`) from isolated `git_dir` (empty when no merge-base exists)."""
     if not base_oid:
         return ""
     gbase = _git_remediate_base(git_dir, checkout_dir)
     safe_env = _remediate_exec_env()
-    diff_range = f"{base_oid}..HEAD"
     try:
-        mb = run([*gbase, "merge-base", base_oid, "HEAD"], timeout=30, env=safe_env).strip()
-        if mb:
-            diff_range = f"{mb}..HEAD"
-    except subprocess.CalledProcessError:
-        pass
-    try:
-        return run(
-            [*gbase, "diff", "--no-ext-diff", "--no-textconv", diff_range],
-            timeout=CHECKOUT_TIMEOUT_S,
+        mb_proc = subprocess.run(
+            [*gbase, "merge-base", base_oid, "HEAD"],
             env=safe_env,
+            capture_output=True,
+            timeout=30,
+            check=True,
         )
-    except subprocess.CalledProcessError:
+        mb = mb_proc.stdout.decode("utf-8", errors="replace").strip()
+        if not mb:
+            return ""
+        diff_proc = subprocess.run(
+            [*gbase, "diff", "--no-ext-diff", "--no-textconv", f"{mb}..HEAD"],
+            env=safe_env,
+            capture_output=True,
+            timeout=CHECKOUT_TIMEOUT_S,
+            check=True,
+        )
+        return diff_proc.stdout.decode("utf-8", errors="replace")
+    except (subprocess.SubprocessError, OSError, ValueError):
         return ""
 
 

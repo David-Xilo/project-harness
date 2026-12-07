@@ -31,33 +31,35 @@ backed by an exhaustive Lean 4 formal proof over all 36,864 protocol states.
    `cross-remediation-failed`):** When `remediate: true` is enabled in `watch-repos.json`,
    [watch.py](watch.py) discovers reviewed PRs with unresolved findings and no Stage-2 stop
    label (running at most `max_remediations`, default `1`, at a time):
-   - **Protected findings blocked:** Whenever any unresolved review thread, off-diff finding,
-     or CodeQL alert targets a protected governance, CI, hook, build-manifest, check-script, or
-     cross-review path (`AGENTS.md`, `CLAUDE.md`, `.github/`, `.githooks/`, `Makefile`,
-     `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `check.sh`, `scripts/check*`,
-     `shared/cross-review/`) — or when a CodeQL failure lacks structured file annotations or an
-     off-diff finding lacks a parseable path on a PR touching protected files — Stage 2 NEVER
-     invokes an LLM remediation agent (`watch.py` posts one escalation comment and applies
-     `cross-remediation-failed` for the operator). When a PR touches a protected file in its
-     diff (such as a link fix in `AGENTS.md`) but every unresolved finding targets non-protected
-     files, Stage 2 may fix the non-protected findings while still refusing any edit to
-     protected paths and keeping `hub-merge-gate.sh` manual-merge on the PR.
-   - **Safe single-pass pickup:** When no finding targets a protected path and a trusted check
-     command resolves (from operator `check_command` or an unchanged base-branch `scripts/check.sh`,
-     `check.sh`, `tools/check.sh`, or `package.json` `check` script — failing fast before calling
-     an LLM when none resolves), `crossreview.py` prepares a self-contained isolated checkout
-     (seeded read-only from `local_roots` when present, including offline `.lake` and
-     `node_modules` caches plus `pr.diff` for deleted-line context), runs one fresh
+   - **Protected paths blocked:** Stage 2 NEVER invokes an LLM remediation agent (posting one
+     escalation comment and applying `cross-remediation-failed` for the operator) whenever a PR
+     diff modifies any executable/CI/hook/build-manifest/check-script/cross-review protected path
+     (`.github/`, `.githooks/`, `Makefile`, `Cargo.toml`, `package.json`, `pyproject.toml`,
+     `go.mod`, `check.sh`, `scripts/check*`, `shared/cross-review/`, `third-party-skills/sources.tsv`)
+     OR whenever any unresolved review thread, off-diff finding, or CodeQL alert targets any
+     protected path (including `AGENTS.md` / `CLAUDE.md`), failing closed on empty-path findings
+     or unannotated CodeQL checks. Only when a PR's protected diff is limited to pure governance
+     docs (`AGENTS.md` / `CLAUDE.md`) and every unresolved finding targets non-protected files may
+     Stage 2 fix the non-protected findings — while still refusing any edit to protected paths,
+     verifying operator-configured check scripts match `base_oid`, and keeping `hub-merge-gate.sh`
+     manual-merge on the PR.
+   - **Safe single-pass pickup:** When no executable protected path or protected finding blocks
+     Stage 2 and a trusted check command resolves (from operator `check_command` verified against
+     `base_oid`, or an unchanged base-branch `scripts/check.sh`, `check.sh`, `tools/check.sh`, or
+     `package.json` `check` script — failing fast before calling an LLM when none resolves),
+     `crossreview.py` prepares a self-contained isolated checkout (seeded read-only from
+     `local_roots` when present, including symlink-stripped offline `.lake` and `node_modules`
+     caches plus `merge-base..HEAD` `pr.diff` for deleted-line context), runs one fresh
      `Author-model` session following [/desk:address-review](../../desk/skills/address-review/SKILL.md)
-     with GitHub tokens stripped and push/network tools denied, verifies no protected paths or
-     stageable escaping symlinks were touched, deterministically runs the trusted check command,
-     commits (`-c commit.gpgsign=false`), fast-forward pushes (never `--force`), posts
-     inline replies, resolves every addressed thread (acknowledging off-diff findings),
-     applies `cross-remediated`, and flips `cross-review/threads` to `success` — stopping
-     for the operator to merge. When GitHub Advanced Security CodeQL is enabled on a repo,
-     Stage 2 waits while CodeQL analysis is still running and folds trusted failing CodeQL
-     check-run annotations into the same bounded 1-shot pass (escalating if no code change
-     is made or protected paths are touched).
+     with GitHub tokens stripped and push/network tools denied, performs a full-tree symlink check
+     (exempting only untracked vetted `.venv/bin/python*` interpreter symlinks) and protected-edit
+     check, deterministically runs the trusted check command, commits (`-c commit.gpgsign=false`),
+     fast-forward pushes (never `--force`), posts inline replies, resolves every addressed thread
+     (acknowledging off-diff findings), applies `cross-remediated`, and flips
+     `cross-review/threads` to `success` — stopping for the operator to merge. When GitHub
+     Advanced Security CodeQL is enabled on a repo, Stage 2 waits while CodeQL analysis is still
+     running and folds trusted failing CodeQL check-run annotations into the same bounded 1-shot
+     pass (escalating if no code change is made or protected paths are touched).
    - **Manual resolution fallback:** Authors or operators can always fix findings manually
      and run:
      ```sh
