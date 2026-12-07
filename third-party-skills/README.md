@@ -15,8 +15,9 @@ equal to those commits.
 
 ```sh
 cd third-party-skills
-./sync.sh --check            # is each installed copy the pinned commit?
+./sync.sh --check            # is each installed copy the pinned commit (and no stale pins)?
 ./sync.sh --install          # install every skill at its pinned commit
+./sync.sh --prune            # remove skills sync.sh previously installed that left sources.tsv
 ./sync.sh --diff             # fetch, then list what changed upstream since each pin
 ./sync.sh --diff grill-me    # the full upstream diff for one skill
 ./sync.sh --accept grill-me  # move that pin to the fetched commit and install it
@@ -26,7 +27,10 @@ cd third-party-skills
 Without `--to`, the script works on `$SKILLS_DEST` when it is set, else on every harness
 whose home folder exists; [harnesses.sh](../shared/harnesses.sh) holds the folders.
 
-`--check` exits 1 when a copy is missing or differs. `--accept` with no name accepts every
+`--check` exits 1 when a copy is missing, differs, or was previously installed by
+`sync.sh` and later removed from `sources.tsv`. Run `--prune` after removing rows from
+`sources.tsv` to uninstall stale marker-tagged copies on existing machines (unmarked
+directories are never touched). `--accept` with no name accepts every
 changed skill whose upstream tip matches what the last `--diff` showed (or pass
 `<skill>@<40-char-sha>` to accept an explicit commit). It never fetches, refuses upstream
 folders that contain symlinks, and leaves existing folders it did not install alone unless

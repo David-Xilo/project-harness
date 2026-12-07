@@ -17,7 +17,8 @@ transcripts under `~/.gemini/antigravity/brain/<id>/.system_generated/logs/trans
 Codex JSONL transcripts under `~/.codex/sessions/`, or any other JSONL transcript log the
 operator points to. Adapt the throwaway parser to the JSONL schema found; if no readable
 session transcripts exist on disk, say so and stop. Keep unattended automated checkouts
-(such as `~/.cache/project-harness/cross-review-*`) separate from interactive operator totals.
+(such as `$XDG_CACHE_HOME/project-harness-cross-review` or
+`~/.cache/project-harness-cross-review`) separate from interactive operator totals.
 
 ## Transcript schemas
 

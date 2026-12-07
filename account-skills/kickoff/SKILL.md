@@ -42,8 +42,8 @@ application/vnd.github.raw'` for a module that is not cloned here. The file on d
 older: a root pins each module to a past commit, and a checkout trails its remote. Then
 the state of the work, in the root and in each module repository a candidate lives in:
 `git status --short`, `gh pr list --state open --json number,title,headRefName,isDraft,body,labels`,
-`git worktree list` (noting already-merged worktrees with no commits ahead of base that are
-held dirty only by untracked scratch or local test files so they can be cleaned), branches ahead of the base branch, and any sessions or subagents
+`git worktree list` (flagging already-merged worktrees with leftover untracked files for
+the operator to review rather than removing them automatically), branches ahead of the base branch, and any sessions or subagents
 already running if your harness exposes a session/subagent list (otherwise skip that
 check and say so). A row that already has a PR, a worktree or a running session is in
 flight, not a candidate; also read each open PR body's `Locks:` line so no new stream
@@ -188,8 +188,9 @@ After the last start you are the hub; stay in this session. Keep a status table
 - "archive" or "clean": archive the sessions whose work landed, where the harness keeps
   sessions — if the session-archive tool is rejected once as unavailable or blocked by a
   classifier, stop retrying it and list the finished sessions for the operator instead;
-  remove only worktrees with nothing uncommitted or unpushed (using `shared/worktree-clean.sh`
-  where available), and say what you kept.
+  remove only worktrees with nothing uncommitted or unpushed (using
+  `shared/worktree-clean.sh --apply` where available, only once no streams are active; it
+  keeps dirty worktrees and worktrees sitting at the base tip), and say what you kept.
 - After a context compaction, run this skill again; it rebuilds the state from git.
 
 ## Hub merge
