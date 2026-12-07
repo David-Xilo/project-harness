@@ -506,6 +506,8 @@ class TestReviewPrEndToEnd(unittest.TestCase):
                         "env": env,
                         "prompt": prompt,
                         "settings": settings,
+                        "ctx_dir": ctx_dir,
+                        "staged_dir": staged_dir,
                         "ctx_files": ctx_files,
                         "ctx_text": ctx_text,
                         "skill_text": skill_text,
@@ -608,6 +610,13 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         self.assertEqual(args.count("--add-dir"), 2)
         self.assertNotIn("--mode", args)
         self.assertIn("--json-schema", args)
+        allow_list = agy_call["settings"]["permissions"]["allow"]
+        self.assertIn(f"read_file({agy_call['ctx_dir'].resolve()})", allow_list)
+        self.assertIn(f"read_file({agy_call['staged_dir'].resolve()})", allow_list)
+        self.assertNotIn("read_file(*)", allow_list)
+        for rule in allow_list:
+            self.assertTrue(rule.startswith("read_file(") and rule.endswith(")"), rule)
+            self.assertFalse(rule.endswith("/*)") or rule.endswith("/**)"), rule)
         deny_list = agy_call["settings"]["permissions"]["deny"]
         self.assertNotIn("read_file(*)", deny_list)
         for denied_pat in (
@@ -616,6 +625,7 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             "write_file(*)",
             "edit_file(*)",
             "read_url(*)",
+            "download_url(*)",
             "execute_url(*)",
             "browser(*)",
             "mcp(*)",
@@ -627,15 +637,97 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         self.assertIn("pr.diff", agy_call["ctx_files"])
         self.assertTrue(any(f.startswith("patches/") and f.endswith(".patch") for f in agy_call["ctx_files"]))
         self.assertIn("# Cross Review", agy_call["skill_text"])
+        self.assertIn("gitless", agy_call["skill_text"])
         self.assertIn("TRUSTED BASE PROMPT", agy_call["prompt"])
         self.assertIn("TRUSTED BASE PROMPT", agy_call["ctx_text"])
         self.assertNotIn("UNTRUSTED PR PROMPT", agy_call["prompt"])
         self.assertNotIn("UNTRUSTED PR PROMPT", agy_call["ctx_text"])
+        self.assertIn("gitless", agy_call["prompt"])
+        self.assertIn("`.git/`", agy_call["prompt"])
         self.assertIn("write no plan or execution outline", agy_call["prompt"])
         self.assertIn("docs/exact.md", agy_call["prompt"])
         [(post_path, review)] = state["posts"]
         self.assertEqual(post_path, "repos/acme/demo/pulls/7/reviews")
         self.assertEqual(review["comments"][0]["line"], 2)
+
+    def test_agy_readonly_settings_scopes_read_file_allow_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ctx_dir = root / "ctx"
+            real_chk = root / "real-checkout"
+            ctx_dir.mkdir()
+            real_chk.mkdir()
+            link_chk = root / "link-checkout"
+            link_chk.symlink_to(real_chk)
+            root_link = root / "link-root"
+            root_link.symlink_to(Path("/"))
+
+            # Standard checkout + ctx_dir -> exact bare directory allow rules + full deny list
+            settings = cr._agy_readonly_settings(real_chk, ctx_dir)
+            self.assertEqual(
+                settings["permissions"]["allow"],
+                [f"read_file({ctx_dir})", f"read_file({real_chk})"],
+            )
+            self.assertEqual(
+                settings["permissions"]["deny"],
+                cr.AGY_READONLY_SETTINGS["permissions"]["deny"],
+            )
+            self.assertIn("download_url(*)", settings["permissions"]["deny"])
+            self.assertIn("download_url(*)", cr.AGY_REMEDIATE_SETTINGS["permissions"]["deny"])
+            self.assertIn("download_url(*)", cr.AGY_ZERO_TOOL_SETTINGS["permissions"]["deny"])
+
+            # Symlinked directory emits both abspath and resolved path, deduplicated
+            sym_settings = cr._agy_readonly_settings(link_chk, ctx_dir)
+            self.assertIn(f"read_file({Path(os.path.abspath(link_chk))})", sym_settings["permissions"]["allow"])
+            self.assertIn(f"read_file({real_chk})", sym_settings["permissions"]["allow"])
+            self.assertEqual(len(sym_settings["permissions"]["allow"]), len(set(sym_settings["permissions"]["allow"])))
+
+            # checkout=None emits only ctx_dir
+            none_settings = cr._agy_readonly_settings(None, ctx_dir)
+            self.assertEqual(none_settings["permissions"]["allow"], [f"read_file({ctx_dir})"])
+
+            # Root path, symlink-to-root, and wildcard/delimiter paths are rejected fail-closed
+            unsafe_paths = [
+                Path("/"),
+                root_link,
+                root / "bad*glob",
+                root / "bad?glob",
+                root / "bad[0]",
+                root / "bad(paren)",
+                root / "bad\nline",
+            ]
+            for bad in unsafe_paths:
+                bad_settings = cr._agy_readonly_settings(bad, ctx_dir)
+                self.assertEqual(
+                    bad_settings["permissions"]["allow"],
+                    [f"read_file({ctx_dir})"],
+                    f"unsafe path {bad!r} must not appear in allow rules",
+                )
+
+            # ask_gemini with checkout=None wires scoped --settings with ctx_dir allow rule
+            captured: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                captured.append(cmd)
+                return json.dumps({"status": "SUCCESS", "structured_output": {"summary": "Clean.", "findings": []}})
+
+            pr = {"number": 9, "title": "Docs", "body": "Author-model: claude", "base": {"ref": "development"}, "head": {"sha": "9" * 40}}
+            with mock.patch.object(cr, "run", side_effect=fake_run):
+                parsed, _model = cr.ask_gemini(None, pr, "", [])
+            self.assertEqual(parsed["findings"], [])
+            [cmd] = captured
+            passed_settings = json.loads(cmd[cmd.index("--settings") + 1])
+            passed_add_dir = Path(cmd[cmd.index("--add-dir") + 1])
+            expected_allow = list(
+                dict.fromkeys(
+                    [
+                        f"read_file({Path(os.path.abspath(passed_add_dir))})",
+                        f"read_file({passed_add_dir.resolve()})",
+                    ]
+                )
+            )
+            self.assertEqual(passed_settings["permissions"]["allow"], expected_allow)
+            self.assertEqual(passed_settings["permissions"]["deny"], cr.AGY_READONLY_SETTINGS["permissions"]["deny"])
 
     def test_ephemeral_readonly_checkout_handles_oversized_diffs_lockfiles_and_symlinks(self) -> None:
         gemini_pr = {
