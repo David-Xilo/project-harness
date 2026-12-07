@@ -1,12 +1,12 @@
 """Exhaustive differential conformance & formal verification tests against `CrossReviewSpec` (Lean 4).
 
-Verifies 100% state-space agreement across all 4,096 Lean-exported states in
-`shared/cross-review/lean/spec-vectors.json` (the entire `PrState` universe) against:
-  1. `crossreview.plan_pr_action` (`allow_failed=False` and `allow_failed=True`)
-  2. `crossreview._desired_gate_status` (idle and active worker `pending` phases)
-  3. `watch.WorkScheduler` + `watch.plan_daemon_dispatch`
+Verifies 100% state-space agreement across all 12,288 Lean-exported states in
+`shared/cross-review/lean/spec-vectors.json` (the entire 2-stage `PrState` universe) against:
+  1. `crossreview.plan_pr_action` (`remediate_enabled=False`, `remediate_enabled=True`, and `allow_failed=True`)
+  2. `crossreview._desired_gate_status` (idle and active reviewing/remediating `pending` phases)
+  3. `watch.WorkScheduler` + `watch.plan_daemon_dispatch` (Stage 1 and Stage 2)
   4. `SIGTERM` / `ShutdownInterruptedError` non-poisoning and exact dispatch recovery
-  5. `shared/hub-merge-gate.sh` real bash + `jq` evaluation (`--allow-unreviewed` off & on)
+  5. `shared/hub-merge-gate.sh` real bash + `jq` evaluation across all 1,024 projected states
 Plus unit tests for crash-recovery `cross-reviewed` label healing, `KillMode=mixed`,
 `--status`, and `--doctor`.
 """
@@ -79,6 +79,8 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         labels.add(cr.LABEL)
     if vec["lblReviewFailed"]:
         labels.add(cr.FAILED)
+    if vec["lblStage2Stop"]:
+        labels.add(cr.REMEDIATED)
 
     body = "Summary\n\nAuthor-model: gemini\n" if vec["hasAuthorModel"] else "Manual change\n"
     off_diff = tuple(
@@ -89,6 +91,7 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         )
         for i in range(vec["unaddressedOffDiff"])
     )
+    changed_files = ("AGENTS.md",) if vec["touchesProtected"] else ("src/lib.py",)
     snap = cr.PrSnapshot(
         repo_slug="David-Xilo/demo",
         number=42,
@@ -96,16 +99,16 @@ def _build_snapshot_and_policy(vec: dict) -> tuple:
         body=body,
         state="open" if vec["isOpen"] else "closed",
         is_draft=bool(vec["isDraft"]),
-        author_login="David-Xilo" if vec["sameRepoOwner"] else "external-user",
+        author_login="David-Xilo" if vec["sameRepoSafeHead"] else "external-user",
         base_ref="development" if vec["baseMatches"] else "other-branch",
-        head_ref="gemini/feat-x" if vec["notProtectedHead"] else "main",
+        head_ref="gemini/feat-x" if vec["sameRepoSafeHead"] else "main",
         head_sha="a" * 40,
         base_repo="David-Xilo/demo",
-        head_repo="David-Xilo/demo" if vec["sameRepoOwner"] else "fork-user/demo",
+        head_repo="David-Xilo/demo" if vec["sameRepoSafeHead"] else "fork-user/demo",
         mergeable="MERGEABLE",
         diff_lines=12,
         labels=frozenset(labels),
-        changed_files=("src/lib.py",),
+        changed_files=changed_files,
         last_stage1_unlabeled_at="",
         trusted_reviews_since_reset=frozenset({"claude"}) if vec["trustedReviewPosted"] else frozenset(),
         trusted_threads=_make_threads(vec["unresolvedThreads"]),
@@ -129,6 +132,10 @@ def _action_tag(action) -> str:
         return "heal_reviewed"
     if isinstance(action, cr.ReviewAction):
         return "review"
+    if isinstance(action, cr.RemediateAction):
+        return "remediate"
+    if isinstance(action, cr.EscalateProtectedAction):
+        return "escalate_protected"
     raise AssertionError(f"unexpected action {action!r}")
 
 
@@ -164,13 +171,16 @@ class FormalConformanceTests(unittest.TestCase):
             "planActionNat_eq_quotient",
             "desiredGateStatusNat_eq_quotient",
             "stop_labels_block_automation",
+            "protected_paths_block_remediation",
             "in_flight_blocks_daemon_dispatch",
             "sigterm_never_poisons_stop_labels",
             "sigterm_after_start_recovers_dispatch",
-            "potential_le_one",
+            "potential_le_two",
             "potential_eq_zero_iff_idleSkip",
-            "autonomous_completions_strictly_decrease_potential",
+            "stage1_completions_strictly_decrease_potential",
+            "stage2_completions_strictly_decrease_potential",
             "zero_finding_review_achieves_green",
+            "successful_remediation_achieves_green",
             "gate_success_safety",
             "empty_label_never_passes_gate",
             "resolution_achieves_green",
@@ -180,36 +190,44 @@ class FormalConformanceTests(unittest.TestCase):
         for thm in expected_theorems:
             self.assertIn(f"theorem {thm}", proofs_src)
 
-    def test_exhaustive_4096_state_conformance_plan_gate_and_daemon_dispatch(self) -> None:
-        self.assertEqual(len(self.vectors), 4096)
+    def test_exhaustive_12288_state_conformance_plan_gate_and_daemon_dispatch(self) -> None:
+        self.assertEqual(len(self.vectors), 12288)
         dummy_target = watch.RepoTarget(repo="David-Xilo/demo", base="development")
 
         for idx, vec in enumerate(self.vectors):
             snap, policy = _build_snapshot_and_policy(vec)
 
-            act_false = _action_tag(cr.plan_pr_action(snap, policy, allow_failed=False))
-            act_true = _action_tag(cr.plan_pr_action(snap, policy, allow_failed=True))
-            self.assertEqual(act_false, vec["plan"], f"vector #{idx} plan mismatch: {vec}")
-            self.assertEqual(act_true, vec["planAllowFailed"], f"vector #{idx} planAllowFailed mismatch: {vec}")
+            act_no_rem = _action_tag(
+                cr.plan_pr_action(snap, policy, allow_failed=False, remediate_enabled=False)
+            )
+            act_rem = _action_tag(
+                cr.plan_pr_action(snap, policy, allow_failed=False, remediate_enabled=True)
+            )
+            act_allow_fail = _action_tag(
+                cr.plan_pr_action(snap, policy, allow_failed=True, remediate_enabled=True)
+            )
+            self.assertEqual(act_no_rem, vec["planNoRem"], f"vector #{idx} planNoRem mismatch: {vec}")
+            self.assertEqual(act_rem, vec["planRem"], f"vector #{idx} planRem mismatch: {vec}")
+            self.assertEqual(act_allow_fail, vec["planAllowFailed"], f"vector #{idx} planAllowFailed mismatch: {vec}")
 
-            # Also verify REST `route()` + `earlier_review()` (used in `review_pr` & GitHub Actions)
-            rest_pr = {
-                "number": 42,
-                "state": snap.state,
-                "draft": snap.is_draft,
-                "user": {"login": snap.author_login},
-                "base": {"ref": snap.base_ref, "repo": {"full_name": snap.base_repo}},
-                "head": {
-                    "ref": snap.head_ref,
-                    "sha": snap.head_sha,
-                    "repo": {"full_name": snap.head_repo} if vec["sameRepoOwner"] else {"full_name": "fork-user/demo"},
-                },
-                "labels": [{"name": lbl} for lbl in sorted(snap.labels)],
-                "body": snap.body,
-            }
-            for allow_flag, expected_key in ((False, "plan"), (True, "planAllowFailed")):
+            # Also verify Stage-1 REST `route()` + `earlier_review()` on non-remediation projection
+            if not vec["lblStage2Stop"] and not vec["touchesProtected"] and vec["worker"] == "idle":
+                rest_pr = {
+                    "number": 42,
+                    "state": snap.state,
+                    "draft": snap.is_draft,
+                    "user": {"login": snap.author_login},
+                    "base": {"ref": snap.base_ref, "repo": {"full_name": snap.base_repo}},
+                    "head": {
+                        "ref": snap.head_ref,
+                        "sha": snap.head_sha,
+                        "repo": {"full_name": snap.head_repo} if vec["sameRepoSafeHead"] else {"full_name": "fork-user/demo"},
+                    },
+                    "labels": [{"name": lbl} for lbl in sorted(snap.labels)],
+                    "body": snap.body,
+                }
                 rev, _ = cr.route(
-                    rest_pr, base="development", allow_failed=allow_flag, expected_owner="David-Xilo"
+                    rest_pr, base="development", allow_failed=False, expected_owner="David-Xilo"
                 )
                 if rev == "none":
                     rest_tag = "skip"
@@ -234,7 +252,7 @@ class FormalConformanceTests(unittest.TestCase):
                             42, repo_slug="David-Xilo/demo", reviewer=rev, expected_owner="David-Xilo"
                         )
                     rest_tag = "heal_reviewed" if healed else "review"
-                self.assertEqual(rest_tag, vec[expected_key], f"vector #{idx} route/earlier_review mismatch: {vec}")
+                self.assertEqual(rest_tag, vec["planNoRem"], f"vector #{idx} route/earlier_review mismatch: {vec}")
 
             unresolved = vec["unresolvedThreads"]
             pr_meta = {
@@ -245,7 +263,11 @@ class FormalConformanceTests(unittest.TestCase):
                 "unaddressed_off_diff": vec["unaddressedOffDiff"],
                 "trusted_review_posted": vec["trustedReviewPosted"],
             }
-            active_desc = "Reviewing via claude" if vec["worker"] != "idle" else None
+            active_desc = (
+                "Remediating via gemini"
+                if vec["worker"] == "remediating"
+                else ("Reviewing via claude" if vec["worker"] == "reviewing" else None)
+            )
             g_state, g_desc = cr._desired_gate_status(
                 unresolved, pr_meta, base="development", active_phase_desc=active_desc
             )
@@ -254,20 +276,24 @@ class FormalConformanceTests(unittest.TestCase):
             sched = watch.WorkScheduler(watch.SchedulerBudget())
             in_flight_item = None
             if vec["worker"] != "idle":
+                stage = "remediate" if vec["worker"] == "remediating" else "review"
+                prov = "gemini" if stage == "remediate" else "claude"
                 in_flight_item = watch.FleetWorkItem(
-                    key=watch.WorkKey(repo_slug="David-Xilo/demo", pr_number=42, stage="review"),
+                    key=watch.WorkKey(repo_slug="David-Xilo/demo", pr_number=42, stage=stage),
                     target=dummy_target,
-                    provider="claude",
+                    provider=prov,
                     reason="active",
                 )
                 sched.mark_started(in_flight_item)
 
-            disp = watch.plan_daemon_dispatch(sched, snap, policy)
-            self.assertEqual(disp, vec["dispatch"], f"vector #{idx} dispatch mismatch: {vec}")
+            disp_no_rem = watch.plan_daemon_dispatch(sched, snap, policy, remediate_enabled=False)
+            disp_rem = watch.plan_daemon_dispatch(sched, snap, policy, remediate_enabled=True)
+            self.assertEqual(disp_no_rem, vec["dispatchNoRem"], f"vector #{idx} dispatchNoRem mismatch: {vec}")
+            self.assertEqual(disp_rem, vec["dispatchRem"], f"vector #{idx} dispatchRem mismatch: {vec}")
 
             if in_flight_item is not None:
                 sched.mark_finished(in_flight_item, transient_error=False, now_monotonic=10.0)
-            after_sig_disp = watch.plan_daemon_dispatch(sched, snap, policy)
+            after_sig_disp = watch.plan_daemon_dispatch(sched, snap, policy, remediate_enabled=True)
             self.assertEqual(
                 after_sig_disp, vec["sigtermDispatch"], f"vector #{idx} sigtermDispatch mismatch: {vec}"
             )
@@ -282,6 +308,7 @@ class FormalConformanceTests(unittest.TestCase):
                 vec["hasAuthorModel"],
                 vec["lblReviewed"],
                 vec["lblReviewFailed"],
+                vec["touchesProtected"],
                 vec["trustedReviewPosted"],
                 vec["unresolvedThreads"] > 0,
                 vec["unaddressedOffDiff"] > 0,
@@ -292,7 +319,7 @@ class FormalConformanceTests(unittest.TestCase):
             else:
                 projected[key] = expected
 
-        self.assertEqual(len(projected), 512)
+        self.assertEqual(len(projected), 1024)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -305,6 +332,7 @@ class FormalConformanceTests(unittest.TestCase):
                     has_author,
                     l_rev,
                     l_rev_fail,
+                    touches_prot,
                     trusted_rev,
                     has_unres,
                     has_off_diff,
@@ -338,7 +366,7 @@ class FormalConformanceTests(unittest.TestCase):
                     "headRefOid": "b" * 40,
                     "additions": 10,
                     "deletions": 2,
-                    "files": [{"path": "src/feature.py"}],
+                    "files": [{"path": "AGENTS.md" if touches_prot else "src/feature.py"}],
                     "body": "Summary\n\nAuthor-model: claude\n" if has_author else "Summary\n",
                     "labels": labels,
                     "unresolvedReviewThreads": 2 if has_unres else 0,

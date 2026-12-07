@@ -39,6 +39,7 @@ For any other harness, see [Harnesses](#harnesses).
 | `/desk:swarm` | Fan out parallel workers for coverage, races or exploration, and get one report back |
 | `/desk:blast-radius` | Find what a change could break outside its diff |
 | `/desk:cross-review` | Run a read-only single-pass defect review of a pull request or branch diff against repo rules, callers, and tests |
+| `/desk:address-review` | Run a single-pass author remediation on posted pull-request review findings, verify repo checks, and prepare thread replies |
 | `/desk:interrogate` | Review a diff from subagents on other models |
 | `/desk:code-cleanup` | Run a maintenance pass: comments, dead code, duplication, tests and a verdict on the design |
 | `/desk:show-me-your-work` | Keep a log of each decision and its evidence during a long run, and check it at the end |

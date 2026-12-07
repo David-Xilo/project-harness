@@ -22,13 +22,16 @@ end CountClass
 inductive WorkerState where
   | idle
   | reviewing
+  | remediating
   deriving DecidableEq, Repr, Inhabited
 
-/-- Pure Stage-1 planner output corresponding to `crossreview.plan_pr_action`. -/
+/-- Pure 2-stage planner output corresponding to `crossreview.plan_pr_action`. -/
 inductive PlannedAction where
   | skip
   | healReviewed
   | review
+  | remediate
+  | escalateProtected
   deriving DecidableEq, Repr, Inhabited
 
 /-- Daemon dispatch decision combining `WorkScheduler` in-flight guard and `planAction`. -/
@@ -36,6 +39,8 @@ inductive DaemonDispatch where
   | inFlightSkip
   | idleSkip
   | dispatchReview
+  | dispatchRemediate
+  | dispatchEscalateProtected
   deriving DecidableEq, Repr, Inhabited
 
 /-- GitHub `cross-review/threads` commit status state. -/
@@ -46,35 +51,43 @@ inductive GateStatus where
   | success
   deriving DecidableEq, Repr, Inhabited
 
-/-- Complete abstract state of a pull request across GitHub and the Stage-1 review daemon. -/
+/-- Complete abstract state of a pull request across GitHub and the 2-stage review daemon. -/
 structure PrState where
   isOpen : Bool
   isDraft : Bool
-  sameRepoOwner : Bool
+  sameRepoSafeHead : Bool
   baseMatches : Bool
-  notProtectedHead : Bool
   hasAuthorModel : Bool
   lblReviewed : Bool
   lblReviewFailed : Bool
+  lblStage2Stop : Bool
+  touchesProtected : Bool
   unresolvedThreads : CountClass
   unaddressedOffDiff : CountClass
   trustedReviewPosted : Bool
   worker : WorkerState
   deriving DecidableEq, Repr, Inhabited
 
-/-- True when a PR fails any static eligibility guard (closed, fork/non-owner, wrong base,
-    protected head branch, draft, or no Author-model marker). -/
+/-- True when a PR fails any static eligibility guard (closed, fork/non-owner or protected head
+    branch, wrong base, draft, or no Author-model marker). -/
 def ineligible (s : PrState) : Bool :=
-  !s.isOpen || !s.sameRepoOwner || !s.baseMatches || !s.notProtectedHead || s.isDraft || !s.hasAuthorModel
+  !s.isOpen || !s.sameRepoSafeHead || !s.baseMatches || s.isDraft || !s.hasAuthorModel
 
-/-- Pure Stage-1 planner (`crossreview.plan_pr_action`). -/
-def planAction (s : PrState) (allowFailed : Bool) : PlannedAction :=
+/-- True when any unresolved inline review thread or unaddressed off-diff finding remains. -/
+def hasFindings (s : PrState) : Bool :=
+  s.unresolvedThreads.isPos || s.unaddressedOffDiff.isPos
+
+/-- Pure 2-stage planner (`crossreview.plan_pr_action`). -/
+def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : PlannedAction :=
   if ineligible s then
     .skip
   else if !allowFailed && s.lblReviewFailed then
     .skip
   else if s.lblReviewed then
-    .skip
+    if remediateEnabled && s.trustedReviewPosted && !s.lblStage2Stop && hasFindings s then
+      if s.touchesProtected then .escalateProtected else .remediate
+    else
+      .skip
   else if s.trustedReviewPosted then
     .healReviewed
   else
@@ -82,34 +95,39 @@ def planAction (s : PrState) (allowFailed : Bool) : PlannedAction :=
 
 /-- Raw-`Nat` planner to prove quotient bisimulation over arbitrary counts. -/
 def planActionNat
-    (isOpen isDraft sameRepoOwner baseMatches notProtectedHead hasAuthorModel : Bool)
-    (lblReviewed lblReviewFailed trustedReviewPosted : Bool)
-    (_unresolvedThreads _unaddressedOffDiff : Nat)
-    (allowFailed : Bool) : PlannedAction :=
-  if !isOpen || !sameRepoOwner || !baseMatches || !notProtectedHead || isDraft || !hasAuthorModel then
+    (isOpen isDraft sameRepoSafeHead baseMatches hasAuthorModel : Bool)
+    (lblReviewed lblReviewFailed lblStage2Stop touchesProtected trustedReviewPosted : Bool)
+    (unresolvedThreads unaddressedOffDiff : Nat)
+    (allowFailed remediateEnabled : Bool) : PlannedAction :=
+  if !isOpen || !sameRepoSafeHead || !baseMatches || isDraft || !hasAuthorModel then
     .skip
   else if !allowFailed && lblReviewFailed then
     .skip
   else if lblReviewed then
-    .skip
+    if remediateEnabled && trustedReviewPosted && !lblStage2Stop && (unresolvedThreads != 0 || unaddressedOffDiff != 0) then
+      if touchesProtected then .escalateProtected else .remediate
+    else
+      .skip
   else if trustedReviewPosted then
     .healReviewed
   else
     .review
 
 /-- Daemon scheduler dispatch guard (`watch.py`). -/
-def daemonDispatch (s : PrState) : DaemonDispatch :=
+def daemonDispatch (s : PrState) (remediateEnabled : Bool) : DaemonDispatch :=
   match s.worker with
-  | .reviewing => .inFlightSkip
+  | .reviewing | .remediating => .inFlightSkip
   | .idle =>
-    match planAction s false with
+    match planAction s false remediateEnabled with
     | .skip => .idleSkip
     | .healReviewed | .review => .dispatchReview
+    | .remediate => .dispatchRemediate
+    | .escalateProtected => .dispatchEscalateProtected
 
 /-- Desired `cross-review/threads` commit status (`crossreview._desired_gate_status`). -/
 def desiredGateStatus (s : PrState) : GateStatus :=
   match s.worker with
-  | .reviewing => .pendingActive
+  | .reviewing | .remediating => .pendingActive
   | .idle =>
     if s.lblReviewFailed then
       .failure
@@ -130,7 +148,7 @@ def desiredGateStatusNat
     (unresolvedThreads unaddressedOffDiff : Nat)
     (worker : WorkerState) : GateStatus :=
   match worker with
-  | .reviewing => .pendingActive
+  | .reviewing | .remediating => .pendingActive
   | .idle =>
     if lblReviewFailed then
       .failure
@@ -145,37 +163,49 @@ def desiredGateStatusNat
     else
       .success
 
-/-- Autonomous hub merge gate (`shared/hub-merge-gate.sh` on non-protected, clean-ancestry PRs). -/
+/-- Autonomous hub merge gate (`shared/hub-merge-gate.sh` on clean-ancestry PRs). -/
 def hubMergeAllowed (s : PrState) (allowUnreviewed : Bool) : Bool :=
   s.isOpen
   && !s.isDraft
   && s.baseMatches
+  && !s.touchesProtected
   && !s.unresolvedThreads.isPos
   && !s.unaddressedOffDiff.isPos
   && !s.lblReviewFailed
   && (allowUnreviewed || !s.hasAuthorModel || (s.lblReviewed && s.trustedReviewPosted))
 
-/-- Monotone potential function bounded in `{0, 1}` measuring remaining autonomous work. -/
-def potential (s : PrState) : Nat :=
-  if ineligible s || s.lblReviewFailed || s.lblReviewed then 0 else 1
+/-- Monotone potential function bounded in `{0, 1, 2}` measuring remaining autonomous work. -/
+def potential (s : PrState) (remediateEnabled : Bool) : Nat :=
+  if ineligible s || s.lblReviewFailed then
+    0
+  else if !s.lblReviewed then
+    if remediateEnabled then 2 else 1
+  else if remediateEnabled && s.trustedReviewPosted && !s.lblStage2Stop && hasFindings s then
+    1
+  else
+    0
 
-/-- State-machine transition events (autonomous Stage-1 review, OS signals, and author/operator actions). -/
+/-- State-machine transition events (Stage 1 review, Stage 2 remediation/escalation, OS signals, author/operator actions). -/
 inductive Event where
-  | startReview
+  | startReview (remediateEnabled : Bool)
   | finishReviewZeroFindings
   | finishReviewWithFindings (inlinePos offDiffPos : Bool)
   | healAlreadyPosted
   | failReview
+  | startRemediate
+  | finishRemediate
+  | failRemediate
+  | escalateProtected
   | sigtermInterrupt
   | resolveAllFindings
   | operatorClearReviewFailed
   deriving DecidableEq, Repr
 
-/-- Deterministic transition function modeling the Stage-1 zero-tool review protocol. -/
+/-- Deterministic transition function modeling the bounded 2-stage cross-review protocol. -/
 def step (s : PrState) (ev : Event) : PrState :=
   match ev with
-  | .startReview =>
-    match daemonDispatch s with
+  | .startReview re =>
+    match daemonDispatch s re with
     | .dispatchReview => { s with worker := .reviewing }
     | _ => s
   | .finishReviewZeroFindings =>
@@ -207,6 +237,26 @@ def step (s : PrState) (ev : Event) : PrState :=
     if s.worker == .reviewing then
       { s with worker := .idle, lblReviewFailed := true }
     else s
+  | .startRemediate =>
+    match daemonDispatch s true with
+    | .dispatchRemediate => { s with worker := .remediating }
+    | _ => s
+  | .finishRemediate =>
+    if s.worker == .remediating then
+      { s with
+        worker := .idle
+        lblStage2Stop := true
+        unresolvedThreads := .zero
+        unaddressedOffDiff := .zero }
+    else s
+  | .failRemediate =>
+    if s.worker == .remediating then
+      { s with worker := .idle, lblStage2Stop := true }
+    else s
+  | .escalateProtected =>
+    match daemonDispatch s true with
+    | .dispatchEscalateProtected => { s with worker := .idle, lblStage2Stop := true }
+    | _ => s
   | .sigtermInterrupt =>
     { s with worker := .idle }
   | .resolveAllFindings =>
