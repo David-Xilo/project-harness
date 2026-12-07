@@ -33,9 +33,15 @@ added as a reusable setup package.
   claude.ai project thread the operator's `/kickoff` arrives as a message, and the agent
   could not load a manual-only skill. Their descriptions still say they run only when asked
   for by name.
-- Pruned `diagnosing-bugs`, `prototype`, and `handoff` from `third-party-skills/sources.tsv`
-  (zero 90-day uses and redundant with `desk:rigor` playbooks), keeping `socratic-tutor`
-  and five other pinned third-party skills.
+- Pruned `diagnosing-bugs`, `prototype`, `handoff`, `security-audit`, `grilling`,
+  `wizard`, and global `socratic-tutor` from `third-party-skills/sources.tsv` (zero/near-zero
+  uses or redundant with built-in/repo-local skills), keeping `grill-me` and
+  `writing-for-agents`, and added `--prune` to `third-party-skills/sync.sh` to uninstall
+  removed marker-tagged skills on existing machines.
+- Added `/handoff` (`account-skills/handoff/SKILL.md`), `shared/worktree-clean.sh` (read-only
+  audit and safe merged-worktree cleanup), Antigravity transcript support in
+  `/analyze-workflow`, and 2-compaction handoff and worktree hygiene updates in `/kickoff`,
+  `guard-the-context-window`, and `pause-safely`.
 
 ## v1.1.0 (2026-12-02)
 

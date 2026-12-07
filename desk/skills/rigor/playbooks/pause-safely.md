@@ -1,7 +1,9 @@
 # Pause safely
 
-**You own a clean stop: leave a state a cold start can resume from.** Only on an explicit
-pause. On "keep going" or "don't stop", don't pause.
+**You own a clean stop: leave a state a cold start can resume from.** Run on an explicit
+pause, or proactively suggest a handoff at a PR boundary or after two context compactions
+(never pause mid-step on "keep going" or "don't stop"). For a quick inline reset right
+before clearing context, `/handoff` outputs the compact 5-line version.
 
 1. Stop at a safe boundary: finish the current small step or back out of it. Start
    nothing new, and stop any running subagents.
