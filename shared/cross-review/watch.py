@@ -66,6 +66,7 @@ DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_PER_PROVIDER = 2
 DEFAULT_MAX_REMEDIATIONS = 1
 DEFAULT_RETRY_COOLDOWN_S = 300
+CONTENTION_COOLDOWN_S = 30
 LOW_QUOTA_THRESHOLD = 500
 LOW_QUOTA_MIN_INTERVAL_S = 120
 SWEEP_BATCH_SIZE = 25
@@ -179,7 +180,7 @@ class SweepResult:
     succeeded_repos: set[str]
     failed_repos: dict[str, str]
     rate_limit: dict[str, Any]
-    trusted_reviews_by_pr: dict[tuple[str, int], bool] = field(default_factory=dict)
+    reviews_posted_by_pr: dict[tuple[str, int], bool] = field(default_factory=dict)
 
 
 def _now_iso() -> str:
@@ -366,7 +367,24 @@ def _graphql_raw(query: str) -> dict[str, Any]:
         raw = cr.gh("graphql", "-f", f"query={query}")
     except subprocess.CalledProcessError as exc:
         err_txt = (exc.stderr or exc.stdout or str(exc)).strip()
-        raise SweepError(err_txt[:300], rate_limited=bool(_RATE_LIMIT_ERR_RE.search(err_txt))) from None
+        if _RATE_LIMIT_ERR_RE.search(err_txt):
+            raise SweepError(err_txt[:300], rate_limited=True) from None
+        # `gh api graphql` exits non-zero whenever the JSON payload contains any `errors` entry,
+        # even when other aliased repos in the batch succeeded in `data`. Parse `exc.stdout` first
+        # so per-repo errors can be isolated by `sweep_open_prs` without aborting healthy repos.
+        stdout_txt = (exc.stdout or "").strip()
+        if stdout_txt:
+            try:
+                parsed_partial = json.loads(stdout_txt)
+            except json.JSONDecodeError:
+                parsed_partial = None
+            if isinstance(parsed_partial, dict) and isinstance(parsed_partial.get("data"), dict):
+                partial_errors = parsed_partial.get("errors") or []
+                partial_err_str = json.dumps(partial_errors)
+                if _RATE_LIMIT_ERR_RE.search(partial_err_str):
+                    raise SweepError(f"GitHub GraphQL error: {partial_err_str[:300]}", rate_limited=True) from None
+                return parsed_partial
+        raise SweepError(err_txt[:300], rate_limited=False) from None
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -584,7 +602,7 @@ def sweep_open_prs(
         succeeded_repos=succeeded,
         failed_repos=failed,
         rate_limit=rate_limit,
-        trusted_reviews_by_pr=trusted_map,
+        reviews_posted_by_pr=trusted_map,
     )
 
 
@@ -972,6 +990,8 @@ def _reconcile_one_pr(
     """
     if scheduler is not None and scheduler.is_in_flight(target.repo, row.pr_number):
         return row.phase, 0
+    if _is_pr_locked(locks_dir, target.repo, row.pr_number):
+        return row.phase, 0
 
     policy = target.to_policy(owner=cfg.owner, lock_dir=locks_dir, default_remediate=cfg.remediate)
     snap = cr.fetch_pr_snapshot(target.repo, row.pr_number, expected_owner=cfg.owner)
@@ -1100,7 +1120,7 @@ def _reconcile_one_pr(
         provider=provider,
         author_model=author_fam or "",
         reason=reason,
-        trusted_review_posted=trusted_posted,
+        review_posted=trusted_posted,
         unresolved_threads=snap.total_unresolved_threads,
         live_status_state=live_state,
         live_status_desc=live_desc,
@@ -1123,7 +1143,8 @@ def reconcile_dirty_prs(
     """Reconcile all `dirty` PR rows in `state.db`. Returns `(reconciled_count, statuses_updated, errors)`."""
     locks_dir = work_dir / "locks"
     by_slug = cfg.by_slug()
-    dirty_rows = store.list_dirty(only_repo=only_repo)
+    allowed_repos = {only_repo.lower()} if only_repo else set(by_slug.keys())
+    dirty_rows = store.list_dirty(only_repo=only_repo, allowed_repos=allowed_repos)
     reconciled = 0
     statuses_updated = 0
     errors: list[dict[str, Any]] = []
@@ -1157,9 +1178,11 @@ def _work_items_from_store(
     only_repo: str | None = None,
 ) -> list[FleetWorkItem]:
     by_slug = cfg.by_slug()
+    allowed_repos = {only_repo.lower()} if only_repo else set(by_slug.keys())
     rows = store.list_prs(
         phases=("queued_escalate", "queued_review", "queued_remediate"),
         only_repo=only_repo,
+        allowed_repos=allowed_repos,
     )
     items: list[FleetWorkItem] = []
     for row in rows:
@@ -1239,6 +1262,8 @@ def _execute_review_item(
         _emit_phase_update(item, store, phase, sha, desc)
 
     try:
+        if _is_pr_locked(locks_dir, target.repo, pr_num):
+            return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "slot_busy", "detail": "PR lock held"}, False
         with slot_pool.try_acquire(item.provider) as slot:
             if slot is None:
                 return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "slot_busy"}, False
@@ -1347,6 +1372,14 @@ def _execute_remediate_item(
         _emit_phase_update(item, store, phase, sha, desc)
 
     try:
+        if _is_pr_locked(locks_dir, target.repo, pr_num):
+            return {
+                "repo": target.repo,
+                "pr": pr_num,
+                "stage": item.key.stage,
+                "status": "slot_busy",
+                "detail": "PR lock held",
+            }, False
         with contextlib.ExitStack() as stack:
             if item.key.stage == "remediate":
                 rem_slot = stack.enter_context(slot_pool.try_acquire_remediation())
@@ -1455,6 +1488,7 @@ def _sweep_and_reconcile(
     scheduler: WorkScheduler | None = None,
     only_repo: str | None = None,
     dry_run: bool = False,
+    update_daemon_pid: bool = True,
 ) -> tuple[SweepResult, int, int, int, int, list[dict[str, Any]]]:
     """Run one batched GraphQL sweep -> SQLite upsert/prune -> dirty PR reconciliation."""
     sweep = sweep_open_prs(cfg, only_repo=only_repo, include_reviews=False)
@@ -1463,11 +1497,13 @@ def _sweep_and_reconcile(
 
     remediate_by_repo = {r.repo.lower(): cfg.is_remediate_enabled(r) for r in cfg.repos}
     base_by_repo = {r.repo.lower(): r.base for r in cfg.repos}
+    configured_repos = {r.repo.lower() for r in cfg.repos}
     dirty_cnt, unchanged_cnt, pruned_cnt = store.apply_sweep(
         sweep.prs,
         succeeded_repos=sweep.succeeded_repos,
         remediate_by_repo=remediate_by_repo,
         base_by_repo=base_by_repo,
+        configured_repos=configured_repos,
     )
     if pruned_cnt:
         log(f"pruned {pruned_cnt} closed/merged PR(s) from state.db")
@@ -1480,12 +1516,13 @@ def _sweep_and_reconcile(
         dry_run=dry_run,
     )
     meta_updates: dict[str, Any] = {
-        "pid": os.getpid(),
         "last_sweep_at": _now_iso(),
         "last_sweep_error": "",
         "backoff_until": "",
         "remediate_enabled": "1" if cfg.any_remediate_enabled() else "0",
     }
+    if update_daemon_pid:
+        meta_updates["pid"] = os.getpid()
     if sweep.rate_limit:
         meta_updates["graphql_cost"] = sweep.rate_limit.get("cost", "")
         meta_updates["graphql_remaining"] = sweep.rate_limit.get("remaining", "")
@@ -1521,11 +1558,19 @@ def run_tick(
     }
 
     scheduler = WorkScheduler(cfg.budget)
+    daemon_running = (not dry_run) and _is_lock_held(work_dir / "watch-daemon.lock")
     with st.StateStore(None if dry_run else _state_db_path(work_dir)) as store:
-        store.recover_interrupted()
+        if not daemon_running:
+            store.recover_interrupted()
         try:
             sweep, dirty_cnt, unchanged_cnt, pruned_cnt, st_upd, rec_errors = _sweep_and_reconcile(
-                cfg, work_dir, store, scheduler=scheduler, only_repo=only_repo, dry_run=dry_run
+                cfg,
+                work_dir,
+                store,
+                scheduler=scheduler,
+                only_repo=only_repo,
+                dry_run=dry_run,
+                update_daemon_pid=(not daemon_running),
             )
             summary["pruned"] = pruned_cnt
             summary["unchanged_skipped"] = unchanged_cnt
@@ -1634,20 +1679,27 @@ def run_tick(
                     for fut in concurrent.futures.as_completed(fut_map):
                         item = fut_map[fut]
                         res, transient_err = fut.result()
+                        status_s = str(res.get("status") or "unknown")
+                        contention_cool = (not transient_err) and status_s in ("slot_busy", "skipped", "failed")
+                        eff_cooldown = (
+                            float(cfg.budget.retry_cooldown_s)
+                            if transient_err
+                            else (float(CONTENTION_COOLDOWN_S) if contention_cool else 0.0)
+                        )
                         scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=time.monotonic())
                         store.mark_finished(
                             item.target.repo,
                             item.key.pr_number,
                             stage=str(res.get("stage") or item.key.stage),
                             provider=item.provider,
-                            status=str(res.get("status") or "unknown"),
+                            status=status_s,
                             duration_s=res.get("duration_s"),
                             detail=str(res.get("detail") or ""),
                             transient_error=transient_err,
-                            cooldown_s=float(cfg.budget.retry_cooldown_s),
+                            cooldown_s=eff_cooldown,
+                            apply_cooldown=(transient_err or contention_cool),
                         )
                         summary["results"].append(res)
-                        status_s = res.get("status")
                         if status_s == "reviewed":
                             summary["reviewed"] += 1
                         elif status_s == "remediated":
@@ -1659,7 +1711,8 @@ def run_tick(
                         else:
                             summary["failed"] += 1
 
-        store.set_meta({"mode": "once"})
+        if not daemon_running:
+            store.set_meta({"mode": "once"})
     summary["duration_s"] = round(time.monotonic() - started, 2)
     return summary
 
@@ -1727,14 +1780,15 @@ def run_daemon(
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=cfg.budget.max_workers) as executor:
             next_poll_at = 0.0
+            last_graphql_remaining: int | None = None
+            scope_repos = {only_repo.lower()} if only_repo else {r.repo.lower() for r in cfg.repos}
 
             while not stop_event.is_set():
                 now_mono = time.monotonic()
 
                 done_futs = [f for f in active_futures if f.done()]
-                any_finished = False
+                any_substantive_finished = False
                 for fut in done_futs:
-                    any_finished = True
                     item = active_futures.pop(fut)
                     try:
                         res, transient_err = fut.result()
@@ -1748,21 +1802,32 @@ def run_daemon(
                             "detail": str(exc),
                         }
                         transient_err = True
+                    status_s = str(res.get("status") or "unknown")
+                    contention_cool = (not transient_err) and status_s in ("slot_busy", "skipped", "failed")
+                    eff_cooldown = (
+                        float(cfg.budget.retry_cooldown_s)
+                        if transient_err
+                        else (float(CONTENTION_COOLDOWN_S) if contention_cool else 0.0)
+                    )
+                    if status_s in ("reviewed", "remediated", "escalated_protected", "escalated"):
+                        any_substantive_finished = True
                     scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=now_mono)
                     store.mark_finished(
                         item.target.repo,
                         item.key.pr_number,
                         stage=str(res.get("stage") or item.key.stage),
                         provider=item.provider,
-                        status=str(res.get("status") or "unknown"),
+                        status=status_s,
                         duration_s=res.get("duration_s"),
                         detail=str(res.get("detail") or ""),
                         transient_error=transient_err,
-                        cooldown_s=float(cfg.budget.retry_cooldown_s),
+                        cooldown_s=eff_cooldown,
+                        apply_cooldown=(transient_err or contention_cool),
                     )
-                if any_finished:
-                    # Trigger a prompt sweep/reconcile soon after a worker finishes (unless in rate-limit backoff).
-                    if backoff.consecutive_errors == 0:
+                if any_substantive_finished:
+                    # Trigger a prompt post-completion sweep only when healthy and GraphQL quota is ample.
+                    quota_ok = last_graphql_remaining is None or last_graphql_remaining >= LOW_QUOTA_THRESHOLD
+                    if backoff.consecutive_errors == 0 and quota_ok:
                         next_poll_at = min(next_poll_at, time.monotonic() + 2.0)
 
                 if now_mono >= next_poll_at:
@@ -1809,7 +1874,11 @@ def run_daemon(
 
                         rl_rem_raw = sweep.rate_limit.get("remaining")
                         rl_rem = int(rl_rem_raw) if isinstance(rl_rem_raw, int) else None
-                        has_work = bool(active_futures) or store.has_active_or_queued(now_epoch=time.time())
+                        if rl_rem is not None:
+                            last_graphql_remaining = rl_rem
+                        has_work = bool(active_futures) or store.has_active_or_queued(
+                            now_epoch=time.time(), allowed_repos=scope_repos
+                        )
                         delay_s = backoff.next_delay_after_success(has_work=has_work, graphql_remaining=rl_rem)
                     except SweepError as exc:
                         delay_s = backoff.next_delay_after_error(jitter=True)
@@ -2084,7 +2153,7 @@ def _status_from_live_sweep(
             mapping = dict(target.review_map or cfg.review_map or cr.DEFAULT_REVIEW_MAP)
             author_fam, _ = cr._author_family_from_body(sp.body, mapping)
             label_set = set(sp.labels)
-            trusted_posted = sweep.trusted_reviews_by_pr.get((sp.repo.lower(), sp.pr_number), False)
+            has_review = bool(sweep.reviews_posted_by_pr.get((sp.repo.lower(), sp.pr_number), False))
             rec: dict[str, Any] = {
                 "repo": target.repo,
                 "pr": sp.pr_number,
@@ -2092,14 +2161,14 @@ def _status_from_live_sweep(
                 "labels": list(sp.labels),
                 "author_model": author_fam or "",
                 "unresolved_threads": sp.unresolved_threads,
-                "trusted_review_posted": trusted_posted,
+                "review_posted": True if has_review else False,
                 "url": sp.url,
             }
             if cr.FAILED in label_set:
                 rec["blocker"] = cr.FAILED
                 escalated.append(rec)
             elif cr.LABEL in label_set:
-                if author_fam and not trusted_posted:
+                if author_fam and not has_review:
                     rec["blocker"] = "cross-reviewed with 0 reviews posted"
                     escalated.append(rec)
                 elif sp.unresolved_threads > 0 or sp.live_status_state == "failure":
@@ -2107,7 +2176,7 @@ def _status_from_live_sweep(
                     if (
                         cfg.is_remediate_enabled(target)
                         and author_fam
-                        and trusted_posted
+                        and has_review
                         and not has_stage2_stop
                     ):
                         rec["next_stage"] = "remediate"
@@ -2169,11 +2238,12 @@ def collect_fleet_status(
     db_prs: list[st.PrRecord] = []
     has_db = db_path.is_file()
 
+    allowed_repos = {only_repo.lower()} if only_repo else {r.repo.lower() for r in cfg.repos}
     if has_db:
         try:
             with st.StateStore(db_path, read_only=True) as store:
                 meta = store.get_meta()
-                db_prs = store.list_prs(only_repo=only_repo)
+                db_prs = store.list_prs(only_repo=only_repo, allowed_repos=allowed_repos)
                 recent = [
                     {
                         "repo": ev.repo,
@@ -2252,7 +2322,7 @@ def collect_fleet_status(
                 "labels": list(row.labels),
                 "author_model": row.author_model,
                 "unresolved_threads": row.unresolved_threads,
-                "trusted_review_posted": row.trusted_review_posted,
+                "review_posted": True if row.review_posted else False,
                 "url": row.url,
             }
             if row.phase in ("queued_review", "dirty"):
@@ -2436,7 +2506,7 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
     if db_path.is_file():
         try:
             with st.StateStore(db_path, read_only=True) as store:
-                prs_cnt = len(store.list_prs())
+                prs_cnt = len(store.list_prs(allowed_repos={r.repo.lower() for r in cfg.repos}))
                 meta = store.get_meta()
             _add(
                 "state_db",

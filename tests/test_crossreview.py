@@ -2246,7 +2246,7 @@ class Stage2RemediationTests(unittest.TestCase):
                     provider="gemini",
                     author_model="gemini",
                     reason="3 unresolved threads",
-                    trusted_review_posted=True,
+                    review_posted=True,
                 )
                 store.set_reconciled(
                     "alice/pkg-guard",
@@ -2254,7 +2254,7 @@ class Stage2RemediationTests(unittest.TestCase):
                     phase="waiting",
                     author_model="gemini",
                     reason=f"{cr.REMEDIATION_FAILED} (2 unresolved)",
-                    trusted_review_posted=True,
+                    review_posted=True,
                 )
                 store.set_meta({"last_sweep_at": "2026-12-07T10:02:00Z", "graphql_remaining": "4950"})
 
@@ -2328,7 +2328,7 @@ class Stage2RemediationTests(unittest.TestCase):
                     [sp1, sp2], succeeded_repos={"alice/r1", "alice/r2"}, remediate_by_repo=rem_map, base_by_repo=base_map
                 )
                 self.assertEqual((d1, u1, p1), (2, 0, 0))
-                store.set_reconciled("alice/r1", 1, phase="ready", author_model="gemini", trusted_review_posted=True)
+                store.set_reconciled("alice/r1", 1, phase="ready", author_model="gemini", review_posted=True)
                 store.set_reconciled("alice/r2", 2, phase="queued_review", provider="gemini", author_model="claude")
 
                 # Identical sweep skips both with 0 dirty rows
@@ -2395,7 +2395,37 @@ class Stage2RemediationTests(unittest.TestCase):
                 )
                 self.assertEqual(store.list_prs(only_repo="alice/r2")[0].next_eligible_at, 0.0)
 
-            # Batched GraphQL sweep: HTTP 403 raises SweepError(rate_limited=True); partial repo error isolates cleanly
+                # Non-transient contention (`slot_busy`) applies short persisted cooldown via `apply_cooldown=True`
+                store.mark_finished(
+                    "alice/r2",
+                    2,
+                    stage="review",
+                    provider="gemini",
+                    status="slot_busy",
+                    detail="PR lock held",
+                    transient_error=False,
+                    cooldown_s=30.0,
+                    apply_cooldown=True,
+                    now_epoch=2000.0,
+                )
+                self.assertEqual(store.list_prs(only_repo="alice/r2")[0].next_eligible_at, 2030.0)
+
+                # Deconfigured repos are pruned via configured_repos and ignored by allowed_repos queries
+                store.set_reconciled("alice/r2", 2, phase="queued_review", provider="gemini", author_model="claude")
+                self.assertFalse(store.has_active_or_queued(now_epoch=2100.0, allowed_repos={"alice/r1"}))
+                self.assertEqual(store.list_prs(allowed_repos={"alice/r1"}), [])
+                _d4, _u4, p4 = store.apply_sweep(
+                    [],
+                    succeeded_repos={"alice/r1"},
+                    remediate_by_repo={"alice/r1": True},
+                    base_by_repo={"alice/r1": "development"},
+                    configured_repos={"alice/r1"},
+                )
+                self.assertEqual(p4, 1)
+                self.assertEqual(store.list_prs(), [])
+
+            # Batched GraphQL sweep: HTTP 403 raises SweepError(rate_limited=True);
+            # real `gh api graphql` non-zero exit with partial JSON isolates the failing repo without aborting healthy repos!
             t1 = watch_mod.RepoTarget(repo="alice/r1", base="development")
             t2 = watch_mod.RepoTarget(repo="alice/r2", base="development")
             cfg_sw = watch_mod.WatchConfig(owner="alice", repos=(t1, t2))
@@ -2437,12 +2467,50 @@ class Stage2RemediationTests(unittest.TestCase):
                     "errors": [{"path": ["r1"], "message": "Could not resolve to a Repository"}],
                 }
             )
-            with mock.patch.object(watch_mod.cr, "gh", return_value=partial_gql):
+            partial_err = subprocess.CalledProcessError(
+                1,
+                ["gh", "api", "graphql"],
+                output=partial_gql,
+                stderr="gh: Could not resolve to a Repository",
+            )
+            with mock.patch.object(watch_mod.cr, "gh", side_effect=partial_err):
                 sw_res = watch_mod.sweep_open_prs(cfg_sw)
             self.assertEqual(sw_res.succeeded_repos, {"alice/r1"})
             self.assertIn("alice/r2", sw_res.failed_repos)
             self.assertEqual([(p.repo, p.pr_number) for p in sw_res.prs], [("alice/r1", 7)])
             self.assertEqual(sw_res.rate_limit["remaining"], 4999)
+
+            # `--once` (`run_tick`) must NOT reset live daemon's active rows while watch-daemon.lock is held!
+            work_once = tmp_path / "work_once"
+            with watch_mod.st.StateStore(work_once / "state.db") as st_live:
+                st_live.apply_sweep(
+                    [sp1],
+                    succeeded_repos={"alice/r1"},
+                    remediate_by_repo={"alice/r1": True},
+                    base_by_repo={"alice/r1": "development"},
+                    configured_repos={"alice/r1"},
+                )
+                st_live.mark_active(
+                    "alice/r1", 1, phase="reviewing", provider="claude", phase_desc="reviewing via claude"
+                )
+            with watch_mod.watcher_lock(work_once, "watch-daemon.lock"):
+                with mock.patch.object(
+                    watch_mod,
+                    "sweep_open_prs",
+                    return_value=watch_mod.SweepResult(
+                        prs=[sp1],
+                        succeeded_repos={"alice/r1"},
+                        failed_repos={},
+                        rate_limit={"cost": 1, "remaining": 4999},
+                    ),
+                ):
+                    watch_mod.run_tick(
+                        watch_mod.WatchConfig(owner="alice", repos=(t1,)),
+                        work_once,
+                        dry_run=False,
+                    )
+            with watch_mod.st.StateStore(work_once / "state.db", read_only=True) as st_check:
+                self.assertEqual(st_check.list_prs()[0].phase, "reviewing")
 
             # Status sync failure clears fingerprint so the next sweep retries posting cross-review/threads
             with watch_mod.st.StateStore(tmp_path / "retry_status.db") as store2:

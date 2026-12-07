@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS prs (
     unresolved_threads    INTEGER NOT NULL DEFAULT 0,
     live_status_state     TEXT NOT NULL DEFAULT '',
     live_status_desc      TEXT NOT NULL DEFAULT '',
-    trusted_review_posted INTEGER NOT NULL DEFAULT 0,
+    review_posted         INTEGER NOT NULL DEFAULT 0,
     phase                 TEXT NOT NULL DEFAULT 'dirty',
     provider              TEXT NOT NULL DEFAULT '',
     reason                TEXT NOT NULL DEFAULT '',
@@ -140,7 +140,7 @@ class PrRecord:
     unresolved_threads: int
     live_status_state: str
     live_status_desc: str
-    trusted_review_posted: bool
+    review_posted: bool
     phase: str
     provider: str
     reason: str
@@ -189,7 +189,7 @@ def _row_to_pr(row: sqlite3.Row) -> PrRecord:
         unresolved_threads=int(row["unresolved_threads"] or 0),
         live_status_state=str(row["live_status_state"] or ""),
         live_status_desc=str(row["live_status_desc"] or ""),
-        trusted_review_posted=bool(row["trusted_review_posted"]),
+        review_posted=bool(row["review_posted"]),
         phase=str(row["phase"] or "dirty"),
         provider=str(row["provider"] or ""),
         reason=str(row["reason"] or ""),
@@ -286,12 +286,14 @@ class StateStore:
         succeeded_repos: set[str],
         remediate_by_repo: dict[str, bool],
         base_by_repo: dict[str, str],
+        configured_repos: set[str] | None = None,
         now_epoch: float | None = None,
     ) -> tuple[int, int, int]:
-        """Upsert live open PRs, mark only changed/new ones `dirty`, and prune merged/closed PRs.
+        """Upsert live open PRs, mark only changed/new ones `dirty`, and prune merged/closed/deconfigured PRs.
 
-        Only prunes rows belonging to repositories in `succeeded_repos` so transient GraphQL
-        errors for one repo never drop tracked PRs.
+        Only prunes open-missing rows belonging to repositories in `succeeded_repos` so transient GraphQL
+        errors for one repo never drop tracked PRs. When `configured_repos` is provided, non-active rows
+        belonging to repositories removed from config are also pruned.
         Returns `(dirty_count, unchanged_count, pruned_count)`.
         """
         now_ts = time.time() if now_epoch is None else float(now_epoch)
@@ -301,6 +303,7 @@ class StateStore:
         pruned_cnt = 0
         seen_open: set[tuple[str, int]] = set()
         succ_lc = {r.lower() for r in succeeded_repos}
+        cfg_lc = {r.lower() for r in configured_repos} if configured_repos is not None else None
 
         with self._lock:
             existing_rows = {
@@ -429,12 +432,14 @@ class StateStore:
                 dirty_cnt += 1
 
             for (rkey, num), (stored_repo, _fp, old_phase) in existing_rows.items():
-                if rkey not in succ_lc:
-                    continue
-                if (rkey, num) in seen_open:
-                    continue
                 if old_phase in ACTIVE_PHASES:
                     continue
+                is_deconfigured = cfg_lc is not None and rkey not in cfg_lc
+                if not is_deconfigured:
+                    if rkey not in succ_lc:
+                        continue
+                    if (rkey, num) in seen_open:
+                        continue
                 self._conn.execute(
                     "DELETE FROM prs WHERE repo = ? AND pr_number = ?",
                     (stored_repo, num),
@@ -453,7 +458,7 @@ class StateStore:
         provider: str = "",
         author_model: str = "",
         reason: str = "",
-        trusted_review_posted: bool = False,
+        review_posted: bool = False,
         unresolved_threads: int | None = None,
         live_status_state: str | None = None,
         live_status_desc: str | None = None,
@@ -478,7 +483,7 @@ class StateStore:
                     provider = ?,
                     author_model = ?,
                     reason = ?,
-                    trusted_review_posted = ?,
+                    review_posted = ?,
                     unresolved_threads = COALESCE(?, unresolved_threads),
                     live_status_state = COALESCE(?, live_status_state),
                     live_status_desc = COALESCE(?, live_status_desc),
@@ -493,7 +498,7 @@ class StateStore:
                     provider,
                     author_model,
                     reason,
-                    int(trusted_review_posted),
+                    int(review_posted),
                     unresolved_threads,
                     live_status_state,
                     live_status_desc,
@@ -571,11 +576,13 @@ class StateStore:
         detail: str = "",
         transient_error: bool = False,
         cooldown_s: float = 0.0,
+        apply_cooldown: bool | None = None,
         now_epoch: float | None = None,
     ) -> None:
         now_ts = time.time() if now_epoch is None else float(now_epoch)
         ts = now_iso()
-        next_elig = (now_ts + cooldown_s) if (transient_error and cooldown_s > 0) else 0.0
+        should_cool = transient_error if apply_cooldown is None else bool(apply_cooldown)
+        next_elig = (now_ts + cooldown_s) if (should_cool and cooldown_s > 0) else 0.0
         with self._lock:
             self._conn.execute(
                 """
@@ -615,7 +622,10 @@ class StateStore:
         *,
         phases: tuple[str, ...] | None = None,
         only_repo: str | None = None,
+        allowed_repos: set[str] | None = None,
     ) -> list[PrRecord]:
+        if allowed_repos is not None and not allowed_repos:
+            return []
         clauses: list[str] = []
         params: list[Any] = []
         if phases:
@@ -625,14 +635,21 @@ class StateStore:
         if only_repo:
             clauses.append("lower(repo) = lower(?)")
             params.append(only_repo)
+        if allowed_repos is not None:
+            allowed_sorted = sorted({r.lower() for r in allowed_repos})
+            placeholders = ",".join("?" for _ in allowed_sorted)
+            clauses.append(f"lower(repo) IN ({placeholders})")
+            params.extend(allowed_sorted)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM prs {where} ORDER BY updated_at ASC, repo ASC, pr_number ASC"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_pr(r) for r in rows]
 
-    def list_dirty(self, *, only_repo: str | None = None) -> list[PrRecord]:
-        return self.list_prs(phases=("dirty",), only_repo=only_repo)
+    def list_dirty(
+        self, *, only_repo: str | None = None, allowed_repos: set[str] | None = None
+    ) -> list[PrRecord]:
+        return self.list_prs(phases=("dirty",), only_repo=only_repo, allowed_repos=allowed_repos)
 
     def list_events(self, *, limit: int = 10, only_repo: str | None = None) -> list[EventRecord]:
         params: list[Any] = []
@@ -646,18 +663,31 @@ class StateStore:
             rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_event(r) for r in rows]
 
-    def has_active_or_queued(self, *, now_epoch: float | None = None) -> bool:
+    def has_active_or_queued(
+        self, *, now_epoch: float | None = None, allowed_repos: set[str] | None = None
+    ) -> bool:
+        if allowed_repos is not None and not allowed_repos:
+            return False
         now_ts = time.time() if now_epoch is None else float(now_epoch)
+        repo_clause = ""
+        params: list[Any] = [now_ts]
+        if allowed_repos is not None:
+            allowed_sorted = sorted({r.lower() for r in allowed_repos})
+            placeholders = ",".join("?" for _ in allowed_sorted)
+            repo_clause = f" AND lower(repo) IN ({placeholders})"
+            params.extend(allowed_sorted)
         with self._lock:
             row = self._conn.execute(
-                """
+                f"""
                 SELECT 1 FROM prs
-                WHERE phase IN ('dirty', 'reviewing', 'remediating', 'escalating')
-                   OR (phase IN ('queued_review', 'queued_remediate', 'queued_escalate')
-                       AND next_eligible_at <= ?)
+                WHERE (
+                    phase IN ('dirty', 'reviewing', 'remediating', 'escalating')
+                    OR (phase IN ('queued_review', 'queued_remediate', 'queued_escalate')
+                        AND next_eligible_at <= ?)
+                ){repo_clause}
                 LIMIT 1
                 """,
-                (now_ts,),
+                params,
             ).fetchone()
         return row is not None
 
