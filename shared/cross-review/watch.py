@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Deployable zero-tool Stage-1 cross-model PR review watcher.
+"""Deployable read-only Stage-1 cross-model PR review watcher.
 
 Discovers open ready pull requests across all configured repositories via one GitHub
 Search API query per poll pass (`-label:cross-reviewed -label:cross-review-failed`),
-fetches PR metadata, rule files, unified diff, and changed text files directly over the
-GitHub API (zero git clones or worktrees), invokes the paired model family (`claude` <->
-`gemini`) in zero-tool single-turn JSON-schema mode, posts inline review comments,
-applies `cross-reviewed` (or `cross-review-failed`), and keeps `cross-review/threads`
-commit statuses synchronized across all open PRs.
+prepares an ephemeral tokenless read-only shallow checkout at each PR's head SHA with
+per-file patch context and the portable `cross-review` skill, invokes the paired model
+family (`claude` <-> `gemini`) in read-only JSON-schema mode, posts and verifies inline
+review comments on GitHub before applying `cross-reviewed` (or `cross-review-failed`),
+and keeps `cross-review/threads` commit statuses synchronized across all open PRs.
 
 usage:
   python3 -I shared/cross-review/watch.py --config CONFIG.json [--once | --daemon | --status | --doctor]
-                                          [--interval 60] [--work-dir DIR] [--json] [--offline]
+                                          [--interval 20] [--work-dir DIR] [--json] [--offline]
                                           [--repo OWNER/REPO] [--dry-run]
                                           [--ensure-labels] [--sync-thread-status]
 """
@@ -51,8 +51,8 @@ def _load_crossreview():
 
 cr = _load_crossreview()
 
-DEFAULT_INTERVAL_S = 60
-DEFAULT_THREAD_SYNC_INTERVAL_S = 30
+DEFAULT_INTERVAL_S = 20
+DEFAULT_THREAD_SYNC_INTERVAL_S = 20
 DEFAULT_MAX_REVIEWS_PER_TICK = 4
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_PER_PROVIDER = 2
@@ -669,7 +669,7 @@ def _execute_review_item(
     stop_event: threading.Event | None = None,
     tracker: ActiveJobTracker | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Execute one zero-tool Stage 1 review item inside a worker thread. Returns (result_dict, transient_err)."""
+    """Execute one read-only checkout Stage 1 review item inside a worker thread. Returns (result_dict, transient_err)."""
     target = item.target
     pr_num = item.key.pr_number
     locks_dir = work_dir / "locks"
@@ -687,7 +687,7 @@ def _execute_review_item(
                 return {"repo": target.repo, "pr": pr_num, "stage": "review", "status": "interrupted"}, False
             pr_start = time.monotonic()
             try:
-                log(f"{target.repo}#{pr_num}: starting zero-tool {item.provider} review ({item.reason})")
+                log(f"{target.repo}#{pr_num}: starting read-only {item.provider} review ({item.reason})")
                 code = cr.review_pr(
                     pr_num,
                     None,
@@ -705,6 +705,7 @@ def _execute_review_item(
                     gemini_model=target.gemini_model,
                     review_map_override=target.review_map,
                     lock_dir=locks_dir,
+                    work_dir=work_dir,
                     shutdown_event=stop_event,
                     phase_cb=_on_phase,
                 )
@@ -930,8 +931,12 @@ def run_daemon(
     dry_run: bool = False,
     no_thread_sync: bool = False,
 ) -> int:
-    """Non-blocking continuous fleet supervisor dispatching zero-tool reviews across provider slots."""
+    """Non-blocking continuous fleet supervisor dispatching read-only reviews across provider slots."""
     stop_event = threading.Event()
+    if not dry_run:
+        swept = cr.sweep_stale_checkouts(work_dir)
+        if swept:
+            log(f"cleaned {swept} stale checkout director{'y' if swept == 1 else 'ies'} under {work_dir / 'checkouts'}")
 
     def _handle_stop(signum, _frame):
         log(f"received signal {signum}; draining active jobs and shutting down")
@@ -1187,11 +1192,15 @@ def _provider_slot_usage(locks_dir: Path, budget: SchedulerBudget) -> dict[str, 
     return out
 
 
-def _batch_fetch_reviewed_thread_counts(prs: list[tuple[str, int]]) -> dict[tuple[str, int], tuple[int, str, str]]:
-    """Fetch `(unresolved_threads, status_state, status_desc)` for open `cross-reviewed` PRs in 1 GraphQL query."""
+def _batch_fetch_reviewed_thread_counts(
+    prs: list[tuple[str, int]],
+    *,
+    expected_owner: str | None = None,
+) -> dict[tuple[str, int], tuple[int, str, str, bool]]:
+    """Fetch `(unresolved_threads, status_state, status_desc, trusted_review_posted)` in 1 GraphQL query per chunk."""
     if not prs:
         return {}
-    out: dict[tuple[str, int], tuple[int, str, str]] = {}
+    out: dict[tuple[str, int], tuple[int, str, str, bool]] = {}
     for start in range(0, len(prs), 25):
         chunk = prs[start : start + 25]
         fields: list[str] = []
@@ -1204,6 +1213,8 @@ def _batch_fetch_reviewed_thread_counts(prs: list[tuple[str, int]]) -> dict[tupl
                 f'{alias}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ '
                 f"pullRequest(number: {num}) {{ "
                 "reviewThreads(first: 100) { nodes { isResolved } } "
+                "timelineItems(last: 30, itemTypes: [UNLABELED_EVENT]) { nodes { ... on UnlabeledEvent { createdAt label { name } } } } "
+                "reviews(last: 30) { nodes { body state submittedAt author { login } } } "
                 f'commits(last: 1) {{ nodes {{ commit {{ status {{ context(name: {json.dumps(cr.THREAD_STATUS_CONTEXT)}) {{ state description }} }} }} }} }} '
                 "} }"
             )
@@ -1216,6 +1227,21 @@ def _batch_fetch_reviewed_thread_counts(prs: list[tuple[str, int]]) -> dict[tupl
             pr_node = ((data.get(alias) or {}).get("pullRequest")) or {}
             t_nodes = ((pr_node.get("reviewThreads") or {}).get("nodes")) or []
             unresolved = sum(1 for t in t_nodes if isinstance(t, dict) and not t.get("isResolved"))
+            unlabeled_evs = ((pr_node.get("timelineItems") or {}).get("nodes")) or []
+            last_unlabeled = max(
+                (
+                    str(ev.get("createdAt") or "")
+                    for ev in unlabeled_evs
+                    if isinstance(ev, dict) and ((ev.get("label") or {}).get("name") in cr.STOP_LABELS)
+                ),
+                default="",
+            )
+            revs_raw = [r for r in (((pr_node.get("reviews") or {}).get("nodes")) or []) if isinstance(r, dict)]
+            eff_owner = expected_owner or key[0].split("/", 1)[0]
+            trusted_posted = any(
+                cr._is_trusted_posted_review(r, expected_owner=eff_owner, since_ts=last_unlabeled)[0]
+                for r in revs_raw
+            )
             st_state, st_desc = "", ""
             c_nodes = ((pr_node.get("commits") or {}).get("nodes")) or []
             if c_nodes:
@@ -1223,8 +1249,39 @@ def _batch_fetch_reviewed_thread_counts(prs: list[tuple[str, int]]) -> dict[tupl
                 if isinstance(ctx, dict) and ctx.get("state"):
                     st_state = str(ctx["state"]).lower()
                     st_desc = str(ctx.get("description") or "")
-            out[key] = (unresolved, st_state, st_desc)
+            out[key] = (unresolved, st_state, st_desc, trusted_posted)
     return out
+
+
+def _find_split_brain_workflows(cfg: WatchConfig) -> tuple[list[str], str]:
+    """Check all watched repos in batched GraphQL queries for active `.github/workflows/cross-review.yml`."""
+    conflicting: list[str] = []
+    for start in range(0, len(cfg.repos), 25):
+        chunk = cfg.repos[start : start + 25]
+        fields: list[str] = []
+        alias_map: dict[str, str] = {}
+        for idx, target in enumerate(chunk):
+            owner, name = target.repo.split("/", 1)
+            alias = f"r{idx}"
+            alias_map[alias] = target.repo
+            expr = f"{target.base}:.github/workflows/cross-review.yml"
+            fields.append(
+                f'{alias}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ '
+                f'wf: object(expression: {json.dumps(expr)}) {{ ... on Blob {{ text }} }} '
+                "}"
+            )
+        query = "query { " + " ".join(fields) + " }"
+        try:
+            data = cr._graphql(query)
+        except Exception as exc:  # noqa: BLE001
+            return conflicting, str(exc)
+        for alias, slug in alias_map.items():
+            wf = (data.get(alias) or {}).get("wf")
+            if isinstance(wf, dict):
+                txt = str(wf.get("text") or "")
+                if "pull_request" in txt:
+                    conflicting.append(slug)
+    return conflicting, ""
 
 
 def collect_fleet_status(
@@ -1328,7 +1385,7 @@ def collect_fleet_status(
                     reviewed_pairs.append((target.repo, num))
                 parsed_items.append((target, num, labels, title, url, author_fam, mapping))
 
-            thread_info = _batch_fetch_reviewed_thread_counts(reviewed_pairs)
+            thread_info = _batch_fetch_reviewed_thread_counts(reviewed_pairs, expected_owner=cfg.owner)
 
             for target, num, labels, title, url, author_fam, mapping in parsed_items:
                 label_set = set(labels)
@@ -1349,9 +1406,13 @@ def collect_fleet_status(
                         rec["blocker"] = "thread count unknown (GraphQL error)"
                         escalated.append(rec)
                     else:
-                        unresolved, st_state, st_desc = info
+                        unresolved, st_state, st_desc, trusted_posted = info
                         rec["unresolved_threads"] = unresolved
-                        if unresolved > 0:
+                        rec["trusted_review_posted"] = trusted_posted
+                        if author_fam and not trusted_posted:
+                            rec["blocker"] = "cross-reviewed with 0 reviews posted"
+                            escalated.append(rec)
+                        elif unresolved > 0:
                             rec["blocker"] = f"{unresolved} unresolved thread{'s' if unresolved != 1 else ''}"
                             escalated.append(rec)
                         elif st_state == "failure":
@@ -1455,8 +1516,8 @@ def format_fleet_status(report: dict[str, Any]) -> str:
 
 
 def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> dict[str, Any]:
-    """Run deterministic host, AppArmor, systemd unit, and zero-tool reviewer CLI preflight."""
-    del cfg, work_dir
+    """Run deterministic host, AppArmor, systemd unit, split-brain workflow, and reviewer CLI preflight."""
+    del work_dir
     checks: list[dict[str, Any]] = []
 
     def _add(name: str, status: str, detail: str) -> None:
@@ -1497,6 +1558,12 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
     else:
         _add("host_platform", "ok", f"non-Linux platform ({sys.platform})")
 
+    git_bin = shutil.which("git")
+    if not git_bin:
+        _add("git_cli", "fail", "git CLI not found on PATH (required for read-only shallow checkouts)")
+    else:
+        _add("git_cli", "ok", f"found {git_bin}")
+
     gh_bin = shutil.which(os.environ.get("GH", "gh"))
     if not gh_bin:
         _add("gh_cli", "fail", "gh CLI not found on PATH")
@@ -1510,8 +1577,20 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
             _add("gh_cli", "fail", f"gh auth status failed: {(auth_proc.stderr or auth_proc.stdout).strip()[:200]}")
 
     for env_var, default_bin, req_flags in (
-        ("CLAUDE", "claude", ("--tools", "--json-schema", "--permission-mode")),
-        ("AGY", "agy", ("--json-schema", "--settings", "--disable-slash-commands")),
+        (
+            "CLAUDE",
+            "claude",
+            (
+                "--tools",
+                "--restricted",
+                "--setting-sources",
+                "--permission-mode",
+                "--permission-prompts",
+                "--json-schema",
+                "--add-dir",
+            ),
+        ),
+        ("AGY", "agy", ("--sandbox", "--json-schema", "--settings", "--add-dir", "--disable-slash-commands")),
     ):
         bin_name = os.environ.get(env_var, default_bin)
         resolved = shutil.which(bin_name)
@@ -1528,6 +1607,22 @@ def run_doctor(cfg: WatchConfig, work_dir: Path, *, offline: bool = False) -> di
                 _add(f"{default_bin}_cli", "ok", f"{resolved} supports {', '.join(req_flags)}")
         except (OSError, subprocess.TimeoutExpired) as exc:
             _add(f"{default_bin}_cli", "fail", f"{resolved} --help failed: {exc}")
+
+    if offline:
+        _add("split_brain_workflows", "ok", "skipped in --offline mode")
+    elif gh_bin:
+        conflicting, sb_err = _find_split_brain_workflows(cfg)
+        if sb_err:
+            _add("split_brain_workflows", "warn", f"could not inspect watched repos: {sb_err[:200]}")
+        elif conflicting:
+            _add(
+                "split_brain_workflows",
+                "fail",
+                f"{len(conflicting)} watched repo(s) still trigger .github/workflows/cross-review.yml on pull_request: "
+                f"{', '.join(conflicting)} (remove workflow so watch.py is the sole runner)",
+            )
+        else:
+            _add("split_brain_workflows", "ok", f"0/{len(cfg.repos)} watched repo(s) have conflicting cross-review.yml")
 
     missing_helpers = [h for h in ("cross-review-status", "cross-review-resolve") if not shutil.which(h)]
     if missing_helpers:
@@ -1550,7 +1645,7 @@ def format_doctor_report(report: dict[str, Any]) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Deployable zero-tool cross-model PR review watcher.")
+    p = argparse.ArgumentParser(description="Deployable read-only cross-model PR review watcher.")
     p.add_argument(
         "--config",
         default=os.environ.get("CROSS_REVIEW_CONFIG", ""),

@@ -176,12 +176,18 @@ class TestPostingIdempotencyAndThreads(unittest.TestCase):
             calls.append((args, stdin))
             if len(calls) == 1:
                 raise subprocess.CalledProcessError(1, ["gh"], "", "gh: HTTP 422 Unprocessable Entity")
-            return "{}"
+            return '{"id": 501}'
 
         with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "acme/demo"}), mock.patch.object(cr, "gh", side_effect=fake_gh):
-            cr.post(5, payload, fallback, live_sha="c" * 40)
+            rid = cr.post(5, payload, fallback, live_sha="c" * 40)
+        self.assertEqual(rid, 501)
         self.assertEqual(len(calls), 2)
         self.assertEqual(json.loads(calls[1][1])["commit_id"], "c" * 40)
+
+        # Empty/invalid response without review id must raise ReviewError (never falsely succeed)
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "acme/demo"}), mock.patch.object(cr, "gh", return_value="{}"):
+            with self.assertRaises(cr.ReviewError):
+                cr.post(5, payload, fallback)
 
         calls.clear()
 
@@ -299,10 +305,32 @@ class TestPostingIdempotencyAndThreads(unittest.TestCase):
             1,
         )
 
+        # Empty cross-reviewed label without any trusted review must FAIL the gate
+        st_empty, desc_empty = cr._desired_gate_status(
+            0,
+            {
+                "labels": frozenset({cr.LABEL}),
+                "body": "Author-model: gemini",
+                "baseRefName": "development",
+                "unaddressed_off_diff": 0,
+                "trusted_review_posted": False,
+            },
+            base="development",
+        )
+        self.assertEqual(st_empty, "failure")
+        self.assertLessEqual(len(desc_empty), 140)
+        self.assertIn("no review was posted", desc_empty)
+
         # Actionable failure status description stays within GitHub's 140-char limit
         st, desc = cr._desired_gate_status(
             0,
-            {"labels": frozenset({cr.LABEL}), "body": "Author-model: gemini", "baseRefName": "development", "unaddressed_off_diff": 1},
+            {
+                "labels": frozenset({cr.LABEL}),
+                "body": "Author-model: gemini",
+                "baseRefName": "development",
+                "unaddressed_off_diff": 1,
+                "trusted_review_posted": True,
+            },
             base="development",
         )
         self.assertEqual(st, "failure")
@@ -449,18 +477,36 @@ class TestReviewPrEndToEnd(unittest.TestCase):
         }
         state = {"fetches": 0, "agy": [], "posts": []}
 
-        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None):
+        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None, env=None):
             if args[0] == "agy":
                 prompt = args[args.index("-p") + 1]
                 settings = json.loads(args[args.index("--settings") + 1])
+                add_dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--add-dir"]
+                ctx_dir = next(d for d in add_dirs if (d / "pr-context.md").is_file())
+                staged_dir = next((d for d in add_dirs if d != ctx_dir), None)
+                ctx_files = sorted(p.relative_to(ctx_dir).as_posix() for p in ctx_dir.rglob("*") if p.is_file())
+                ctx_text = (ctx_dir / "pr-context.md").read_text(encoding="utf-8")
+                skill_text = (ctx_dir / "review-skill.md").read_text(encoding="utf-8")
+                staged_has_git = (staged_dir / ".git").exists() if staged_dir else False
+                staged_has_escape = (
+                    ((staged_dir / "escape.link").exists() or (staged_dir / "escape.link").is_symlink())
+                    if staged_dir
+                    else False
+                )
                 cwd_entries = list(Path(cwd).iterdir()) if cwd else ["missing-cwd"]
                 state["agy"].append(
                     {
                         "args": args,
                         "cwd": cwd,
                         "cwd_entries": cwd_entries,
+                        "env": env,
                         "prompt": prompt,
                         "settings": settings,
+                        "ctx_files": ctx_files,
+                        "ctx_text": ctx_text,
+                        "skill_text": skill_text,
+                        "staged_has_git": staged_has_git,
+                        "staged_has_escape": staged_has_escape,
                     }
                 )
                 if agy_code:
@@ -474,11 +520,13 @@ class TestReviewPrEndToEnd(unittest.TestCase):
                         },
                     }
                 )
+            if args[0] == "git" and "rev-parse" in args:
+                return base_pr["head"]["sha"] + "\n"
             path = next(a for a in args[2:] if a.startswith("repos/"))
             if "--method" in args:
                 payload = json.loads(stdin) if stdin else args[args.index("-f") + 1]
                 state["posts"].append((path, payload))
-                return "{}"
+                return '{"id": 777}' if path.endswith("/reviews") else "{}"
             if "Accept: application/vnd.github.diff" in args:
                 return self.SAMPLE_DIFF
             if path.endswith("/files?per_page=100&page=1"):
@@ -504,14 +552,28 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             (pr_dir / "AGENTS.md").write_text("root rules\n", encoding="utf-8")
             (pr_dir / "docs/exact.md").write_text("exact rules\n", encoding="utf-8")
             (pr_dir / "app.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+            (pr_dir / ".git").mkdir()
+            (pr_dir / ".git/config").write_text("secret-token\n", encoding="utf-8")
+            (pr_dir / "escape.link").symlink_to("/etc/passwd")
             (pr_dir / ".github/cross-review-prompt.md").write_text("UNTRUSTED PR PROMPT\n", encoding="utf-8")
+            (pr_dir / ".github/cross-review.json").write_text(
+                json.dumps({"gemini_model": "gemini-untrusted-weak", "claude_effort": "low"}),
+                encoding="utf-8",
+            )
             (tool_dir / ".github/cross-review-prompt.md").write_text("TRUSTED BASE PROMPT\n", encoding="utf-8")
             (tool_dir / ".github/cross-review.json").write_text(
                 json.dumps({"base": "development", "extra_rule_files": ["docs/exact.md"]}),
                 encoding="utf-8",
             )
             gh_out = root / "github_output.txt"
-            env = {"GITHUB_REPOSITORY": "acme/demo", "GH": "gh", "AGY": "agy", "GITHUB_OUTPUT": str(gh_out)}
+            env = {
+                "GITHUB_REPOSITORY": "acme/demo",
+                "GH": "gh",
+                "AGY": "agy",
+                "GH_TOKEN": "ghs_secret_must_strip",
+                "GITHUB_TOKEN": "ghp_secret_must_strip",
+                "GITHUB_OUTPUT": str(gh_out),
+            }
             if extra_env:
                 env.update(extra_env)
             out, err = io.StringIO(), io.StringIO()
@@ -521,54 +583,122 @@ class TestReviewPrEndToEnd(unittest.TestCase):
             gh_text = gh_out.read_text(encoding="utf-8") if gh_out.exists() else ""
             return code, out.getvalue(), err.getvalue(), gh_text
 
-    def test_happy_path_uses_zero_tool_bundle_denies_read_file_and_isolates_cwd(self) -> None:
+    def test_happy_path_uses_readonly_checkout_skill_context_and_strips_gh_tokens(self) -> None:
         fake_run, state, _ = self._make_fake_tools()
         code, out, err, gh_text = self._invoke(fake_run, 7)
         self.assertEqual(code, 0, err)
         self.assertIn("reviewed with gemini-4-neon-xhigh, 1 findings", out)
+        self.assertIn("review_id=777", out)
         self.assertEqual(gh_text, "outcome=reviewed\n")
         [agy_call] = state["agy"]
+        # Reviewer runs from an isolated empty temp cwd (never PR checkout) with sanitized --add-dir
         self.assertIn("cross-review-empty-", Path(agy_call["cwd"]).name)
         self.assertEqual(agy_call["cwd_entries"], [])
+        self.assertFalse(agy_call["staged_has_git"])
+        self.assertFalse(agy_call["staged_has_escape"])
+        self.assertNotIn("GH_TOKEN", agy_call["env"])
+        self.assertNotIn("GITHUB_TOKEN", agy_call["env"])
         args = agy_call["args"]
         self.assertIn("--sandbox", args)
         self.assertIn("--disable-slash-commands", args)
+        self.assertEqual(args.count("--add-dir"), 2)
         self.assertNotIn("--mode", args)
         self.assertIn("--json-schema", args)
         deny_list = agy_call["settings"]["permissions"]["deny"]
-        self.assertIn("read_file(*)", deny_list)
-        self.assertIn("command(*)", deny_list)
+        self.assertNotIn("read_file(*)", deny_list)
+        for denied_pat in (
+            "command(*)",
+            "run_command(*)",
+            "write_file(*)",
+            "edit_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "browser(*)",
+            "mcp(*)",
+            "mcp(*/*)",
+        ):
+            self.assertIn(denied_pat, deny_list)
+        self.assertIn("review-skill.md", agy_call["ctx_files"])
+        self.assertIn("pr-context.md", agy_call["ctx_files"])
+        self.assertIn("pr.diff", agy_call["ctx_files"])
+        self.assertTrue(any(f.startswith("patches/") and f.endswith(".patch") for f in agy_call["ctx_files"]))
+        self.assertIn("# Cross Review", agy_call["skill_text"])
         self.assertIn("TRUSTED BASE PROMPT", agy_call["prompt"])
+        self.assertIn("TRUSTED BASE PROMPT", agy_call["ctx_text"])
         self.assertNotIn("UNTRUSTED PR PROMPT", agy_call["prompt"])
+        self.assertNotIn("UNTRUSTED PR PROMPT", agy_call["ctx_text"])
         self.assertIn("write no plan or execution outline", agy_call["prompt"])
         self.assertIn("docs/exact.md", agy_call["prompt"])
-        self.assertIn("exact rules", agy_call["prompt"])
         [(post_path, review)] = state["posts"]
         self.assertEqual(post_path, "repos/acme/demo/pulls/7/reviews")
         self.assertEqual(review["comments"][0]["line"], 2)
 
-    def test_zero_clone_remote_bundle_fetches_rules_and_files_from_github_api(self) -> None:
+    def test_ephemeral_readonly_checkout_handles_oversized_diffs_lockfiles_and_symlinks(self) -> None:
         gemini_pr = {
             "number": 76,
-            "title": "Submodule plan update",
+            "title": "Massive refactor + doc pruning",
             "body": "Author-model: gemini",
             "draft": False,
             "state": "open",
             "user": {"login": "alice"},
-            "base": {"ref": "development", "repo": {"full_name": "alice/safehouse-hub"}},
-            "head": {"sha": "8" * 40, "repo": {"full_name": "alice/safehouse-hub"}},
+            "base": {"ref": "development", "sha": "1" * 40, "repo": {"full_name": "alice/ikarus"}},
+            "head": {"sha": "8" * 40, "repo": {"full_name": "alice/ikarus"}},
             "labels": [],
         }
-        claude_calls: list[tuple] = []
+        huge_code_patch = (
+            "diff --git a/src/core.py b/src/core.py\n"
+            "--- a/src/core.py\n"
+            "+++ b/src/core.py\n"
+            "@@ -1,1 +1,12000 @@\n"
+            + "".join(f"+x_{i} = '{'a' * 40}'\n" for i in range(12000))
+        )
+        lockfile_patch = (
+            "diff --git a/package-lock.json b/package-lock.json\n"
+            "--- a/package-lock.json\n"
+            "+++ b/package-lock.json\n"
+            "@@ -1,1 +1,200 @@\n"
+            + "".join(f"+  \"k{i}\": \"v{i}\"\n" for i in range(200))
+        )
+        bulk_doc_del = (
+            "diff --git a/docs/history/research-log.md b/docs/history/research-log.md\n"
+            "--- a/docs/history/research-log.md\n"
+            "+++ /dev/null\n"
+            "@@ -1,600 +0,0 @@\n"
+            + "".join(f"-old line {i}\n" for i in range(600))
+        )
+        huge_diff = huge_code_patch + lockfile_patch + bulk_doc_del
+        self.assertGreater(len(huge_diff), cr.MAX_COMBINED_DIFF_CHARS)
 
-        def _b64_file(text: str) -> str:
-            return json.dumps(
-                {"type": "file", "encoding": "base64", "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
+        claude_calls: list[dict] = []
+
+        def fake_prepare(repo_slug, head_sha, checkout_dir, **_kw):
+            (checkout_dir / "AGENTS.md").write_text("@../AGENTS.md\n", encoding="utf-8")
+            (checkout_dir / ".github").mkdir()
+            # Untrusted PR config trying to downgrade model/effort must be ignored when config_dir is None
+            (checkout_dir / ".github" / "cross-review.json").write_text(
+                json.dumps({"claude_model": "claude-untrusted", "claude_effort": "low"}),
+                encoding="utf-8",
             )
+            (checkout_dir / "src").mkdir()
+            (checkout_dir / "src" / "core.py").write_text("x_0 = 'a'\n", encoding="utf-8")
+            return None
 
-        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None):
+        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None, env=None):
             if args[0] == "claude":
-                claude_calls.append((args, stdin, cwd, list(Path(cwd).iterdir()) if cwd else ["missing"]))
+                add_dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--add-dir"]
+                ctx_dir = next(d for d in add_dirs if (d / "pr-context.md").is_file())
+                claude_calls.append(
+                    {
+                        "args": args,
+                        "cwd": cwd,
+                        "cwd_entries": list(Path(cwd).iterdir()) if cwd else ["missing"],
+                        "env": env,
+                        "prompt": args[args.index("-p") + 1],
+                        "pr_diff": (ctx_dir / "pr.diff").read_text(encoding="utf-8"),
+                        "pr_ctx": (ctx_dir / "pr-context.md").read_text(encoding="utf-8"),
+                        "patches": sorted(p.name for p in (ctx_dir / "patches").iterdir()),
+                    }
+                )
                 return json.dumps(
                     {
                         "type": "result",
@@ -587,6 +717,19 @@ class TestReviewPrEndToEnd(unittest.TestCase):
                                     "baseRefName": "development",
                                     "body": "Author-model: gemini",
                                     "labels": {"nodes": [{"name": "cross-reviewed"}]},
+                                    "timelineItems": {"nodes": []},
+                                    "reviews": {
+                                        "nodes": [
+                                            {
+                                                "id": "R1",
+                                                "state": "COMMENTED",
+                                                "submittedAt": "2026-12-06T12:00:00Z",
+                                                "author": {"login": "alice"},
+                                                "body": "**Claude's review** of `888888888888` (`claude-opus-5-5`): one cross-model review round.\n\nNo findings.",
+                                            }
+                                        ]
+                                    },
+                                    "comments": {"nodes": []},
                                     "commits": {"nodes": [{"commit": {"oid": "8" * 40, "status": None}}]},
                                     "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
                                 }
@@ -594,51 +737,239 @@ class TestReviewPrEndToEnd(unittest.TestCase):
                         }
                     }
                 )
+            if args[0] == "git" and "rev-parse" in args:
+                return base_pr["head"]["sha"] + "\n"
             path = next(a for a in args[2:] if a.startswith("repos/"))
-            if "--method" in args or path.endswith("/labels"):
+            if "--method" in args and path.endswith("/reviews"):
+                return '{"id": 888}'
+            if "--method" in args or path.endswith("/labels") or "/statuses/" in path:
                 return "{}"
             if "Accept: application/vnd.github.diff" in args:
-                return "diff --git a/plan.md b/plan.md\n--- a/plan.md\n+++ b/plan.md\n@@ -1 +1 @@\n-old\n+see ../AGENTS.md\n"
+                return huge_diff
             if path.endswith("/files?per_page=100&page=1"):
-                return json.dumps([{"filename": "plan.md", "status": "modified", "additions": 1, "deletions": 1, "patch": "@@ -1 +1 @@"}])
+                return json.dumps(
+                    [
+                        {"filename": "src/core.py", "status": "modified", "additions": 12000, "deletions": 0},
+                        {"filename": "package-lock.json", "status": "modified", "additions": 200, "deletions": 0},
+                        {"filename": "docs/history/research-log.md", "status": "removed", "additions": 0, "deletions": 600},
+                    ]
+                )
             if "/reviews?" in path or "/events?" in path:
                 return "[]"
-            if path == "repos/alice/safehouse-hub/pulls/76":
+            if path == "repos/alice/ikarus/pulls/76":
                 return json.dumps(gemini_pr)
-            if path.startswith("repos/alice/safehouse-hub/contents/AGENTS.md?ref="):
-                return _b64_file("# safehouse-hub rules\nSee ../AGENTS.md for parent.\n")
-            if path.startswith("repos/alice/safehouse-hub/contents/plan.md?ref="):
-                return _b64_file("see ../AGENTS.md\n")
-            if "/contents/" in path:
-                raise subprocess.CalledProcessError(1, args[:3], "", "HTTP 404 Not Found")
             raise AssertionError(f"unexpected call: {args}")
 
-        with mock.patch.object(cr, "run", fake_run), contextlib.redirect_stdout(io.StringIO()):
+        with (
+            tempfile.TemporaryDirectory() as work_td,
+            mock.patch.object(cr, "prepare_readonly_checkout", side_effect=fake_prepare),
+            mock.patch.object(cr, "run", fake_run),
+            mock.patch.dict(os.environ, {"GH_TOKEN": "tok_secret"}, clear=False),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             rc = cr.review_pr(
                 76,
                 None,
                 base="development",
                 reviewer_mode="auto",
-                repo_slug="alice/safehouse-hub",
+                repo_slug="alice/ikarus",
                 expected_owner="alice",
                 apply_labels=True,
+                work_dir=Path(work_td),
             )
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(claude_calls), 1)
-        c_args, c_stdin, c_cwd, c_entries = claude_calls[0]
-        self.assertIn("cross-review-empty-", Path(c_cwd).name)
-        self.assertEqual(c_entries, [])
-        self.assertIn("--tools", c_args)
-        self.assertEqual(c_args[c_args.index("--tools") + 1], "")
-        self.assertIn("# safehouse-hub rules", c_stdin)
-        self.assertIn("see ../AGENTS.md", c_stdin)
+            self.assertEqual(rc, 0)
+            # Ephemeral checkout cleaned up immediately after review completes
+            self.assertEqual(list((Path(work_td) / "checkouts").iterdir()), [])
 
-        # Oversized diff fails closed with ReviewError instead of posting a silently truncated review
-        pr_stub = {"number": 77, "title": "Huge", "body": "", "base": {"ref": "development"}, "head": {"sha": "1" * 40}}
-        with self.assertRaises(cr.ReviewError):
-            cr.ask_gemini(None, pr_stub, "+" * (cr.MAX_ARGV_PROMPT_BYTES + 100), [])
-        with self.assertRaises(cr.ReviewError):
-            cr.ask_claude(None, pr_stub, "+" * (cr.MAX_DIFF_CHARS + 100), [])
+        self.assertEqual(len(claude_calls), 1)
+        cc = claude_calls[0]
+        self.assertIn("cross-review-empty-", Path(cc["cwd"]).name)
+        self.assertEqual(cc["cwd_entries"], [])
+        self.assertIn("--restricted", cc["args"])
+        self.assertIn("--setting-sources", cc["args"])
+        self.assertEqual(cc["args"][cc["args"].index("--setting-sources") + 1], "user")
+        self.assertEqual(cc["args"][cc["args"].index("--model") + 1], cr.DEFAULT_CLAUDE_MODEL)
+        self.assertEqual(cc["args"][cc["args"].index("--effort") + 1], cr.DEFAULT_CLAUDE_EFFORT)
+        self.assertIn("--tools", cc["args"])
+        self.assertEqual(cc["args"][cc["args"].index("--tools") + 1], "Read,Grep,Glob")
+        self.assertIn("--permission-prompts", cc["args"])
+        self.assertEqual(cc["args"][cc["args"].index("--permission-prompts") + 1], "none")
+        self.assertNotIn("GH_TOKEN", cc["env"])
+        # Compact prompt regardless of 500KB+ diff; all 3 per-file patches written cleanly
+        self.assertLess(len(cc["prompt"].encode("utf-8")), 8000)
+        self.assertIn("Large PR diff index", cc["pr_diff"])
+        self.assertEqual(len(cc["patches"]), 3)
+        self.assertIn("deprioritized", cc["pr_ctx"])
+        # @../AGENTS.md stub excluded from rule files list
+        self.assertIn("Rule files in checkout: none", cc["pr_ctx"])
+
+        # Escaping symlinks are stripped while in-tree symlinks remain intact
+        with tempfile.TemporaryDirectory() as sym_td:
+            root_p = Path(sym_td)
+            (root_p / "good.txt").write_text("ok\n", encoding="utf-8")
+            (root_p / "in_tree.link").symlink_to("good.txt")
+            (root_p / "escape.link").symlink_to("/etc/passwd")
+            removed = cr._strip_escaping_symlinks(root_p)
+            self.assertEqual(removed, 1)
+            self.assertTrue((root_p / "in_tree.link").is_symlink())
+            self.assertFalse((root_p / "escape.link").exists() or (root_p / "escape.link").is_symlink())
+
+        # prepare_readonly_checkout enforces hooksPath=/dev/null, protocol.file.allow=never,
+        # shallow fetch, merge-ref local diff fallback on HTTP 406, and removes .git before returning
+        git_cmds: list[list[str]] = []
+
+        def fake_git_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None, env=None):
+            git_cmds.append(args)
+            if "init" in args:
+                (Path(args[2]) / ".git").mkdir(parents=True, exist_ok=True)
+                return ""
+            if "rev-parse" in args and "FETCH_HEAD^2" in args:
+                return "8" * 40 + "\n"
+            if "diff" in args:
+                self.assertIn("FETCH_HEAD^1", args)
+                self.assertIn("FETCH_HEAD", args)
+                return "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n"
+            return ""
+
+        with tempfile.TemporaryDirectory() as co_td, mock.patch.object(cr, "run", side_effect=fake_git_run):
+            co_path = Path(co_td) / "checkout"
+            got_diff = cr.prepare_readonly_checkout(
+                "alice/ikarus",
+                "8" * 40,
+                co_path,
+                pr_number=542,
+                base_sha="1" * 40,
+                need_diff=True,
+            )
+            self.assertIn("+new", got_diff or "")
+            self.assertFalse((co_path / ".git").exists())
+        fetch_cmds = [c for c in git_cmds if "fetch" in c]
+        self.assertEqual(len(fetch_cmds), 2)
+        self.assertIn("refs/pull/542/merge", fetch_cmds[1])
+        self.assertIn("--depth=2", fetch_cmds[1])
+        for fc in fetch_cmds:
+            self.assertIn("--no-recurse-submodules", fc)
+            self.assertIn("core.hooksPath=/dev/null", fc)
+            self.assertIn("protocol.file.allow=never", fc)
+            self.assertTrue(any(a.startswith("credential.https://github.com.helper=") for a in fc))
+
+    def test_post_review_and_empty_expected_owner_fallback(self) -> None:
+        pr_obj = {
+            "number": 33,
+            "title": "Clean change",
+            "body": "Author-model: gemini",
+            "draft": False,
+            "state": "open",
+            "user": {"login": "alice"},
+            "base": {"ref": "development", "repo": {"full_name": "alice/app"}},
+            "head": {"sha": "c" * 40, "repo": {"full_name": "alice/app"}},
+            "labels": [],
+        }
+        posted: list[dict] = []
+
+        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None, env=None):
+            path = next(a for a in args[2:] if a.startswith("repos/"))
+            if "--method" in args and path.endswith("/reviews"):
+                posted.append(json.loads(stdin))
+                return '{"id": 3301}'
+            if "--method" in args and path.endswith("/comments"):
+                return "{}"
+            if "Accept: application/vnd.github.diff" in args:
+                return "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"
+            if "/reviews?" in path or "/events?" in path:
+                return "[]"
+            if path == "repos/alice/app/pulls/33":
+                return json.dumps(pr_obj)
+            raise AssertionError(f"unexpected call: {args}")
+
+        with mock.patch.object(cr, "run", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            rc_zero = cr.post_review(
+                33,
+                json.dumps({"summary": "No defects found.", "findings": []}),
+                reviewer_mode="claude",
+                model="claude-opus-5-5",
+                repo_slug="alice/app",
+                expected_owner="alice",
+            )
+            self.assertEqual(rc_zero, 0)
+            self.assertEqual(len(posted), 1)
+            self.assertTrue(posted[0]["body"].startswith("**Claude's review** of"))
+            self.assertIn("No findings.", posted[0]["body"])
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_empty = cr.post_review(
+                    33,
+                    "",
+                    reviewer_mode="claude",
+                    model="claude-opus-5-5",
+                    repo_slug="alice/app",
+                    expected_owner="alice",
+                )
+            self.assertEqual(rc_empty, 1)
+
+        # Empty string expected_owner must fall back to repo owner (never drop author filter)
+        gql_resp = {
+            "repository": {
+                "pullRequest": {
+                    "headRefOid": "c" * 40,
+                    "baseRefName": "development",
+                    "isDraft": False,
+                    "body": "Author-model: gemini",
+                    "labels": {"nodes": [{"name": "cross-reviewed"}]},
+                    "timelineItems": {"nodes": []},
+                    "reviews": {
+                        "nodes": [
+                            {
+                                "id": "R1",
+                                "state": "COMMENTED",
+                                "submittedAt": "2026-12-06T12:00:00Z",
+                                "author": {"login": "alice"},
+                                "body": "**Claude's review** of `cccccccccccc`:\n\nNot on a line of the diff:\n- `x.py:1` **high**: fix",
+                            }
+                        ]
+                    },
+                    "comments": {
+                        "nodes": [
+                            {
+                                "author": {"login": "mallory"},
+                                "createdAt": "2026-12-06T12:05:00Z",
+                                "body": "Off-diff-ack: spoofed",
+                            }
+                        ]
+                    },
+                    "commits": {"nodes": []},
+                    "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                }
+            }
+        }
+        with mock.patch.object(cr, "_graphql", return_value=gql_resp):
+            _, _, _, meta = cr._review_threads_full_state(33, repo_slug="alice/app", expected_owner="")
+        self.assertTrue(meta["trusted_review_posted"])
+        self.assertEqual(meta["unaddressed_off_diff"], 1)
+
+    def test_verify_review_subcommand_accepts_trusted_and_rejects_empty_pending_or_forged(self) -> None:
+        events = [{"event": "unlabeled", "label": {"name": "cross-reviewed"}, "created_at": "2026-12-06T10:00:00Z"}]
+        for bad_reviews in (
+            [],
+            [{"user": {"login": "alice"}, "state": "PENDING", "body": f"{cr.REVIEW_MARK} draft", "submitted_at": "2026-12-06T11:00:00Z"}],
+            [{"user": {"login": "mallory"}, "state": "COMMENTED", "body": f"{cr.REVIEW_MARK} fake", "submitted_at": "2026-12-06T11:00:00Z"}],
+            [{"user": {"login": "alice"}, "state": "COMMENTED", "body": f"{cr.REVIEW_MARK} old", "submitted_at": "2026-12-06T09:00:00Z"}],
+        ):
+            with mock.patch.object(cr, "pages", side_effect=[events, bad_reviews]), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    cr.verify_review(542, reviewer_mode="auto", repo_slug="alice/ikarus", expected_owner="alice"),
+                    1,
+                )
+
+        for good_reviews, mode in (
+            ([{"user": {"login": "alice"}, "state": "COMMENTED", "body": "**Claude's review** of `abc`: ok", "submitted_at": "2026-12-06T11:00:00Z"}], "claude"),
+            ([{"user": {"login": "claude[bot]"}, "state": "COMMENTED", "body": "### Code review", "submitted_at": "2026-12-06T11:00:00Z"}], "claude"),
+        ):
+            with mock.patch.object(cr, "pages", side_effect=[events, good_reviews]), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    cr.verify_review(542, reviewer_mode=mode, repo_slug="alice/ikarus", expected_owner="alice"),
+                    0,
+                )
 
     def test_refuses_non_gemini_model_skips_draft_race_and_hides_agy_stderr(self) -> None:
         fake_run, state, _ = self._make_fake_tools()
@@ -721,8 +1052,15 @@ class TestReviewPrEndToEnd(unittest.TestCase):
 
 
 class TestWorkflowTemplateInvariants(unittest.TestCase):
-    def test_workflow_never_triggers_on_push_pins_actions_and_guards_forks(self) -> None:
-        wf = (ROOT / ".github/workflows/cross-review.yml").read_text(encoding="utf-8")
+    def test_workflow_never_triggers_on_push_pins_actions_verifies_reviews_and_guards_forks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(
+                ["bash", str(ROOT / "shared/cross-review/setup.sh"), td],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            wf = (Path(td) / ".github/workflows/cross-review.yml").read_text(encoding="utf-8")
         types = re.findall(r"^\s*types:\s*\[([^\]]*)\]", wf, re.MULTILINE)
         self.assertEqual(types, ["opened, ready_for_review, unlabeled"])
         self.assertNotIn("synchronize", wf.split("\nconcurrency:\n", 1)[0].split("types:", 1)[1])
@@ -732,6 +1070,20 @@ class TestWorkflowTemplateInvariants(unittest.TestCase):
         self.assertIn("github.event.sender.login == github.repository_owner", wf)
         self.assertIn("--config-dir tool", wf)
         self.assertIn(".github/cross-review-prompt.md", wf)
+        # Claude job must have write permission, run structured-output + post-review (so 0-finding reviews pass verify-review),
+        # every checkout must set persist-credentials: false, and trusted tool/route/label checkouts must pin base ref
+        claude_section = wf.split("\n  claude:\n", 1)[1].split("\n  gemini:\n", 1)[0]
+        self.assertIn("pull-requests: write", claude_section)
+        self.assertIn("issues: write", claude_section)
+        self.assertIn("--json-schema", claude_section)
+        self.assertIn("post-review", claude_section)
+        label_section = wf.split("\n  label:\n", 1)[1]
+        self.assertIn("verify-review", label_section)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha || github.sha }}", label_section)
+        checkout_count = wf.count("uses: actions/checkout@")
+        self.assertEqual(checkout_count, 6)
+        self.assertEqual(wf.count("persist-credentials: false"), checkout_count)
+        self.assertEqual(wf.count("ref: ${{ github.event.pull_request.base.sha || github.sha }}"), 4)
         uses = re.findall(r"uses:\s*(\S+)", wf)
         self.assertTrue(uses)
         for ref in uses:
@@ -797,9 +1149,9 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
         }
         calls = {"claude": [], "posts": [], "labels": []}
 
-        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None):
+        def fake_run(args, stdin=None, cwd=None, timeout=120, stderr_to=None, env=None):
             if args[0] == "claude":
-                calls["claude"].append((args, stdin))
+                calls["claude"].append((args, args[args.index("-p") + 1]))
                 return json.dumps(
                     {
                         "type": "result",
@@ -821,6 +1173,19 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
                                     "baseRefName": "development",
                                     "body": "Author-model: gemini",
                                     "labels": {"nodes": [{"name": "cross-reviewed"}]},
+                                    "timelineItems": {"nodes": []},
+                                    "reviews": {
+                                        "nodes": [
+                                            {
+                                                "id": "R19",
+                                                "state": "COMMENTED",
+                                                "submittedAt": "2026-12-06T12:00:00Z",
+                                                "author": {"login": "alice"},
+                                                "body": "**Claude's review** of `999999999999` (`claude-opus-5-5`): one cross-model review round.",
+                                            }
+                                        ]
+                                    },
+                                    "comments": {"nodes": []},
                                     "commits": {"nodes": [{"commit": {"oid": "9" * 40, "status": None}}]},
                                     "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
                                 }
@@ -828,6 +1193,8 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
                         }
                     }
                 )
+            if args[0] == "git" and "rev-parse" in args:
+                return base_pr["head"]["sha"] + "\n"
             path = next(a for a in args[2:] if a.startswith("repos/"))
             if path.endswith("/labels") and "-f" in args:
                 calls["labels"].append(args[args.index("-f") + 1])
@@ -838,7 +1205,7 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
                 return "{}"
             if "--method" in args and path.endswith("/reviews"):
                 calls["posts"].append((path, json.loads(stdin)))
-                return "{}"
+                return '{"id": 1919}'
             if "Accept: application/vnd.github.diff" in args:
                 return diff
             if path.endswith("/files?per_page=100&page=1"):
@@ -868,13 +1235,14 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
                 )
             self.assertEqual(code, 0, err.getvalue())
             self.assertEqual(len(calls["claude"]), 1)
-            claude_args, claude_stdin = calls["claude"][0]
+            claude_args, claude_prompt = calls["claude"][0]
             self.assertIn("--permission-mode", claude_args)
             self.assertIn("plan", claude_args)
+            self.assertIn("--restricted", claude_args)
             self.assertIn("--tools", claude_args)
-            self.assertEqual(claude_args[claude_args.index("--tools") + 1], "")
+            self.assertEqual(claude_args[claude_args.index("--tools") + 1], "Read,Grep,Glob")
             self.assertIn("--json-schema", claude_args)
-            self.assertIn("Check invariants.", claude_stdin)
+            self.assertIn("Check invariants.", claude_prompt)
             [(post_path, review)] = calls["posts"]
             self.assertEqual(post_path, "repos/alice/app/pulls/19/reviews")
             self.assertTrue(review["body"].startswith("**Claude's review** of"))
@@ -995,6 +1363,46 @@ class TestBidirectionalWatcherAndPlanner(unittest.TestCase):
             self.assertEqual(fleet["ready"], [])
             self.assertEqual(len(fleet["escalated"]), 1)
             self.assertIn("unknown", fleet["escalated"][0]["blocker"])
+
+            # Empty cross-reviewed label with 0 posted reviews must appear in NEEDS AUTHOR / OPERATOR, never READY
+            def fake_status_empty_label(*args, **kwargs):
+                if args[0].startswith("search/issues?"):
+                    return json.dumps(reviewed_search)
+                if args[0] == "graphql":
+                    return json.dumps(
+                        {
+                            "data": {
+                                "p0": {
+                                    "pullRequest": {
+                                        "reviewThreads": {"nodes": []},
+                                        "timelineItems": {"nodes": []},
+                                        "reviews": {"nodes": []},
+                                        "commits": {"nodes": []},
+                                    }
+                                }
+                            }
+                        }
+                    )
+                raise AssertionError(f"unexpected gh call: {args}")
+
+            with mock.patch.object(watch.cr, "gh", side_effect=fake_status_empty_label):
+                fleet_empty = watch.collect_fleet_status(cfg, root / "work", offline=False)
+            self.assertEqual(fleet_empty["ready"], [])
+            self.assertEqual(len(fleet_empty["escalated"]), 1)
+            self.assertIn("0 reviews posted", fleet_empty["escalated"][0]["blocker"])
+
+            # Split-brain workflow detector catches repos still running cross-review.yml on pull_request
+            with mock.patch.object(
+                watch.cr,
+                "_graphql",
+                return_value={
+                    "r0": {"wf": {"text": "on:\n  pull_request:\n    types: [opened]\n"}},
+                    "r1": {"wf": None},
+                },
+            ):
+                conflicting, err_s = watch._find_split_brain_workflows(cfg)
+            self.assertEqual(err_s, "")
+            self.assertEqual(conflicting, ["alice/app"])
 
             # Round-robin fairness & provider slot pool
             budget = watch.SchedulerBudget(max_workers=4, max_per_provider=1, retry_cooldown_s=120)

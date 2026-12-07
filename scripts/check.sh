@@ -31,8 +31,19 @@ bash shared/harness-lint.sh
 echo "==> Repository structural validator"
 python3 scripts/validate_repo.py
 
-echo "==> Cross-review template parity"
-bash shared/cross-review/setup.sh . --check
+echo "==> Cross-review script & template parity"
+cmp -s shared/cross-review/crossreview.py scripts/crossreview.py || {
+  echo "FAIL     scripts/crossreview.py differs from shared/cross-review/crossreview.py" >&2
+  exit 1
+}
+echo "ok       scripts/crossreview.py matches shared/cross-review/crossreview.py"
+tmp_setup="$(mktemp -d)"
+trap 'rm -rf "$tmp_setup"' EXIT
+bash shared/cross-review/setup.sh "$tmp_setup" >/dev/null
+bash shared/cross-review/setup.sh "$tmp_setup" --check >/dev/null
+rm -rf "$tmp_setup"
+trap - EXIT
+echo "ok       shared/cross-review/setup.sh render and --check pass"
 
 echo "==> Lean 4 formal specification audit"
 if grep -rnE '\b(sorry|admit|axiom)\b' shared/cross-review/lean --include='*.lean' --exclude-dir=.lake; then

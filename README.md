@@ -38,6 +38,7 @@ For any other harness, see [Harnesses](#harnesses).
 | `/desk:figure-it-out` | Plan an auditable run when no narrower skill fits, such as a large migration you review after stepping away |
 | `/desk:swarm` | Fan out parallel workers for coverage, races or exploration, and get one report back |
 | `/desk:blast-radius` | Find what a change could break outside its diff |
+| `/desk:cross-review` | Run a read-only single-pass defect review of a pull request or branch diff against repo rules, callers, and tests |
 | `/desk:interrogate` | Review a diff from subagents on other models |
 | `/desk:code-cleanup` | Run a maintenance pass: comments, dead code, duplication, tests and a verdict on the design |
 | `/desk:show-me-your-work` | Keep a log of each decision and its evidence during a long run, and check it at the end |

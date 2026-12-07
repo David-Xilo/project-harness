@@ -115,6 +115,8 @@ def desiredGateStatus (s : PrState) : GateStatus :=
       .failure
     else if s.hasAuthorModel && s.baseMatches && !s.lblReviewed then
       .pendingReview
+    else if s.hasAuthorModel && s.baseMatches && s.lblReviewed && !s.trustedReviewPosted then
+      .failure
     else if s.unresolvedThreads.isPos then
       .failure
     else if s.unaddressedOffDiff.isPos then
@@ -124,7 +126,7 @@ def desiredGateStatus (s : PrState) : GateStatus :=
 
 /-- Raw-`Nat` commit status function for quotient homomorphism proof. -/
 def desiredGateStatusNat
-    (hasAuthorModel baseMatches lblReviewed lblReviewFailed : Bool)
+    (hasAuthorModel baseMatches lblReviewed lblReviewFailed trustedReviewPosted : Bool)
     (unresolvedThreads unaddressedOffDiff : Nat)
     (worker : WorkerState) : GateStatus :=
   match worker with
@@ -134,6 +136,8 @@ def desiredGateStatusNat
       .failure
     else if hasAuthorModel && baseMatches && !lblReviewed then
       .pendingReview
+    else if hasAuthorModel && baseMatches && lblReviewed && !trustedReviewPosted then
+      .failure
     else if unresolvedThreads != 0 then
       .failure
     else if unaddressedOffDiff != 0 then
@@ -149,7 +153,7 @@ def hubMergeAllowed (s : PrState) (allowUnreviewed : Bool) : Bool :=
   && !s.unresolvedThreads.isPos
   && !s.unaddressedOffDiff.isPos
   && !s.lblReviewFailed
-  && (allowUnreviewed || !s.hasAuthorModel || s.lblReviewed)
+  && (allowUnreviewed || !s.hasAuthorModel || (s.lblReviewed && s.trustedReviewPosted))
 
 /-- Monotone potential function bounded in `{0, 1}` measuring remaining autonomous work. -/
 def potential (s : PrState) : Nat :=

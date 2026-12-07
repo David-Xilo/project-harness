@@ -172,8 +172,10 @@ class FormalConformanceTests(unittest.TestCase):
             "autonomous_completions_strictly_decrease_potential",
             "zero_finding_review_achieves_green",
             "gate_success_safety",
+            "empty_label_never_passes_gate",
             "resolution_achieves_green",
             "hub_merge_implies_gate_success_and_clean_labels",
+            "hub_merge_rejects_empty_label",
         )
         for thm in expected_theorems:
             self.assertIn(f"theorem {thm}", proofs_src)
@@ -241,6 +243,7 @@ class FormalConformanceTests(unittest.TestCase):
                 "baseRefName": snap.base_ref,
                 "isDraft": snap.is_draft,
                 "unaddressed_off_diff": vec["unaddressedOffDiff"],
+                "trusted_review_posted": vec["trustedReviewPosted"],
             }
             active_desc = "Reviewing via claude" if vec["worker"] != "idle" else None
             g_state, g_desc = cr._desired_gate_status(
@@ -279,6 +282,7 @@ class FormalConformanceTests(unittest.TestCase):
                 vec["hasAuthorModel"],
                 vec["lblReviewed"],
                 vec["lblReviewFailed"],
+                vec["trustedReviewPosted"],
                 vec["unresolvedThreads"] > 0,
                 vec["unaddressedOffDiff"] > 0,
             )
@@ -288,7 +292,7 @@ class FormalConformanceTests(unittest.TestCase):
             else:
                 projected[key] = expected
 
-        self.assertEqual(len(projected), 256)
+        self.assertEqual(len(projected), 512)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -301,6 +305,7 @@ class FormalConformanceTests(unittest.TestCase):
                     has_author,
                     l_rev,
                     l_rev_fail,
+                    trusted_rev,
                     has_unres,
                     has_off_diff,
                 ) = key
@@ -309,16 +314,23 @@ class FormalConformanceTests(unittest.TestCase):
                     labels.append({"name": cr.LABEL})
                 if l_rev_fail:
                     labels.append({"name": cr.FAILED})
-                reviews = (
-                    [
+                reviews: list[dict] = []
+                if has_off_diff:
+                    reviews.append(
                         {
                             "submittedAt": "2026-12-05T10:00:00Z",
+                            "author": {"login": "David-Xilo"},
                             "body": "**Gemini's review** of `bbbbbbbbbbbb`:\n\nNot on a line of the diff:\n- `src/feature.py:1` **high**: off-diff defect",
                         }
-                    ]
-                    if has_off_diff
-                    else []
-                )
+                    )
+                elif trusted_rev:
+                    reviews.append(
+                        {
+                            "submittedAt": "2026-12-05T10:00:00Z",
+                            "author": {"login": "David-Xilo"},
+                            "body": "**Gemini's review** of `bbbbbbbbbbbb`: one cross-model review round.\n\nNo findings.",
+                        }
+                    )
                 payload = {
                     "state": "OPEN" if is_open else "CLOSED",
                     "isDraft": is_draft,
@@ -332,6 +344,8 @@ class FormalConformanceTests(unittest.TestCase):
                     "unresolvedReviewThreads": 2 if has_unres else 0,
                     "reviews": reviews,
                 }
+                if has_off_diff and not trusted_rev:
+                    payload["trustedReviewPosted"] = False
                 json_path = tmp_dir / f"pr-{idx}.json"
                 json_path.write_text(json.dumps(payload), encoding="utf-8")
                 tasks.append((key, False, json_path, exp_strict))
@@ -500,6 +514,9 @@ class FormalConformanceTests(unittest.TestCase):
             ).stdout
             self.assertIn("KillMode=mixed", user_out)
             self.assertIn("TimeoutStopSec=1500", user_out)
+            self.assertIn("StartLimitIntervalSec=0", user_out)
+            self.assertIn("--interval 20", user_out)
+            self.assertIn("OnUnitActiveSec=20s", user_out)
             self.assertNotIn("PrivateTmp=true", user_out)
             self.assertNotIn("NoNewPrivileges=true", user_out)
             self.assertIn("cross-review-status ->", user_out)
@@ -585,8 +602,12 @@ class FormalConformanceTests(unittest.TestCase):
             fake_bin.mkdir()
             for tool, flags in (
                 ("gh", "auth status"),
-                ("claude", "--tools --json-schema --permission-mode"),
-                ("agy", "--json-schema --settings --disable-slash-commands"),
+                ("git", "git version"),
+                (
+                    "claude",
+                    "--tools --restricted --setting-sources --permission-mode --permission-prompts --json-schema --add-dir",
+                ),
+                ("agy", "--sandbox --json-schema --settings --add-dir --disable-slash-commands"),
             ):
                 script = fake_bin / tool
                 script.write_text(f"#!/usr/bin/env bash\necho '{flags}'\nexit 0\n", encoding="utf-8")
@@ -598,9 +619,11 @@ class FormalConformanceTests(unittest.TestCase):
                 cfg_obj = watch.load_watch_config(cfg_file)
                 doc = watch.run_doctor(cfg_obj, work_dir, offline=True)
                 by_name = {c["name"]: c for c in doc["checks"]}
+                self.assertEqual(by_name["git_cli"]["status"], "ok")
                 self.assertEqual(by_name["gh_cli"]["status"], "ok")
                 self.assertEqual(by_name["claude_cli"]["status"], "ok")
                 self.assertEqual(by_name["agy_cli"]["status"], "ok")
+                self.assertEqual(by_name["split_brain_workflows"]["status"], "ok")
                 self.assertEqual(by_name["helper_bins"]["status"], "warn")
                 self.assertIn("cross-review-resolve", by_name["helper_bins"]["detail"])
 

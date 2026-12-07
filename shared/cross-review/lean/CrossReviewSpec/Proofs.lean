@@ -26,7 +26,7 @@ theorem planActionNat_eq_quotient
 theorem desiredGateStatusNat_eq_quotient
     (io idr sro bm nph ham lrev lrf trp : Bool)
     (u o : Nat) (w : WorkerState) :
-    desiredGateStatusNat ham bm lrev lrf u o w =
+    desiredGateStatusNat ham bm lrev lrf trp u o w =
     desiredGateStatus {
       isOpen := io, isDraft := idr, sameRepoOwner := sro, baseMatches := bm,
       notProtectedHead := nph, hasAuthorModel := ham,
@@ -139,37 +139,56 @@ theorem zero_finding_review_achieves_green (s : PrState)
   simp [step, desiredGateStatus, daemonDispatch, planAction, hu, ho, CountClass.isPos]
 
 /-- Merge-gate status safety: `cross-review/threads == success` is impossible while a worker is
-    active, when review failed, before a required cross-review ran, or while any inline or
-    off-diff finding remains unresolved. -/
+    active, when review failed, before a required cross-review ran, when `cross-reviewed` is set
+    with zero trusted reviews posted, or while any inline or off-diff finding remains unresolved. -/
 theorem gate_success_safety (s : PrState) (h : desiredGateStatus s = .success) :
     s.worker = .idle ∧
     s.lblReviewFailed = false ∧
-    (s.hasAuthorModel = true → s.baseMatches = true → s.lblReviewed = true) ∧
+    (s.hasAuthorModel = true → s.baseMatches = true → s.lblReviewed = true ∧ s.trustedReviewPosted = true) ∧
     s.unresolvedThreads = .zero ∧
     s.unaddressedOffDiff = .zero := by
   rcases s with ⟨io, idr, sro, bm, nph, ham, lrev, lrf, u, o, trp, w⟩
-  cases w <;> cases lrf <;> cases ham <;> cases bm <;> cases lrev <;>
+  cases w <;> cases lrf <;> cases ham <;> cases bm <;> cases lrev <;> cases trp <;>
     cases u <;> cases o <;>
     simp_all [desiredGateStatus, CountClass.isPos]
 
-/-- Resolution liveness: once Stage 1 review succeeded (`lblReviewed = true`, `lblReviewFailed = false`),
-    resolving all inline and off-diff findings guarantees `desiredGateStatus = .success`. -/
+/-- A `cross-reviewed` label without a trusted posted review can never pass the status gate. -/
+theorem empty_label_never_passes_gate (s : PrState)
+    (hw : s.worker = .idle)
+    (ham : s.hasAuthorModel = true)
+    (hbm : s.baseMatches = true)
+    (hNoRev : s.trustedReviewPosted = false) :
+    desiredGateStatus s ≠ .success := by
+  rcases s with ⟨io, idr, sro, bm, nph, ham', lrev, lrf, u, o, trp, w⟩
+  simp only at hw ham hbm hNoRev
+  subst hw ham hbm hNoRev
+  cases lrf <;> cases lrev <;> cases u <;> cases o <;>
+    simp [desiredGateStatus]
+
+/-- Resolution liveness: once Stage 1 review succeeded (`lblReviewed = true`, `lblReviewFailed = false`)
+    and a trusted review was actually posted when required, resolving all inline and off-diff findings
+    guarantees `desiredGateStatus = .success`. -/
 theorem resolution_achieves_green (s : PrState)
-    (hRev : s.lblReviewed = true) (hNoFail : s.lblReviewFailed = false) :
+    (hRev : s.lblReviewed = true)
+    (hNoFail : s.lblReviewFailed = false)
+    (hPosted : s.hasAuthorModel = true → s.baseMatches = true → s.trustedReviewPosted = true) :
     desiredGateStatus (step s .resolveAllFindings) = .success := by
   rcases s with ⟨io, idr, sro, bm, nph, ham, lrev, lrf, u, o, trp, w⟩
-  simp only at hRev hNoFail
+  simp only at hRev hNoFail hPosted
   subst hRev hNoFail
-  simp [step, desiredGateStatus, CountClass.isPos]
+  cases ham <;> cases bm <;> cases trp <;>
+    simp_all [step, desiredGateStatus, CountClass.isPos]
 
 /-- Hub autonomous merge gate is unconditionally at least as strong as `desiredGateStatus = .success`
-    on idle PRs (guaranteeing zero unresolved inline threads and zero unaddressed off-diff findings). -/
+    on idle PRs (guaranteeing a real posted review for `Author-model:` PRs, zero unresolved inline
+    threads, and zero unaddressed off-diff findings). -/
 theorem hub_merge_implies_gate_success_and_clean_labels (s : PrState)
     (hw : s.worker = .idle)
     (hcr : s.hasAuthorModel = true ∨ s.lblReviewed = true)
     (hm : hubMergeAllowed s false = true) :
     desiredGateStatus s = .success ∧
     s.lblReviewed = true ∧
+    (s.hasAuthorModel = true → s.trustedReviewPosted = true) ∧
     s.lblReviewFailed = false ∧
     s.unresolvedThreads = .zero ∧
     s.unaddressedOffDiff = .zero := by
@@ -177,7 +196,19 @@ theorem hub_merge_implies_gate_success_and_clean_labels (s : PrState)
   simp only at hw hcr
   subst hw
   cases io <;> cases idr <;> cases bm <;> cases ham <;> cases lrev <;>
-    cases lrf <;> cases u <;> cases o <;>
+    cases lrf <;> cases trp <;> cases u <;> cases o <;>
     simp_all [hubMergeAllowed, desiredGateStatus, CountClass.isPos]
+
+/-- Autonomous hub merge always rejects `Author-model:` PRs with no trusted posted review,
+    even when `cross-reviewed` is present and unresolved counts are zero. -/
+theorem hub_merge_rejects_empty_label (s : PrState)
+    (ham : s.hasAuthorModel = true)
+    (hNoRev : s.trustedReviewPosted = false) :
+    hubMergeAllowed s false = false := by
+  rcases s with ⟨io, idr, sro, bm, nph, ham', lrev, lrf, u, o, trp, w⟩
+  simp only at ham hNoRev
+  subst ham hNoRev
+  cases io <;> cases idr <;> cases bm <;> cases lrev <;> cases lrf <;> cases u <;> cases o <;>
+    simp [hubMergeAllowed, CountClass.isPos]
 
 end CrossReviewSpec
