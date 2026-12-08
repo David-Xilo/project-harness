@@ -95,7 +95,11 @@ install_one() {
   fi
 }
 
-dests="$(skill_dests "${to[@]}")"
+if [[ ${#to[@]} -gt 0 ]]; then
+  dests="$(skill_dests "${to[@]}")"
+else
+  dests="$(skill_dests)"
+fi
 [[ -n "$dests" ]] || { echo "no harness found on this machine; name one with --to" >&2; exit 1; }
 
 for set in "${sets[@]}"; do
