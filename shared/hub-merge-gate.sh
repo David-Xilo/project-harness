@@ -155,7 +155,7 @@ is_protected_path() {
     Makefile | */Makefile | GNUmakefile | */GNUmakefile) return 0 ;;
     package.json | */package.json | package-lock.json | */package-lock.json) return 0 ;;
     pyproject.toml | */pyproject.toml | Cargo.toml | */Cargo.toml | go.mod | */go.mod) return 0 ;;
-    *doc-budget* | *hub-merge-gate* | *harness-lint* | *crossreview* | shared/cross-review/*) return 0 ;;
+    *doc-budget* | *hub-merge-gate* | *harness-lint* | *crossreview*) return 0 ;;
     scripts/check* | */scripts/check* | check.sh | */check.sh) return 0 ;;
     /* | -* | .. | ../* | */.. | */../*) return 0 ;;
   esac

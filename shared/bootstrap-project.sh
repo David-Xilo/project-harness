@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Install or verify project-harness guard scripts, cross-model PR review, scratch setup,
-# and AGENTS.md / CLAUDE.md conventions in a target git repository.
+# Install or verify project-harness guard scripts, scratch setup, and AGENTS.md / CLAUDE.md
+# conventions in a target git repository, and run the cross-review service's setup there
+# when the service is installed.
 #
 # Usage:
 #   bootstrap-project.sh [target-repo] [options]
@@ -13,31 +14,29 @@
 #   --working-rules <path>         Path to working-rules.md for starter AGENTS.md (env: WORKING_RULES_PATH)
 #   --doc-budget | --no-doc-budget           Install/check doc-budget.sh (env: ENABLE_DOC_BUDGET; default: 1)
 #   --hub-merge-gate | --no-hub-merge-gate   Install/check hub-merge-gate.sh (env: ENABLE_HUB_MERGE_GATE; default: 1)
-#   --cross-review | --no-cross-review       Install/check cross-review workflow (env: ENABLE_CROSS_REVIEW; default: 1)
-#   --gemini-runner <csv>          Self-hosted runner labels for Gemini review (env: CROSS_REVIEW_GEMINI_RUNNER)
-#   --claude-model <id>            Override Claude reviewer model (env: CROSS_REVIEW_CLAUDE_MODEL)
-#   --claude-effort <level>        Override Claude reviewer effort (env: CROSS_REVIEW_CLAUDE_EFFORT)
-#   --gemini-model <id>            Override Gemini reviewer model (env: CROSS_REVIEW_GEMINI_MODEL)
-#   --cross-review-prompt <file>   Copy/check project-specific .github/cross-review-prompt.md (env: CROSS_REVIEW_PROMPT)
-#   --extra-rule-file <relpath>    Extra repo rule file listed in cross-review.json (repeatable; env: CROSS_REVIEW_EXTRA_RULE_FILES)
-#   --create-labels                Create cross-review GitHub labels (env: CREATE_LABELS=1)
+#   --cross-review | --no-cross-review       Run the cross-review service's setup (env: ENABLE_CROSS_REVIEW; default: 1)
 #   --init-agents                  Scaffold starter AGENTS.md (+ CLAUDE.md pointer) when AGENTS.md is missing
 #   --claude-pointer | --no-claude-pointer   Ensure 1-line CLAUDE.md -> @AGENTS.md when AGENTS.md exists (default: 1)
 #   --install-skills               Run project-harness install.sh --link account desk before bootstrapping
 #   --submodule <rel[:base[:dir]]> Register a child git repo (repeatable; env: PROJECT_SUBMODULES)
 #   --with-submodules              Also apply/check registered submodules (env: INCLUDE_SUBMODULES=1)
 #   --local-only                   Install into gitignored .harness/ + .git/info/exclude (zero tracked files; env: LOCAL_ONLY=1)
-#   --verify-github                Read-only gh check for labels, reviewer secret, and runner registration
 #   --check                        Read-only drift & completeness check; exit 1 if anything enabled is missing/differs
-#   --dry-run                      Print every planned action without modifying files or GitHub
+#   --dry-run                      Print every planned action without modifying files
 #   -h, --help                     Show this help
+#
+# Cross-review is a separate service (the David-Xilo/cross-review repository). When
+# $CROSS_REVIEW_HOME/setup.sh exists (default: the cross-review folder beside this harness
+# checkout), each repository gets `setup.sh <repo> --base <branch>`, plus --check or
+# --dry-run; otherwise the bootstrap says it skipped cross-review. Pass reviewer models,
+# runner labels or --create-labels to the service's setup.sh directly.
 set -euo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
 
 harness_root="$(cd "$(dirname "$0")/.." && pwd -P)"
 
 usage() {
-  sed -n '2,33s/^# \{0,1\}//p' "$0" >&2
+  sed -n '2,32s/^# \{0,1\}//p' "$0" >&2
   exit 2
 }
 
@@ -50,18 +49,12 @@ working_rules_path="${WORKING_RULES_PATH:-$harness_root/shared/working-rules.md}
 enable_doc_budget="${ENABLE_DOC_BUDGET:-1}"
 enable_hub_merge_gate="${ENABLE_HUB_MERGE_GATE:-1}"
 enable_cross_review="${ENABLE_CROSS_REVIEW:-1}"
-gemini_runner="${CROSS_REVIEW_GEMINI_RUNNER:-}"
-claude_model="${CROSS_REVIEW_CLAUDE_MODEL:-}"
-claude_effort="${CROSS_REVIEW_CLAUDE_EFFORT:-}"
-gemini_model="${CROSS_REVIEW_GEMINI_MODEL:-}"
-cross_review_prompt="${CROSS_REVIEW_PROMPT:-}"
-create_labels="${CREATE_LABELS:-0}"
+cross_review_home="${CROSS_REVIEW_HOME:-$(dirname "$harness_root")/cross-review}"
 init_agents="${INIT_AGENTS:-0}"
 sync_claude_pointer="${SYNC_CLAUDE_POINTER:-1}"
 install_skills="${INSTALL_SKILLS:-0}"
 include_submodules="${INCLUDE_SUBMODULES:-0}"
 local_only="${LOCAL_ONLY:-0}"
-verify_github="${VERIFY_GITHUB:-0}"
 check_only=0
 dry_run=0
 
@@ -70,13 +63,6 @@ if [[ -n "${PROJECT_SUBMODULES:-}" ]]; then
   while IFS= read -r _sm; do
     [[ -n "$_sm" ]] && submodules+=("$_sm")
   done < <(printf '%s\n' "$PROJECT_SUBMODULES" | tr ' \t' '\n\n')
-fi
-
-extra_rule_files=()
-if [[ -n "${CROSS_REVIEW_EXTRA_RULE_FILES:-}" ]]; then
-  while IFS= read -r _rf; do
-    [[ -n "$_rf" ]] && extra_rule_files+=("$_rf")
-  done < <(printf '%s\n' "$CROSS_REVIEW_EXTRA_RULE_FILES" | tr ' \t' '\n\n')
 fi
 
 while [[ $# -gt 0 ]]; do
@@ -130,40 +116,6 @@ while [[ $# -gt 0 ]]; do
       enable_cross_review=0
       shift
       ;;
-    --gemini-runner)
-      [[ $# -ge 2 ]] || usage
-      gemini_runner="$2"
-      shift 2
-      ;;
-    --claude-model)
-      [[ $# -ge 2 ]] || usage
-      claude_model="$2"
-      shift 2
-      ;;
-    --claude-effort)
-      [[ $# -ge 2 ]] || usage
-      claude_effort="$2"
-      shift 2
-      ;;
-    --gemini-model)
-      [[ $# -ge 2 ]] || usage
-      gemini_model="$2"
-      shift 2
-      ;;
-    --cross-review-prompt)
-      [[ $# -ge 2 ]] || usage
-      cross_review_prompt="$2"
-      shift 2
-      ;;
-    --extra-rule-file)
-      [[ $# -ge 2 ]] || usage
-      extra_rule_files+=("$2")
-      shift 2
-      ;;
-    --create-labels)
-      create_labels=1
-      shift
-      ;;
     --init-agents)
       init_agents=1
       shift
@@ -191,10 +143,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --local-only)
       local_only=1
-      shift
-      ;;
-    --verify-github)
-      verify_github=1
       shift
       ;;
     --check)
@@ -245,11 +193,6 @@ validate_relpath() {
 
 validate_relpath "--scripts-dir" "$scripts_dir"
 validate_relpath "--plan-path" "$plan_path"
-
-if [[ -n "$cross_review_prompt" && ! -f "$cross_review_prompt" ]]; then
-  echo "error: --cross-review-prompt file not found: $cross_review_prompt" >&2
-  exit 1
-fi
 
 failed=0
 
@@ -385,7 +328,7 @@ Shared working rules: \`$working_rules_path\`.
 - **Check:** \`$check_line\`.
 - **Parallelism & queue caps:** Keep written paths disjoint across parallel streams and list written paths on a \`Locks:\` line in each PR body; pause new waves when 3 or more open PRs wait on the operator.
 - **Git & PR rules:** Branch from \`$base\`, open pull requests against \`$base\`, write plain commit subjects with no \`Co-Authored-By:\` or session attribution trailers, and never force-push or rewrite published history.
-- **Cross-model PR review:** Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in every PR body. Wait for \`cross-reviewed\`; when review threads are opened, answer each finding once, resolve addressed threads (\`cross-review-resolve <PR>\` or \`python3 -I scripts/crossreview.py resolve-threads <PR>\`, adding \`--ack-off-diff "<summary>"\` or commenting \`Off-diff-ack: <summary>\` on its own line for off-diff findings), and stop for the operator to merge.
+- **Cross-model PR review:** Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in every PR body. Wait for \`cross-reviewed\`; when review threads are opened, answer each finding once, resolve addressed threads with \`cross-review-resolve <PR>\` (installed by the cross-review service), adding \`--ack-off-diff "<summary>"\` for off-diff findings or, where the command is missing, commenting \`Off-diff-ack: <summary>\` on its own line, and stop for the operator to merge.
 - **Operator scripts:** Put multi-command, setup, or \`sudo\` steps for the operator in gitignored \`.operator/YYYY-MM-DD-<slug>.sh\` at the main checkout root (or the superproject's main checkout for a submodule, splitting root commands into \`-sudo.sh\`); commit reusable project tools in \`$sdir/\`.
 - **Scratch files:** Put throwaway scripts, logs, and fixtures in \`.scratch/<task>/\` at the repository root and delete them once work is pushed.
 EOF
@@ -428,98 +371,21 @@ EOF
   fi
 }
 
-github_slug_from_remote() {
-  local url="$1"
-  url="${url%.git}"
-  case "$url" in
-    git@github.com:*)
-      echo "${url#git@github.com:}"
-      ;;
-    https://github.com/*)
-      echo "${url#https://github.com/}"
-      ;;
-    ssh://git@github.com/*)
-      echo "${url#ssh://git@github.com/}"
-      ;;
-    *)
-      echo ""
-      ;;
-  esac
-}
-
-verify_github_state() {
-  local repo="$1" runner_csv="$2"
-  if ! command -v gh >/dev/null 2>&1; then
-    echo "note     gh CLI not installed; skipping GitHub verification"
+run_cross_review_setup() {
+  local repo="$1" base="$2"
+  local cr_setup="$cross_review_home/setup.sh"
+  if [[ ! -f "$cr_setup" ]]; then
+    echo "skip     cross-review for $repo: $cr_setup not found (clone David-Xilo/cross-review there or set CROSS_REVIEW_HOME)"
     return
   fi
-  local remote_url slug
-  remote_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
-  slug="$(github_slug_from_remote "$remote_url")"
-  if [[ -z "$slug" ]]; then
-    echo "note     $repo has no GitHub origin remote; skipping GitHub verification"
-    return
+  local cr_args=("$repo" "--base" "$base")
+  if ((check_only)); then
+    cr_args+=("--check")
+  elif ((dry_run)); then
+    cr_args+=("--dry-run")
   fi
-  echo "github   checking $slug"
-
-  local labels_out
-  if labels_out="$(gh label list --repo "$slug" --limit 100 --json name --jq '.[].name' 2>/dev/null)"; then
-    local lbl
-    for lbl in cross-reviewed cross-review-failed; do
-      if grep -qx "$lbl" <<<"$labels_out"; then
-        echo "ok       github label '$lbl' on $slug"
-      else
-        echo "missing  github label '$lbl' on $slug (re-run with --create-labels)"
-        failed=1
-      fi
-    done
-  else
-    echo "note     could not read labels on $slug (check 'gh auth status')"
-  fi
-
-  local secrets_out
-  if ((local_only)); then
-    return
-  fi
-  if secrets_out="$(gh secret list --repo "$slug" 2>/dev/null)"; then
-    if awk '{print $1}' <<<"$secrets_out" | grep -qx 'CLAUDE_CODE_OAUTH_TOKEN'; then
-      echo "ok       github secret CLAUDE_CODE_OAUTH_TOKEN set on $slug"
-    else
-      echo "missing  github secret CLAUDE_CODE_OAUTH_TOKEN on $slug (needed for Gemini PR -> Claude review)"
-      failed=1
-    fi
-  else
-    echo "note     could not list Actions secrets on $slug"
-  fi
-
-  local effective_runner="${runner_csv:-self-hosted,cross-review}"
-  local runners_json
-  if runners_json="$(gh api "repos/$slug/actions/runners" 2>/dev/null)"; then
-    local runner_check
-    runner_check="$(python3 -c '
-import json, sys
-want = {x.strip().lower() for x in sys.argv[1].split(",") if x.strip()}
-data = json.loads(sys.stdin.read())
-matched = []
-for r in data.get("runners", []):
-    have = {l.get("name", "").lower() for l in r.get("labels", [])}
-    if want.issubset(have):
-        rname = r.get("name")
-        rstatus = r.get("status")
-        matched.append(f"{rname} ({rstatus})")
-if matched:
-    print("OK:" + ", ".join(matched))
-else:
-    print("MISSING")
-' "$effective_runner" <<<"$runners_json")"
-    if [[ "$runner_check" == OK:* ]]; then
-      echo "ok       github runner matching [$effective_runner] on $slug: ${runner_check#OK:}"
-    else
-      echo "missing  github self-hosted runner with labels [$effective_runner] on $slug (needed for Claude PR -> Gemini review)"
-      failed=1
-    fi
-  else
-    echo "note     could not query Actions runners on $slug (requires repo admin scope)"
+  if ! "$cr_setup" "${cr_args[@]}"; then
+    failed=1
   fi
 }
 
@@ -569,58 +435,17 @@ bootstrap_one_repo() {
   fi
 
   if ((local_only)); then
-    sync_file "$harness_root/shared/cross-review/crossreview.py" "$repo/$effective_sdir/crossreview.py" 0755
-    if ((create_labels)) && ((!check_only)) && ((!dry_run)); then
-      if command -v gh >/dev/null 2>&1; then
-        local remote_url slug
-        remote_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
-        slug="$(github_slug_from_remote "$remote_url")"
-        if [[ -n "$slug" ]]; then
-          gh label create cross-reviewed --repo "$slug" --color "0E8A16" --description "One cross-model PR review completed" --force
-          gh label create cross-review-failed --repo "$slug" --color "D93F0B" --description "Automated cross-model PR review failed; remove label to retry once" --force
-        fi
-      fi
-    fi
-    echo "note     --local-only: zero files added to git; cross-review runs via shared/cross-review/watch.py"
-    if ((verify_github)) && ((!dry_run)); then
-      verify_github_state "$repo" "$gemini_runner"
-    fi
+    echo "note     --local-only: zero files added to git; cross-review, when used, runs from the David-Xilo/cross-review watcher"
     return
   fi
 
   if ((enable_cross_review)); then
-    local cr_args=("$repo" "--base" "$base")
-    [[ -n "$gemini_runner" ]] && cr_args+=("--gemini-runner" "$gemini_runner")
-    [[ -n "$claude_model" ]] && cr_args+=("--claude-model" "$claude_model")
-    [[ -n "$claude_effort" ]] && cr_args+=("--claude-effort" "$claude_effort")
-    [[ -n "$gemini_model" ]] && cr_args+=("--gemini-model" "$gemini_model")
-    if ((${#extra_rule_files[@]} > 0)); then
-      local rf
-      for rf in "${extra_rule_files[@]}"; do
-        validate_relpath "--extra-rule-file" "$rf"
-        cr_args+=("--extra-rule-file" "$rf")
-      done
-    fi
-    ((create_labels)) && ((!check_only)) && ((!dry_run)) && cr_args+=("--create-labels")
-    ((check_only)) && cr_args+=("--check")
-    ((dry_run)) && cr_args+=("--dry-run")
-
-    if ! bash "$harness_root/shared/cross-review/setup.sh" "${cr_args[@]}"; then
-      failed=1
-    fi
-
-    if [[ -n "$cross_review_prompt" ]]; then
-      sync_file "$cross_review_prompt" "$repo/.github/cross-review-prompt.md" 0644
-    fi
+    run_cross_review_setup "$repo" "$base"
   else
     echo "skip     cross-review disabled for $repo"
   fi
 
   audit_or_init_agents "$repo" "$base" "$sdir"
-
-  if ((verify_github)) && ((enable_cross_review)) && ((!dry_run)); then
-    verify_github_state "$repo" "$gemini_runner"
-  fi
 }
 
 if ((install_skills)); then

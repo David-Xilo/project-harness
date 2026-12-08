@@ -405,8 +405,7 @@ class TestHubMergeGate(unittest.TestCase):
             "package.json",
             "shared/doc-budget.sh",
             "shared/hub-merge-gate.sh",
-            "shared/cross-review/setup.sh",
-            "scripts/crossreview.py",
+            "tools/crossreview.py",
             "scripts/check.sh",
         ):
             p = self._valid_payload()
@@ -499,8 +498,7 @@ class TestHubMergeGate(unittest.TestCase):
                 "Not on a line of the diff:\n"
                 "- `decisions.md:6` **medium**: advance SD139 to SD140.\n\n"
                 "The author answers each finding once, with a fix or a reply, resolves each addressed "
-                "review thread and acknowledges off-diff findings (`cross-review-resolve 111 --ack-off-diff \"<summary>\"`, "
-                "`python3 -I scripts/crossreview.py resolve-threads 111 --ack-off-diff \"<summary>\"`, "
+                "review thread and acknowledges off-diff findings (`cross-review-resolve 111 --ack-off-diff \"<summary>\"` "
                 "or a PR comment with `Off-diff-ack: <summary>` on its own line), "
                 "then stops for the operator to review and merge."
             ),
@@ -840,6 +838,24 @@ class TestBootstrapProject(unittest.TestCase):
         git(path, "add", "README.md")
         git(path, "commit", "-m", "init")
 
+    def _stub_service(self, home: Path) -> Path:
+        """Stand-in cross-review checkout whose setup.sh logs its arguments and exits $STUB_RC."""
+        home.mkdir(parents=True, exist_ok=True)
+        log = home / "calls.log"
+        setup = home / "setup.sh"
+        setup.write_text(
+            f'#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >>"{log}"\nexit "${{STUB_RC:-0}}"\n',
+            encoding="utf-8",
+        )
+        setup.chmod(0o755)
+        return log
+
+    def _calls(self, log: Path) -> list[str]:
+        calls = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+        if log.is_file():
+            log.unlink()
+        return calls
+
     def test_dry_run_install_check_drift_and_submodules(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)
@@ -852,44 +868,34 @@ class TestBootstrapProject(unittest.TestCase):
             sub = repo / "child-mod"
             self._init_repo(sub, branch="main")
             (sub / "AGENTS.md").write_text("# child\n", encoding="utf-8")
+            log = self._stub_service(td / "cr-home")
+            env = {"CROSS_REVIEW_HOME": str(td / "cr-home")}
+            repo_r, sub_r = repo.resolve(), sub.resolve()
+            args = [
+                "bash",
+                self.script,
+                str(repo),
+                "--scripts-dir",
+                "tools",
+                "--submodule",
+                "child-mod:main:scripts",
+                "--with-submodules",
+            ]
 
-            # 1. Dry-run writes nothing
-            r_dry = run(
-                [
-                    "bash",
-                    self.script,
-                    str(repo),
-                    "--scripts-dir",
-                    "tools",
-                    "--gemini-runner",
-                    "self-hosted,demo-review",
-                    "--submodule",
-                    "child-mod:main:scripts",
-                    "--with-submodules",
-                    "--dry-run",
-                ]
-            )
+            # 1. Dry-run writes nothing and passes --dry-run to the service's setup
+            r_dry = run([*args, "--dry-run"], env=env)
             self.assertEqual(r_dry.returncode, 0, r_dry.stdout + r_dry.stderr)
             self.assertFalse((repo / "tools/doc-budget.sh").exists())
-            self.assertFalse((repo / ".github/workflows/cross-review.yml").exists())
             self.assertFalse((sub / "scripts/doc-budget.sh").exists())
-
-            # 2. Full install writes root + submodule cleanly and never overwrites AGENTS.md
-            orig_agents = (repo / "AGENTS.md").read_text(encoding="utf-8")
-            r_inst = run(
-                [
-                    "bash",
-                    self.script,
-                    str(repo),
-                    "--scripts-dir",
-                    "tools",
-                    "--gemini-runner",
-                    "self-hosted,demo-review",
-                    "--submodule",
-                    "child-mod:main:scripts",
-                    "--with-submodules",
-                ]
+            self.assertEqual(
+                self._calls(log),
+                [f"{repo_r} --base development --dry-run", f"{sub_r} --base main --dry-run"],
             )
+
+            # 2. Full install writes root + submodule cleanly, never overwrites AGENTS.md, and
+            #    runs the service's setup once per repository with its detected base
+            orig_agents = (repo / "AGENTS.md").read_text(encoding="utf-8")
+            r_inst = run(args, env=env)
             self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
             self.assertEqual((repo / "AGENTS.md").read_text(encoding="utf-8"), orig_agents)
             self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8").strip(), "@AGENTS.md")
@@ -897,46 +903,61 @@ class TestBootstrapProject(unittest.TestCase):
             self.assertTrue((repo / ".operator/.gitignore").is_file())
             self.assertTrue((repo / "tools/doc-budget.sh").is_file())
             self.assertTrue((repo / "tools/hub-merge-gate.sh").is_file())
-            self.assertTrue((repo / ".github/workflows/cross-review.yml").is_file())
-            self.assertIn("demo-review", (repo / ".github/workflows/cross-review.yml").read_text(encoding="utf-8"))
             self.assertFalse((sub / ".operator").exists())
             self.assertTrue((sub / "scripts/doc-budget.sh").is_file())
-            self.assertIn("branches: [main]", (sub / ".github/workflows/cross-review.yml").read_text(encoding="utf-8"))
+            self.assertEqual(self._calls(log), [f"{repo_r} --base development", f"{sub_r} --base main"])
 
-            # 3. --check passes cleanly
-            r_chk = run(
-                [
-                    "bash",
-                    self.script,
-                    str(repo),
-                    "--scripts-dir",
-                    "tools",
-                    "--gemini-runner",
-                    "self-hosted,demo-review",
-                    "--submodule",
-                    "child-mod:main:scripts",
-                    "--with-submodules",
-                    "--check",
-                ]
-            )
+            # 3. --check passes cleanly and passes --check to the service's setup
+            r_chk = run([*args, "--check"], env=env)
             self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
-
-            # 4. Drift in doc-budget.sh is detected by --check
-            (repo / "tools/doc-budget.sh").write_text("# tampered\n", encoding="utf-8")
-            r_drift = run(
-                [
-                    "bash",
-                    self.script,
-                    str(repo),
-                    "--scripts-dir",
-                    "tools",
-                    "--gemini-runner",
-                    "self-hosted,demo-review",
-                    "--check",
-                ]
+            self.assertEqual(
+                self._calls(log),
+                [f"{repo_r} --base development --check", f"{sub_r} --base main --check"],
             )
+
+            # 4. A failing service check fails the bootstrap check
+            r_cr_fail = run([*args, "--check"], env={**env, "STUB_RC": "1"})
+            self.assertEqual(r_cr_fail.returncode, 1, r_cr_fail.stdout + r_cr_fail.stderr)
+            self._calls(log)
+
+            # 5. Drift in doc-budget.sh is detected by --check
+            (repo / "tools/doc-budget.sh").write_text("# tampered\n", encoding="utf-8")
+            r_drift = run(["bash", self.script, str(repo), "--scripts-dir", "tools", "--check"], env=env)
             self.assertEqual(r_drift.returncode, 1)
             self.assertIn("differs", r_drift.stdout)
+
+    def test_cross_review_home_defaults_beside_the_harness_and_skips_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            repo = td / "demo-project"
+            self._init_repo(repo, branch="main")
+            (repo / "AGENTS.md").write_text("# demo\n\n- Locks: paths\n- Author-model: claude\n", encoding="utf-8")
+            harness = td / "harness"
+            (harness / "shared").mkdir(parents=True)
+            for name in ("bootstrap-project.sh", "doc-budget.sh", "hub-merge-gate.sh", "working-rules.md"):
+                shutil.copy2(ROOT / "shared" / name, harness / "shared" / name)
+            script = str(harness / "shared/bootstrap-project.sh")
+
+            # No checkout beside the harness: one skip line, and the check still passes
+            r_skip = run(["bash", script, str(repo)], env={"CROSS_REVIEW_HOME": ""})
+            self.assertEqual(r_skip.returncode, 0, r_skip.stdout + r_skip.stderr)
+            skips = [line for line in r_skip.stdout.splitlines() if "cross-review" in line]
+            self.assertEqual(len(skips), 1, r_skip.stdout)
+            self.assertTrue(skips[0].startswith("skip     cross-review"), skips[0])
+            self.assertIn(str(td.resolve() / "cross-review/setup.sh"), skips[0])
+            r_skip_chk = run(["bash", script, str(repo), "--check"], env={"CROSS_REVIEW_HOME": ""})
+            self.assertEqual(r_skip_chk.returncode, 0, r_skip_chk.stdout + r_skip_chk.stderr)
+
+            # A checkout beside the harness is found without CROSS_REVIEW_HOME
+            log = self._stub_service(td / "cross-review")
+            r_def = run(["bash", script, str(repo), "--check"], env={"CROSS_REVIEW_HOME": ""})
+            self.assertEqual(r_def.returncode, 0, r_def.stdout + r_def.stderr)
+            self.assertEqual(self._calls(log), [f"{repo.resolve()} --base main --check"])
+
+            # --no-cross-review never calls the service
+            r_off = run(["bash", script, str(repo), "--no-cross-review"], env={"CROSS_REVIEW_HOME": ""})
+            self.assertEqual(r_off.returncode, 0, r_off.stdout + r_off.stderr)
+            self.assertEqual(self._calls(log), [])
 
     def test_init_agents_and_path_traversal_and_symlink_refusal(self) -> None:
         with tempfile.TemporaryDirectory() as td_str:
@@ -996,13 +1017,18 @@ class TestBootstrapProject(unittest.TestCase):
             git(repo, "commit", "-m", "add submodule")
             sub = repo / "sub-mod"
 
+            log = self._stub_service(td / "cr-home")
+            env = {"CROSS_REVIEW_HOME": str(td / "cr-home")}
+
             r_inst = run(
-                ["bash", self.script, str(repo), "--local-only", "--submodule", "sub-mod:main:scripts", "--with-submodules"]
+                ["bash", self.script, str(repo), "--local-only", "--submodule", "sub-mod:main:scripts", "--with-submodules"],
+                env=env,
             )
             self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
             self.assertTrue((repo / ".harness/scripts/doc-budget.sh").is_file())
             self.assertTrue((repo / ".harness/scripts/hub-merge-gate.sh").is_file())
-            self.assertTrue((repo / ".harness/scripts/crossreview.py").is_file())
+            self.assertEqual(sorted(p.name for p in (repo / ".harness/scripts").iterdir()), ["doc-budget.sh", "hub-merge-gate.sh"])
+            self.assertEqual(self._calls(log), [], "local-only mode must not run the service's setup (it writes tracked files)")
             self.assertTrue((repo / ".operator/.gitignore").is_file())
             self.assertFalse((sub / ".operator").exists())
             self.assertFalse((repo / ".github/workflows/cross-review.yml").exists())
@@ -1019,9 +1045,11 @@ class TestBootstrapProject(unittest.TestCase):
             self.assertEqual(st_sub.stdout.strip(), "")
 
             r_chk = run(
-                ["bash", self.script, str(repo), "--local-only", "--submodule", "sub-mod:main:scripts", "--with-submodules", "--check"]
+                ["bash", self.script, str(repo), "--local-only", "--submodule", "sub-mod:main:scripts", "--with-submodules", "--check"],
+                env=env,
             )
             self.assertEqual(r_chk.returncode, 0, r_chk.stdout + r_chk.stderr)
+            self.assertEqual(self._calls(log), [])
 
 
 class TestFrontmatterYamlValidation(unittest.TestCase):
@@ -1273,170 +1301,6 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
                 self.assertIn("third-party copy has no SKILL.md", errs[0])
             finally:
                 os.chdir(orig_cwd)
-
-
-class TestEnforceBranchProtection(unittest.TestCase):
-    script = str(ROOT / "shared/cross-review/enforce-branch-protection.sh")
-
-    def _run_with_stub_gh(self, state: dict, args: list[str]) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
-        with tempfile.TemporaryDirectory() as td_str:
-            td = Path(td_str)
-            state_file = td / "state.json"
-            log_file = td / "writes.jsonl"
-            state_file.write_text(json.dumps(state), encoding="utf-8")
-            stub = td / "gh"
-            stub.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, sys\n"
-                "from pathlib import Path\n"
-                f"state = json.loads(Path({str(state_file)!r}).read_text())\n"
-                f"log = Path({str(log_file)!r})\n"
-                "args = sys.argv[1:]\n"
-                "assert args[0] == 'api', args\n"
-                "endpoint = args[1]\n"
-                "method = 'GET'\n"
-                "if '--method' in args:\n"
-                "    method = args[args.index('--method') + 1]\n"
-                "if method in ('PUT', 'POST'):\n"
-                "    body = json.loads(sys.stdin.read())\n"
-                "    with log.open('a') as f:\n"
-                "        f.write(json.dumps({'method': method, 'endpoint': endpoint, 'body': body}) + '\\n')\n"
-                "    print(json.dumps({'id': 99}))\n"
-                "    sys.exit(0)\n"
-                "resp = state.get(endpoint)\n"
-                "if resp is None:\n"
-                "    print(f'missing stub for {endpoint}', file=sys.stderr)\n"
-                "    sys.exit(1)\n"
-                "if isinstance(resp, dict) and 'rc' in resp:\n"
-                "    if resp.get('stdout'):\n"
-                "        print(resp['stdout'])\n"
-                "    if resp.get('stderr'):\n"
-                "        print(resp['stderr'], file=sys.stderr)\n"
-                "    sys.exit(resp['rc'])\n"
-                "print(json.dumps(resp))\n",
-                encoding="utf-8",
-            )
-            stub.chmod(0o755)
-            env = dict(os.environ)
-            env["PATH"] = f"{td}:{env.get('PATH', '')}"
-            res = run(["bash", self.script, *args], env=env)
-            writes = (
-                [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-                if log_file.is_file()
-                else []
-            )
-            return res, writes
-
-    def test_403_distinguishes_free_plan_from_real_permission_error(self) -> None:
-        state = {
-            "repos/alice/free-priv/rulesets": {
-                "rc": 1,
-                "stdout": '{"message": "Upgrade to GitHub Pro or make this repository public to enable this feature.", "status": "403"}',
-                "stderr": "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)",
-            },
-            "repos/alice/bad-token/rulesets": {
-                "rc": 1,
-                "stdout": '{"message": "Resource not accessible by personal access token", "status": "403"}',
-                "stderr": "gh: Resource not accessible by personal access token (HTTP 403)",
-            },
-        }
-        r_free, _ = self._run_with_stub_gh(state, ["--repo", "alice/free-priv:development", "--check"])
-        self.assertEqual(r_free.returncode, 0, r_free.stdout + r_free.stderr)
-        self.assertIn("skipped_free_private=1", r_free.stdout)
-
-        r_bad, _ = self._run_with_stub_gh(state, ["--repo", "alice/bad-token:development", "--check"])
-        self.assertEqual(r_bad.returncode, 1)
-        self.assertIn("failed=1", r_bad.stdout)
-        self.assertIn("ERROR", r_bad.stderr)
-
-    def test_ref_matching_and_active_enforcement(self) -> None:
-        state = {
-            # Wrong ref despite matching ruleset name -> must FAIL --check
-            "repos/alice/wrong-ref/rulesets": [{"id": 1, "name": "development", "target": "branch"}],
-            "repos/alice/wrong-ref/rulesets/1": {
-                "id": 1,
-                "name": "development",
-                "target": "branch",
-                "enforcement": "active",
-                "conditions": {"ref_name": {"include": ["refs/heads/other"], "exclude": []}},
-                "rules": [{"type": "pull_request", "parameters": {"required_review_thread_resolution": True}}],
-            },
-            # Disabled ruleset -> must FAIL --check
-            "repos/alice/disabled/rulesets": [{"id": 2, "name": "development", "target": "branch"}],
-            "repos/alice/disabled/rulesets/2": {
-                "id": 2,
-                "name": "development",
-                "target": "branch",
-                "enforcement": "disabled",
-                "conditions": {"ref_name": {"include": ["refs/heads/development"], "exclude": []}},
-                "rules": [{"type": "pull_request", "parameters": {"required_review_thread_resolution": True}}],
-            },
-            # ~DEFAULT_BRANCH active ruleset -> must PASS --check
-            "repos/alice/defbranch/rulesets": [{"id": 3, "name": "protect", "target": "branch"}],
-            "repos/alice/defbranch/rulesets/3": {
-                "id": 3,
-                "name": "protect",
-                "target": "branch",
-                "enforcement": "active",
-                "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-                "rules": [{"type": "pull_request", "parameters": {"required_review_thread_resolution": True}}],
-            },
-            "repos/alice/defbranch": {"default_branch": "development"},
-            # Glob include + exclude -> excluded branch must FAIL --check
-            "repos/alice/glob/rulesets": [{"id": 4, "name": "all", "target": "branch"}],
-            "repos/alice/glob/rulesets/4": {
-                "id": 4,
-                "name": "all",
-                "target": "branch",
-                "enforcement": "active",
-                "conditions": {"ref_name": {"include": ["refs/heads/*"], "exclude": ["refs/heads/development"]}},
-                "rules": [{"type": "pull_request", "parameters": {"required_review_thread_resolution": True}}],
-            },
-        }
-        r_wrong, _ = self._run_with_stub_gh(state, ["--repo", "alice/wrong-ref:development", "--check"])
-        self.assertEqual(r_wrong.returncode, 1)
-
-        r_dis, _ = self._run_with_stub_gh(state, ["--repo", "alice/disabled:development", "--check"])
-        self.assertEqual(r_dis.returncode, 1)
-        self.assertIn("inactive matching rulesets ignored", r_dis.stdout)
-
-        r_def, _ = self._run_with_stub_gh(state, ["--repo", "alice/defbranch:development", "--check"])
-        self.assertEqual(r_def.returncode, 0, r_def.stdout + r_def.stderr)
-
-        r_glob, _ = self._run_with_stub_gh(state, ["--repo", "alice/glob:development", "--check"])
-        self.assertEqual(r_glob.returncode, 1)
-
-    def test_direct_push_repo_not_locked_without_require_pr_flag(self) -> None:
-        state = {
-            "repos/alice/direct/rulesets": [{"id": 10, "name": "dev", "target": "branch"}],
-            "repos/alice/direct/rulesets/10": {
-                "id": 10,
-                "name": "dev",
-                "target": "branch",
-                "enforcement": "active",
-                "conditions": {"ref_name": {"include": ["refs/heads/development"], "exclude": []}},
-                "rules": [{"type": "deletion"}],
-                "bypass_actors": [],
-            },
-        }
-        # Default run must skip without mutating direct-push repo
-        r_safe, writes_safe = self._run_with_stub_gh(state, ["--repo", "alice/direct:development"])
-        self.assertEqual(r_safe.returncode, 0, r_safe.stdout + r_safe.stderr)
-        self.assertIn("skipped_no_pr=1", r_safe.stdout)
-        self.assertEqual(writes_safe, [])
-
-        # Opt-in --require-pr --bypass-admin --require-status-check updates ruleset preserving deletion
-        r_opt, writes_opt = self._run_with_stub_gh(
-            state,
-            ["--repo", "alice/direct:development", "--require-pr", "--bypass-admin", "--require-status-check"],
-        )
-        self.assertEqual(r_opt.returncode, 0, r_opt.stdout + r_opt.stderr)
-        self.assertEqual(len(writes_opt), 1)
-        body = writes_opt[0]["body"]
-        self.assertEqual(body["enforcement"], "active")
-        rtypes = {r["type"] for r in body["rules"]}
-        self.assertEqual(rtypes, {"deletion", "pull_request", "required_status_checks"})
-        self.assertEqual(body["bypass_actors"], [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}])
 
 
 class TestEvalHarnessOffline(unittest.TestCase):

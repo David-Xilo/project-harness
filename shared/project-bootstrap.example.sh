@@ -6,7 +6,6 @@
 #   ./local/setup-myproject.sh --dry-run          # preview what will be written
 #   ./local/setup-myproject.sh                    # install into the project repo
 #   ./local/setup-myproject.sh --check            # check drift / completeness
-#   ./local/setup-myproject.sh --create-labels --verify-github
 #
 # Files under `local/` are gitignored and blocked by scripts/validate_repo.py so local
 # paths and private repository details are never pushed to the public repository.
@@ -25,15 +24,9 @@ export ENABLE_DOC_BUDGET=1
 export ENABLE_HUB_MERGE_GATE=1
 export ENABLE_CROSS_REVIEW=1
 
-# Self-hosted runner labels for the Gemini review job (leave empty for setup.sh default).
-export CROSS_REVIEW_GEMINI_RUNNER="self-hosted,cross-review"
-
-# Optional overrides (leave empty to inherit shared/cross-review/setup.sh defaults).
-export CROSS_REVIEW_CLAUDE_MODEL=""
-export CROSS_REVIEW_CLAUDE_EFFORT=""
-export CROSS_REVIEW_GEMINI_MODEL=""
-export CROSS_REVIEW_PROMPT=""
-export CROSS_REVIEW_EXTRA_RULE_FILES=""
+# Checkout of the David-Xilo/cross-review service; the bootstrap runs its setup.sh when
+# present and skips cross-review otherwise (leave empty for the folder beside this harness).
+export CROSS_REVIEW_HOME=""
 
 # Optional space-separated child repos ("relpath:base_branch"); enabled with --with-submodules.
 export PROJECT_SUBMODULES=""

@@ -55,14 +55,14 @@ message style.
   parallel lanes, and include `Author-model: <family>` (`claude` or `gemini`, etc.) on a
   line of its own when the repository runs cross-model PR review.
 - Marking a PR ready triggers one read-only cross-model review (`cross-reviewed`, or
-  `cross-review-failed` on failure) via `shared/cross-review/watch.py` or GitHub Actions.
-  When zero findings and zero unresolved threads remain, `cross-review/threads` turns
-  `success` automatically. When findings are posted, address each finding in a checkout,
-  run `cross-review-resolve <PR>` (or `python3 -I scripts/crossreview.py resolve-threads <PR>`,
-  adding `--ack-off-diff "<summary>"` when off-diff findings were posted — or post a PR
-  comment with `Off-diff-ack: <summary>` on its own line), and stop for the
-  operator to merge. Never remove stop labels (`cross-reviewed`, `cross-review-failed`)
-  yourself.
+  `cross-review-failed` on failure) via the `David-Xilo/cross-review` service's watcher or
+  GitHub Actions. When zero findings and zero unresolved threads remain,
+  `cross-review/threads` turns `success` automatically. When findings are posted, address
+  each finding in a checkout, run `cross-review-resolve <PR>` (installed by the service),
+  adding `--ack-off-diff "<summary>"` when off-diff findings were posted — or, where the
+  command is not installed, post a PR comment with `Off-diff-ack: <summary>` on its own
+  line — and stop for the operator to merge. Never remove stop labels (`cross-reviewed`,
+  `cross-review-failed`) yourself.
 - Project files may add exceptions; for example, a project may land work by pull request.
 
 ## Questions and defaults
