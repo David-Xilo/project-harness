@@ -1163,6 +1163,14 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
                 os.chdir(td)
                 self.assertEqual(errors(), [])
 
+                # No .claude/skills at all
+                skills.rename(td / "skills-moved")
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn(".claude/skills is missing", errs[0])
+                (td / "skills-moved").rename(skills)
+                self.assertEqual(errors(), [])
+
                 # A desk skill with no link
                 (td / "desk/skills/how").mkdir()
                 (td / "desk/skills/how/SKILL.md").write_text("---\nname: how\n---\n", encoding="utf-8")
@@ -1170,6 +1178,15 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
                 self.assertEqual(len(errs), 1)
                 self.assertIn("desk/skills/how: cloud sessions miss it; run `ln -s ../../desk/skills/how .claude/skills/how`", errs[0])
                 (skills / "how").symlink_to("../../desk/skills/how")
+                self.assertEqual(errors(), [])
+
+                # The same name in desk/skills and account-skills: one folder is shadowed
+                (td / "account-skills/how").mkdir()
+                (td / "account-skills/how/SKILL.md").write_text("---\nname: how\n---\n", encoding="utf-8")
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn("account-skills/how: .claude/skills/how points elsewhere", errs[0])
+                shutil.rmtree(td / "account-skills/how")
                 self.assertEqual(errors(), [])
 
                 # A third-party copy left behind after its pin moved

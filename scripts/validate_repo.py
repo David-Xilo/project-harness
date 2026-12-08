@@ -375,12 +375,17 @@ def check_repo_skills() -> None:
     commit third-party-skills/sources.tsv pins. Every desk and account skill has its link.
     """
     if not os.path.isdir(REPO_SKILLS):
+        fail(f"{REPO_SKILLS} is missing; cloud sessions load no skills from this repository")
         return
     for skill_md in sorted(glob.glob("desk/skills/*/SKILL.md") + glob.glob("account-skills/*/SKILL.md")):
         folder = os.path.dirname(skill_md)
         name = os.path.basename(folder)
-        if not os.path.islink(f"{REPO_SKILLS}/{name}"):
-            fail(f"{folder}: cloud sessions miss it; run `ln -s ../../{folder} {REPO_SKILLS}/{name}`")
+        link = f"{REPO_SKILLS}/{name}"
+        if not os.path.islink(link):
+            fail(f"{folder}: cloud sessions miss it; run `ln -s ../../{folder} {link}`")
+        elif os.path.normpath(os.path.join(REPO_SKILLS, os.readlink(link))) != folder:
+            # Also catches one name in both desk/skills and account-skills: one of them is shadowed.
+            fail(f"{folder}: {link} points elsewhere, so cloud sessions load a different skill under this name")
     pins: dict[str, str] = {}
     with open("third-party-skills/sources.tsv", encoding="utf-8") as f:
         lines = f.read().splitlines()
