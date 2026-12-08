@@ -1721,25 +1721,27 @@ class Stage2RemediationTests(unittest.TestCase):
         head_ref: str = "gemini/fix-me",
         off_diff: tuple = (),
         with_thread: bool = True,
+        threads: tuple | None = None,
     ):
-        threads = ()
-        if with_thread:
-            opener = cr.TrustedComment(
-                comment_id="C_1",
-                author_login="alice",
-                body="**high**: off-by-one bug in compute()",
-                created_at="2026-12-06T10:00:00Z",
-                from_cross_review=True,
-            )
-            threads = (
-                cr.TrustedThread(
-                    thread_id="PRRT_1",
-                    path="src/app.py",
-                    line=2,
-                    is_resolved=False,
-                    opening_comment=opener,
-                ),
-            )
+        if threads is None:
+            threads = ()
+            if with_thread:
+                opener = cr.TrustedComment(
+                    comment_id="C_1",
+                    author_login="alice",
+                    body="**high**: off-by-one bug in compute()",
+                    created_at="2026-12-06T10:00:00Z",
+                    from_cross_review=True,
+                )
+                threads = (
+                    cr.TrustedThread(
+                        thread_id="PRRT_1",
+                        path="src/app.py",
+                        line=2,
+                        is_resolved=False,
+                        opening_comment=opener,
+                    ),
+                )
         return cr.PrSnapshot(
             repo_slug="alice/demo",
             number=19,
@@ -1815,7 +1817,23 @@ class Stage2RemediationTests(unittest.TestCase):
             self.assertFalse(cr.is_protected_remediation_path(p), f"expected allowed: {p!r}")
 
     def test_remediate_pr_escalates_protected_paths_without_llm(self) -> None:
-        snap = self._make_snapshot(changed_files=("rust/src/lib.rs", "rust/Cargo.toml"))
+        opener = cr.TrustedComment(
+            comment_id="C1",
+            author_login="alice",
+            body="**high**: update Cargo.toml pin",
+            created_at="2026-12-06T10:00:00Z",
+            from_cross_review=True,
+        )
+        prot_thread = (
+            cr.TrustedThread(
+                thread_id="PRRT_PROT",
+                path="rust/Cargo.toml",
+                line=5,
+                is_resolved=False,
+                opening_comment=opener,
+            ),
+        )
+        snap = self._make_snapshot(changed_files=("rust/src/lib.rs", "rust/Cargo.toml"), threads=prot_thread)
         policy = cr.RepoPolicy(
             repo_slug="alice/demo",
             expected_owner="alice",
@@ -1845,6 +1863,89 @@ class Stage2RemediationTests(unittest.TestCase):
         self.assertEqual(stage2_labels, [False])
         self.assertEqual(len(comments), 1)
         self.assertIn("rust/Cargo.toml", comments[0])
+
+        # Executable protected path in diff (Cargo.toml, Makefile, scripts/check.sh) ALWAYS escalates
+        # even when threads only target non-protected source files (prevents running PR-modified build/check scripts).
+        exec_prot_snap = self._make_snapshot(changed_files=("rust/Cargo.toml", "src/app.py"))
+        self.assertEqual(exec_prot_snap.protected_finding_paths, ("rust/Cargo.toml",))
+        self.assertIsInstance(cr.plan_pr_action(exec_prot_snap, policy, remediate_enabled=True), cr.EscalateProtectedAction)
+
+        # Pure-doc protected path (AGENTS.md / CLAUDE.md) in diff with findings ONLY on non-protected files
+        # plans RemediateAction (while protected_changed_files still blocks hub-merge-gate.sh auto-merge).
+        mixed_snap = self._make_snapshot(changed_files=("AGENTS.md", "src/app.py"))
+        self.assertEqual(mixed_snap.protected_changed_files, ("AGENTS.md",))
+        self.assertEqual(mixed_snap.protected_finding_paths, ())
+        self.assertIsInstance(cr.plan_pr_action(mixed_snap, policy, remediate_enabled=True), cr.RemediateAction)
+
+        # Fail-closed gaps: empty thread path, empty CodeQL path on protected PR, and second unannotated CodeQL check
+        empty_thread = (
+            cr.TrustedThread(
+                thread_id="PRRT_EMPTY",
+                path="",
+                line=None,
+                is_resolved=False,
+                opening_comment=opener,
+            ),
+        )
+        empty_path_snap = self._make_snapshot(changed_files=("AGENTS.md", "src/app.py"), threads=empty_thread)
+        self.assertIn("AGENTS.md", empty_path_snap.protected_finding_paths)
+        self.assertIsInstance(cr.plan_pr_action(empty_path_snap, policy, remediate_enabled=True), cr.EscalateProtectedAction)
+
+        cq_two_checks = cr.PrSnapshot(
+            **{
+                **mixed_snap.__dict__,
+                "trusted_threads": (),
+                "failing_checks": (
+                    cr.CheckRunSummary(name="CodeQL", status="COMPLETED", conclusion="FAILURE", app_slug="github-advanced-security", database_id=101),
+                    cr.CheckRunSummary(name="CodeQL", status="COMPLETED", conclusion="FAILURE", app_slug="github-advanced-security", database_id=102),
+                ),
+                "codeql_findings": (
+                    cr.CodeqlFinding(check_name="CodeQL", check_run_id=101, path="src/app.py", start_line=1, end_line=1, level="failure", title="t", message="m"),
+                ),
+            }
+        )
+        self.assertIn("AGENTS.md", cq_two_checks.protected_finding_paths)
+        self.assertIsInstance(cr.plan_pr_action(cq_two_checks, policy, remediate_enabled=True), cr.EscalateProtectedAction)
+
+        cq_empty_path = cr.PrSnapshot(
+            **{
+                **mixed_snap.__dict__,
+                "trusted_threads": (),
+                "failing_checks": (
+                    cr.CheckRunSummary(name="CodeQL", status="COMPLETED", conclusion="FAILURE", app_slug="github-advanced-security", database_id=101),
+                ),
+                "codeql_findings": (
+                    cr.CodeqlFinding(check_name="CodeQL", check_run_id=101, path="", start_line=None, end_line=None, level="failure", title="t", message="m"),
+                ),
+            }
+        )
+        self.assertIn("AGENTS.md", cq_empty_path.protected_finding_paths)
+        self.assertIsInstance(cr.plan_pr_action(cq_empty_path, policy, remediate_enabled=True), cr.EscalateProtectedAction)
+
+        # Off-diff findings: non-protected path allows remediation; protected path or unparsed path fails closed.
+        od_clean = self._make_snapshot(
+            changed_files=("AGENTS.md", "src/app.py"),
+            threads=(),
+            off_diff=(cr.OffDiffFinding(review_id="R1", submitted_at="2026-12-06T10:00:00Z", body="`src/app.py:4` **low**: fix"),),
+        )
+        self.assertEqual(od_clean.protected_finding_paths, ())
+        self.assertIsInstance(cr.plan_pr_action(od_clean, policy, remediate_enabled=True), cr.RemediateAction)
+
+        od_prot = self._make_snapshot(
+            changed_files=("AGENTS.md", "src/app.py"),
+            threads=(),
+            off_diff=(cr.OffDiffFinding(review_id="R2", submitted_at="2026-12-06T10:00:00Z", body="`AGENTS.md:12` **high**: stale rule"),),
+        )
+        self.assertEqual(od_prot.protected_finding_paths, ("AGENTS.md",))
+        self.assertIsInstance(cr.plan_pr_action(od_prot, policy, remediate_enabled=True), cr.EscalateProtectedAction)
+
+        od_unparsed = self._make_snapshot(
+            changed_files=("AGENTS.md", "src/app.py"),
+            threads=(),
+            off_diff=(cr.OffDiffFinding(review_id="R3", submitted_at="2026-12-06T10:00:00Z", body="General governance issue without path"),),
+        )
+        self.assertEqual(od_unparsed.protected_finding_paths, ("AGENTS.md",))
+        self.assertIsInstance(cr.plan_pr_action(od_unparsed, policy, remediate_enabled=True), cr.EscalateProtectedAction)
 
     def test_remediate_pr_happy_path_commits_verifies_pushes_replies_and_resolves(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2141,7 +2242,7 @@ class Stage2RemediationTests(unittest.TestCase):
             self.assertIn("without modifying any files", out_nofix.detail)
             self.assertEqual(labels_c, [False])
 
-            # 4) Missing trusted check command MUST escalate rather than pushing unverified edits
+            # 4) Missing trusted check command MUST fail fast BEFORE invoking the LLM
             policy_no_check = cr.RepoPolicy(
                 repo_slug="alice/demo",
                 expected_owner="alice",
@@ -2153,7 +2254,7 @@ class Stage2RemediationTests(unittest.TestCase):
             with (
                 mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
                 mock.patch.object(cr, "_prepare_remediation_checkout", side_effect=lambda *a, **kw: (_seed_wt_and_git(*a, **kw) and "")),
-                mock.patch.object(cr, "_ask_author_remediate", side_effect=_edit_app),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=AssertionError("must fail fast before calling LLM")),
                 mock.patch.object(cr, "_commit_and_push_remediation", side_effect=AssertionError("must not push unverified")),
                 mock.patch.object(cr, "_post_remediation_escalation"),
                 mock.patch.object(cr, "apply_stage2_stop_label", side_effect=lambda *_a, **kw: labels_d.append(bool(kw["success"]))),
@@ -2326,6 +2427,285 @@ class Stage2RemediationTests(unittest.TestCase):
             ):
                 out_int = cr.remediate_pr(19, policy, shutdown_event=stop_ev)
             self.assertEqual(out_int.status, "interrupted")
+
+    def test_stage2_check_autodetect_venv_symlink_pr_diff_and_git_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+
+            def git(cwd: Path, *args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(cwd), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            # 1) Auto-detect unchanged base-branch tools/check.sh and package.json check script; refuse PR-modified ones
+            repo_tools = root / "repo-tools"
+            repo_tools.mkdir()
+            git(repo_tools, "init", "-q")
+            git(repo_tools, "config", "user.name", "Alice")
+            git(repo_tools, "config", "user.email", "alice@example.com")
+            git(repo_tools, "config", "commit.gpgsign", "false")
+            git(repo_tools, "checkout", "-q", "-b", "development")
+            (repo_tools / "tools").mkdir()
+            (repo_tools / "tools" / "check.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (repo_tools / "app.py").write_text("old_line = 1\n", encoding="utf-8")
+            git(repo_tools, "add", "-A")
+            git(repo_tools, "commit", "-q", "-m", "base")
+            base_tools = git(repo_tools, "rev-parse", "HEAD")
+            (repo_tools / "app.py").write_text("new_line = 2\n", encoding="utf-8")
+            git(repo_tools, "add", "app.py")
+            git(repo_tools, "commit", "-q", "-m", "pr edit")
+            pol_auto = cr.RepoPolicy(repo_slug="alice/demo", expected_owner="alice", base_branch="development", remediate_enabled=True)
+            self.assertEqual(
+                cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_tools, pol_auto),
+                "bash tools/check.sh",
+            )
+            # Modify tools/check.sh in PR -> must NOT be trusted
+            (repo_tools / "tools" / "check.sh").write_text("#!/usr/bin/env bash\necho pwned\n", encoding="utf-8")
+            git(repo_tools, "add", "tools/check.sh")
+            git(repo_tools, "commit", "-q", "-m", "tamper check")
+            self.assertIsNone(cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_tools, pol_auto))
+
+            # package.json with scripts.check -> npm run check when unchanged, None when PR-modified
+            repo_pkg = root / "repo-pkg"
+            repo_pkg.mkdir()
+            git(repo_pkg, "init", "-q")
+            git(repo_pkg, "config", "user.name", "Alice")
+            git(repo_pkg, "config", "user.email", "alice@example.com")
+            git(repo_pkg, "config", "commit.gpgsign", "false")
+            git(repo_pkg, "checkout", "-q", "-b", "development")
+            (repo_pkg / "package.json").write_text(json.dumps({"scripts": {"check": "vitest run"}}), encoding="utf-8")
+            (repo_pkg / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            git(repo_pkg, "add", "-A")
+            git(repo_pkg, "commit", "-q", "-m", "base")
+            base_pkg = git(repo_pkg, "rev-parse", "HEAD")
+            (repo_pkg / "index.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            git(repo_pkg, "add", "index.ts")
+            git(repo_pkg, "commit", "-q", "-m", "pr")
+            self.assertEqual(
+                cr._resolve_trusted_check_command(repo_pkg, repo_pkg / ".git", base_pkg, pol_auto),
+                "npm run check",
+            )
+            (repo_pkg / "package.json").write_text(json.dumps({"scripts": {"check": "evil"}}), encoding="utf-8")
+            git(repo_pkg, "add", "package.json")
+            git(repo_pkg, "commit", "-q", "-m", "tamper pkg")
+            self.assertIsNone(cr._resolve_trusted_check_command(repo_pkg, repo_pkg / ".git", base_pkg, pol_auto))
+
+            # Configured policy.check_command MUST also refuse PR-modified local scripts (e.g. ./scripts/hygiene.sh or make preflight)
+            (repo_tools / "scripts").mkdir()
+            (repo_tools / "scripts" / "hygiene.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (repo_tools / "scripts" / "preflight.py").write_text("print('ok')\n", encoding="utf-8")
+            (repo_tools / "Makefile").write_text("preflight:\n\tpython3 scripts/preflight.py\n", encoding="utf-8")
+            git(repo_tools, "add", "scripts/hygiene.sh", "scripts/preflight.py", "Makefile")
+            git(repo_tools, "commit", "-q", "-m", "add hygiene and preflight")
+            base_cfg = git(repo_tools, "rev-parse", "HEAD")
+            pol_hygiene = cr.RepoPolicy(repo_slug="alice/demo", expected_owner="alice", base_branch="development", remediate_enabled=True, check_command="./scripts/hygiene.sh")
+            pol_make = cr.RepoPolicy(repo_slug="alice/demo", expected_owner="alice", base_branch="development", remediate_enabled=True, check_command="make preflight")
+            self.assertEqual(cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_cfg, pol_hygiene), "./scripts/hygiene.sh")
+            self.assertEqual(cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_cfg, pol_make), "make preflight")
+            (repo_tools / "scripts" / "hygiene.sh").write_text("#!/usr/bin/env bash\necho tampered\n", encoding="utf-8")
+            (repo_tools / "scripts" / "preflight.py").write_text("print('tampered')\n", encoding="utf-8")
+            git(repo_tools, "add", "scripts/hygiene.sh", "scripts/preflight.py")
+            git(repo_tools, "commit", "-q", "-m", "tamper configured check scripts")
+            self.assertIsNone(cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_cfg, pol_hygiene))
+            self.assertIsNone(cr._resolve_trusted_check_command(repo_tools, repo_tools / ".git", base_cfg, pol_make))
+
+            # 2) Full-tree _find_escaping_symlinks(git_dir=...) exempts ONLY untracked vetted .venv/bin/python* symlinks;
+            #    gitignored escape symlinks (build/, node_modules/, bad targets, wrong names) MUST still be caught!
+            (repo_pkg / ".gitignore").write_text(".venv/\nnode_modules/\nbuild/\n", encoding="utf-8")
+            git(repo_pkg, "add", ".gitignore")
+            git(repo_pkg, "commit", "-q", "-m", "ignore venv")
+            (repo_pkg / ".venv" / "bin").mkdir(parents=True)
+            (repo_pkg / ".venv" / "bin" / "python3").symlink_to("/usr/bin/python3")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), [])
+            # Gitignored node_modules or build escaping symlinks MUST be caught (never trusting .gitignore)
+            (repo_pkg / "node_modules" / ".bin").mkdir(parents=True)
+            (repo_pkg / "node_modules" / ".bin" / "ext").symlink_to("/etc/hostname")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), ["node_modules/.bin/ext"])
+            (repo_pkg / "node_modules" / ".bin" / "ext").unlink()
+            (repo_pkg / "build").symlink_to("/etc")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), ["build"])
+            (repo_pkg / "build").unlink()
+            # Non-vetted symlinks inside .venv/bin MUST also be caught (bad target, dir target, wrong name)
+            (repo_pkg / ".venv" / "bin" / "python3.99").symlink_to("/etc/passwd")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), [".venv/bin/python3.99"])
+            (repo_pkg / ".venv" / "bin" / "python3.99").unlink()
+            (repo_pkg / ".venv" / "bin" / "evil").symlink_to("/usr/bin/python3")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), [".venv/bin/evil"])
+            (repo_pkg / ".venv" / "bin" / "evil").unlink()
+            (repo_pkg / ".venv" / "bin" / "python3.98").symlink_to("/usr/bin")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), [".venv/bin/python3.98"])
+            (repo_pkg / ".venv" / "bin" / "python3.98").unlink()
+            # Untracked non-ignored escaping file symlink AND directory symlink MUST be caught
+            (repo_pkg / "escape.link").symlink_to("/etc/passwd")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), ["escape.link"])
+            (repo_pkg / "escape.link").unlink()
+            (repo_pkg / "escape_dir").symlink_to("/etc")
+            self.assertEqual(cr._find_escaping_symlinks(repo_pkg, git_dir=repo_pkg / ".git"), ["escape_dir"])
+            (repo_pkg / "escape_dir").unlink()
+
+            # 3) _hydrate_offline_lean_packages hydrates core/.lake and node_modules, strips escaping symlinks
+            #    from node_modules, and _copy_cache_tree does NOT fall back to untimed copytree on TimeoutExpired
+            (repo_pkg / "core").mkdir()
+            (repo_pkg / "core" / ".lake" / "packages" / "dep").mkdir(parents=True)
+            (repo_pkg / "core" / ".lake" / "packages" / "dep" / "f.lean").write_text("def x := 1\n", encoding="utf-8")
+            (repo_pkg / "node_modules" / "pkg").mkdir(parents=True)
+            (repo_pkg / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+            (repo_pkg / "node_modules" / "escaped-link").symlink_to("/etc/passwd")
+            dst_wt = root / "hydrated-wt"
+            dst_gd = root / "hydrated-gd"
+            (dst_wt / "core").mkdir(parents=True)
+            (dst_wt / "package.json").write_text("{}\n", encoding="utf-8")
+            dst_gd.mkdir()
+            cr._hydrate_offline_lean_packages(repo_pkg, dst_wt, git_dir=dst_gd)
+            self.assertTrue((dst_wt / "core" / ".lake" / "packages" / "dep" / "f.lean").is_file())
+            self.assertTrue((dst_wt / "node_modules" / "pkg" / "index.js").is_file())
+            self.assertFalse((dst_wt / "node_modules" / "escaped-link").is_symlink())
+            self.assertEqual(cr._find_escaping_symlinks(dst_wt), [])
+            excl = (dst_gd / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertIn(".lake/", excl)
+            self.assertIn("node_modules/", excl)
+
+            with (
+                mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["cp"], 120)),
+                mock.patch.object(shutil, "copytree", side_effect=AssertionError("must not fall back after timeout")),
+            ):
+                with self.assertRaises(OSError):
+                    cr._copy_cache_tree(repo_pkg / "node_modules", root / "timed-out-nm")
+
+            # 3b) _compute_remediation_pr_diff handles Latin-1 bytes without UnicodeDecodeError and returns "" on orphan commits
+            repo_bin = root / "repo-bin"
+            repo_bin.mkdir()
+            git(repo_bin, "init", "-q")
+            git(repo_bin, "config", "user.name", "Alice")
+            git(repo_bin, "config", "user.email", "alice@example.com")
+            git(repo_bin, "config", "commit.gpgsign", "false")
+            git(repo_bin, "checkout", "-q", "-b", "development")
+            (repo_bin / "latin1.txt").write_bytes(b"caf\xe9 v1\n")
+            git(repo_bin, "add", "latin1.txt")
+            git(repo_bin, "commit", "-q", "-m", "base latin1")
+            base_bin = git(repo_bin, "rev-parse", "HEAD")
+            (repo_bin / "latin1.txt").write_bytes(b"caf\xe9 v2\n")
+            git(repo_bin, "add", "latin1.txt")
+            git(repo_bin, "commit", "-q", "-m", "pr latin1")
+            diff_latin = cr._compute_remediation_pr_diff(repo_bin, repo_bin / ".git", base_bin)
+            self.assertIn("latin1.txt", diff_latin)
+            # Orphan commit with no merge-base -> returns "" rather than misleading two-dot base..HEAD diff
+            git(repo_bin, "checkout", "-q", "--orphan", "orphan-branch")
+            git(repo_bin, "rm", "-rf", "-q", ".")
+            (repo_bin / "orphan.txt").write_text("unrelated\n", encoding="utf-8")
+            git(repo_bin, "add", "orphan.txt")
+            git(repo_bin, "commit", "-q", "-m", "orphan")
+            self.assertEqual(cr._compute_remediation_pr_diff(repo_bin, repo_bin / ".git", base_bin), "")
+
+            # 4) End-to-end remediate_pr: pr.diff written with deleted lines, gitignored .venv tolerated,
+            #    git-aware check_command (`git merge-base origin/development HEAD`) works and cleans up .git
+            remote = root / "remote.git"
+            local = root / "local"
+            git(root, "init", "--bare", "-q", str(remote))
+            local.mkdir()
+            git(local, "init", "-q")
+            git(local, "config", "user.name", "Alice")
+            git(local, "config", "user.email", "alice@example.com")
+            git(local, "config", "commit.gpgsign", "false")
+            git(local, "checkout", "-q", "-b", "development")
+            (local / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+            (local / "AGENTS.md").write_text("rules v1\n", encoding="utf-8")
+            (local / "src").mkdir()
+            (local / "src" / "app.py").write_text("def val():\n    return 41  # deleted-marker\n", encoding="utf-8")
+            git(local, "add", "-A")
+            git(local, "commit", "-q", "-m", "base")
+            git(local, "remote", "add", "origin", str(remote))
+            git(local, "push", "-q", "origin", "development")
+            git(local, "checkout", "-q", "-b", "claude/refactor")
+            # PR touches AGENTS.md AND src/app.py (like ikarus#566), deleting deleted-marker
+            (local / "AGENTS.md").write_text("rules v2\n", encoding="utf-8")
+            (local / "src" / "app.py").write_text("def val():\n    return 0\n", encoding="utf-8")
+            git(local, "add", "-A")
+            git(local, "commit", "-q", "-m", "pr commit")
+            git(local, "push", "-q", "origin", "claude/refactor")
+            head_sha = git(local, "rev-parse", "HEAD")
+
+            snap = self._make_snapshot(
+                changed_files=("AGENTS.md", "src/app.py"),
+                head_ref="claude/refactor",
+                head_sha=head_sha,
+            )
+            pol_preflight = cr.RepoPolicy(
+                repo_slug="alice/demo",
+                expected_owner="alice",
+                base_branch="development",
+                remediate_enabled=True,
+                check_command="git merge-base origin/development HEAD >/dev/null && python3 -c 'import src.app as a; assert a.val() == 42'",
+            )
+            seen_ctx: dict[str, str] = {}
+
+            def _fake_ask(_author, wt_dir, ctx_dir, _skill, ctx_path, *_a, **_kw):
+                self.assertFalse((wt_dir / ".git").exists(), ".git must be hidden during LLM run")
+                seen_ctx["context"] = ctx_path.read_text(encoding="utf-8")
+                seen_ctx["diff"] = (ctx_dir / "pr.diff").read_text(encoding="utf-8")
+                # Simulate creating a gitignored .venv with symlink to host python during test run
+                (wt_dir / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+                (wt_dir / ".venv" / "bin" / "python3").symlink_to("/usr/bin/python3")
+                (wt_dir / "src" / "app.py").write_text("def val():\n    return 42\n", encoding="utf-8")
+                return (
+                    {
+                        "outcome": "fixed",
+                        "summary": "Fixed val() to return 42.",
+                        "commit_subject": "fix: return 42 from val()",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [{"thread_id": "PRRT_1", "disposition": "fixed", "reply": "Fixed val()."}],
+                        "responses_by_id": {
+                            "PRRT_1": {"thread_id": "PRRT_1", "disposition": "fixed", "reply": "Fixed val()."}
+                        },
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            real_run = cr.run
+
+            def _redirect_remote(args, *a, **kw):
+                rewritten = [str(remote) if arg == "https://github.com/alice/demo.git" else arg for arg in args]
+                cleaned: list[str] = []
+                i = 0
+                while i < len(rewritten):
+                    if rewritten[i] == "-c" and i + 1 < len(rewritten) and (
+                        rewritten[i + 1] == "protocol.file.allow=never"
+                        or rewritten[i + 1].startswith("credential.")
+                    ):
+                        i += 2
+                        continue
+                    cleaned.append(rewritten[i])
+                    i += 1
+                return real_run(cleaned, *a, **kw)
+
+            live_pr_json = json.dumps(
+                {
+                    "state": "open",
+                    "draft": False,
+                    "head": {"sha": head_sha, "ref": "claude/refactor", "repo": {"full_name": "alice/demo"}},
+                    "base": {"ref": "development", "repo": {"full_name": "alice/demo"}},
+                }
+            )
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=_fake_ask),
+                mock.patch.object(cr, "run", side_effect=_redirect_remote),
+                mock.patch.object(cr, "gh", return_value=live_pr_json),
+                mock.patch.object(cr, "post_thread_reply"),
+                mock.patch.object(cr, "resolve_threads", return_value=0),
+                mock.patch.object(cr, "apply_stage2_stop_label"),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "All resolved", 0, True)),
+            ):
+                out_ok = cr.remediate_pr(19, pol_preflight, local_repo=local, work_dir=root / "work")
+            self.assertEqual(out_ok.status, "remediated", out_ok.detail)
+            self.assertIn("pr.diff", seen_ctx["context"])
+            self.assertIn("deleted-marker", seen_ctx["diff"])
+            # Local repo remains completely untouched at original head_sha
+            self.assertEqual(git(local, "rev-parse", "HEAD"), head_sha)
 
     def test_watch_stage2_local_checkouts_max_remediations_and_status_buckets(self) -> None:
         wspec = importlib.util.spec_from_file_location("watch_stage2_test", ROOT / "shared/cross-review/watch.py")
@@ -3889,6 +4269,332 @@ class Stage2RemediationTests(unittest.TestCase):
                 self.assertEqual(sched_u.active_remediation_count, 1)
                 sched_u.mark_finished(admitted_u[0], transient_error=False, now_monotonic=2.0)
                 self.assertEqual(sched_u.active_remediation_count, 0)
+
+    def test_pr35_review_findings_conflict_safety_stage2_ci_and_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            def git(cwd: Path, *args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(cwd), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            # 1. Binary conflict & delete/modify (UD) conflict MUST escalate without calling LLM
+            bare_remote = tmp_path / "remote.git"
+            dev_repo = tmp_path / "local"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare_remote)], check=True)
+            subprocess.run(["git", "init", "-q", str(dev_repo)], check=True)
+            git(dev_repo, "config", "user.name", "Alice")
+            git(dev_repo, "config", "user.email", "alice@example.com")
+            git(dev_repo, "config", "commit.gpgsign", "false")
+            git(dev_repo, "checkout", "-q", "-b", "development")
+            (dev_repo / "data.bin").write_bytes(b"\x89PNG\x00\x01base")
+            (dev_repo / "obsolete.py").write_text("X = 1\n", encoding="utf-8")
+            (dev_repo / "doc.rst").write_text("Intro\n=======\nbody\n", encoding="utf-8")
+            git(dev_repo, "add", "-A")
+            git(dev_repo, "commit", "-q", "-m", "base")
+            git(dev_repo, "remote", "add", "origin", str(bare_remote))
+            git(dev_repo, "push", "-q", "origin", "development")
+
+            # Branch A: modifies binary file
+            git(dev_repo, "checkout", "-q", "-b", "gemini/bin-conflict")
+            (dev_repo / "data.bin").write_bytes(b"\x89PNG\x00\x02pr-side")
+            git(dev_repo, "add", "data.bin")
+            git(dev_repo, "commit", "-q", "-m", "pr binary edit")
+            bin_sha = git(dev_repo, "rev-parse", "HEAD")
+            git(dev_repo, "push", "-q", "origin", "gemini/bin-conflict")
+
+            # Branch B: modifies obsolete.py (base will delete it -> UD conflict)
+            git(dev_repo, "checkout", "-q", "development")
+            git(dev_repo, "checkout", "-q", "-b", "gemini/delmod-conflict")
+            (dev_repo / "obsolete.py").write_text("X = 2\n", encoding="utf-8")
+            git(dev_repo, "add", "obsolete.py")
+            git(dev_repo, "commit", "-q", "-m", "pr edits obsolete")
+            delmod_sha = git(dev_repo, "rev-parse", "HEAD")
+            git(dev_repo, "push", "-q", "origin", "gemini/delmod-conflict")
+
+            # Branch C: adds RST heading underline ======= on PR side
+            git(dev_repo, "checkout", "-q", "development")
+            git(dev_repo, "checkout", "-q", "-b", "gemini/rst-headings")
+            (dev_repo / "doc.rst").write_text("Intro\n=======\nbody\n\nHeadSec\n=======\nfrom head\n", encoding="utf-8")
+            git(dev_repo, "add", "doc.rst")
+            git(dev_repo, "commit", "-q", "-m", "pr rst section")
+            rst_head_sha = git(dev_repo, "rev-parse", "HEAD")
+
+            # Advance development: modify data.bin, delete obsolete.py, add another RST heading
+            git(dev_repo, "checkout", "-q", "development")
+            (dev_repo / "data.bin").write_bytes(b"\x89PNG\x00\x03base-side")
+            git(dev_repo, "rm", "-q", "obsolete.py")
+            (dev_repo / "doc.rst").write_text("BaseSec\n=======\nfrom base\n\nIntro\n=======\nbody\n", encoding="utf-8")
+            git(dev_repo, "add", "-A")
+            git(dev_repo, "commit", "-q", "-m", "base changes")
+            base_sha = git(dev_repo, "rev-parse", "HEAD")
+            git(dev_repo, "push", "-q", "origin", "development")
+
+            pol = cr.RepoPolicy(
+                repo_slug="alice/demo",
+                expected_owner="alice",
+                base_branch="development",
+                remediate_enabled=True,
+                check_command="true",
+            )
+            real_run = cr.run
+
+            def fake_run(args, *a, **kw):
+                rewritten = [str(bare_remote) if x == "https://github.com/alice/demo.git" else x for x in args]
+                cleaned: list[str] = []
+                i = 0
+                while i < len(rewritten):
+                    if rewritten[i] == "-c" and i + 1 < len(rewritten) and (
+                        rewritten[i + 1] == "protocol.file.allow=never"
+                        or rewritten[i + 1].startswith("credential.")
+                    ):
+                        i += 2
+                        continue
+                    cleaned.append(rewritten[i])
+                    i += 1
+                return real_run(cleaned, *a, **kw)
+
+            for pr_num, head_ref, head_sha, expected_bullet in (
+                (201, "gemini/bin-conflict", bin_sha, "binary file conflict"),
+                (202, "gemini/delmod-conflict", delmod_sha, "delete/modify"),
+            ):
+                snap_m = cr.PrSnapshot(
+                    repo_slug="alice/demo",
+                    number=pr_num,
+                    title="feat: conflict",
+                    body="Author-model: gemini\n",
+                    state="open",
+                    is_draft=False,
+                    author_login="alice",
+                    base_ref="development",
+                    head_ref=head_ref,
+                    head_sha=head_sha,
+                    base_repo="alice/demo",
+                    head_repo="alice/demo",
+                    mergeable="CONFLICTING",
+                    merge_state_status="DIRTY",
+                    diff_lines=5,
+                    labels=frozenset({cr.LABEL}),
+                    changed_files=("data.bin" if pr_num == 201 else "obsolete.py",),
+                    last_stage1_unlabeled_at="",
+                    trusted_reviews_since_reset=frozenset({"claude"}),
+                    trusted_threads=(),
+                    other_unresolved_threads=0,
+                    off_diff_findings=(),
+                    live_thread_status=None,
+                )
+                esc_bullets: list[str] = []
+                ub_flags: list[bool] = []
+                with (
+                    mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_m),
+                    mock.patch.object(cr, "run", side_effect=fake_run),
+                    mock.patch.object(cr, "_ask_author_remediate", side_effect=AssertionError("must not call LLM")),
+                    mock.patch.object(
+                        cr,
+                        "_post_remediation_escalation",
+                        side_effect=lambda *_a, **kw: esc_bullets.extend(kw.get("bullets") or []),
+                    ),
+                    mock.patch.object(
+                        cr,
+                        "apply_unblock_stop_label",
+                        side_effect=lambda *_a, **kw: ub_flags.append(bool(kw["success"])),
+                    ),
+                    mock.patch.object(cr, "sync_thread_status", return_value=("success", "ok", 0, False)),
+                ):
+                    out_m = cr.unblock_pr(pr_num, pol, local_repo=dev_repo, work_dir=tmp_path / f"w_{pr_num}")
+                self.assertEqual(out_m.status, "escalated", out_m.detail)
+                self.assertEqual(ub_flags, [False])
+                self.assertTrue(any(expected_bullet in b for b in esc_bullets), f"bullets={esc_bullets}")
+
+            # 2. Stage-2 reply-only pass with unrelated failing Actions CI MUST succeed and NOT fail Stage 2
+            opener = cr.TrustedComment(
+                comment_id="C_FP",
+                author_login="alice",
+                body="**low**: false positive",
+                created_at="2026-12-07T10:00:00Z",
+                from_cross_review=True,
+            )
+            fp_thread = cr.TrustedThread(
+                thread_id="PRRT_FP",
+                path="src/app.py",
+                line=1,
+                is_resolved=False,
+                opening_comment=opener,
+            )
+            actions_fail = (
+                cr.CheckRunSummary(
+                    name="pytest",
+                    status="COMPLETED",
+                    conclusion="FAILURE",
+                    app_slug="github-actions",
+                    workflow_name="CI",
+                    database_id=707,
+                ),
+            )
+            snap_s2_ci = cr.PrSnapshot(
+                repo_slug="alice/demo",
+                number=203,
+                title="feat: reply only with red ci",
+                body="Author-model: gemini\n",
+                state="open",
+                is_draft=False,
+                author_login="alice",
+                base_ref="development",
+                head_ref="gemini/rst-headings",
+                head_sha=rst_head_sha,
+                base_repo="alice/demo",
+                head_repo="alice/demo",
+                mergeable="MERGEABLE",
+                merge_state_status="CLEAN",
+                diff_lines=5,
+                labels=frozenset({cr.LABEL}),
+                changed_files=("doc.rst",),
+                last_stage1_unlabeled_at="",
+                trusted_reviews_since_reset=frozenset({"claude"}),
+                trusted_threads=(fp_thread,),
+                other_unresolved_threads=0,
+                off_diff_findings=(),
+                live_thread_status=None,
+                ci_rollup_state="FAILURE",
+                failing_checks=actions_fail,
+            )
+            act_s2 = cr.plan_pr_action(snap_s2_ci, pol, remediate_enabled=True)
+            self.assertIsInstance(act_s2, cr.RemediateAction)
+            self.assertNotIn("failing CI", act_s2.reason)
+            s2_labels: list[bool] = []
+            replied_ids: list[str] = []
+
+            def fake_ask_reply_only(*_a, **_kw):
+                return (
+                    {
+                        "outcome": "replied",
+                        "summary": "Explained false positive without editing code.",
+                        "commit_subject": "",
+                        "escalation_reason": "",
+                        "off_diff_ack": "",
+                        "responses": [{"thread_id": "PRRT_FP", "disposition": "wont_fix", "reply": "Intentional."}],
+                        "responses_by_id": {
+                            "PRRT_FP": {"thread_id": "PRRT_FP", "disposition": "wont_fix", "reply": "Intentional."}
+                        },
+                    },
+                    "gemini-4-neon-xhigh",
+                )
+
+            with (
+                mock.patch.object(cr, "fetch_pr_snapshot", return_value=snap_s2_ci),
+                mock.patch.object(cr, "run", side_effect=fake_run),
+                mock.patch.object(
+                    cr, "fetch_ci_failure_details", side_effect=AssertionError("Stage 2 must not fetch Actions CI logs")
+                ),
+                mock.patch.object(cr, "_ask_author_remediate", side_effect=fake_ask_reply_only),
+                mock.patch.object(cr, "post_thread_reply", side_effect=lambda tid, _b, **_kw: replied_ids.append(tid)),
+                mock.patch.object(cr, "resolve_threads", return_value=0),
+                mock.patch.object(cr, "minimize_stale_failure_comments", return_value=0),
+                mock.patch.object(
+                    cr, "apply_stage2_stop_label", side_effect=lambda *_a, **kw: s2_labels.append(bool(kw["success"]))
+                ),
+                mock.patch.object(cr, "sync_thread_status", return_value=("success", "All resolved", 0, False)),
+            ):
+                out_s2 = cr.remediate_pr(203, pol, local_repo=dev_repo, work_dir=tmp_path / "w_203")
+            self.assertEqual(out_s2.status, "remediated", out_s2.detail)
+            self.assertEqual(replied_ids, ["PRRT_FP"])
+            self.assertEqual(s2_labels, [True])
+            # Next tick after Stage 2 passed: Stage 3 picks up the failing Actions CI check cleanly!
+            snap_after_s2 = cr.PrSnapshot(
+                **{
+                    **snap_s2_ci.__dict__,
+                    "labels": frozenset({cr.LABEL, cr.REMEDIATED}),
+                    "trusted_threads": (),
+                }
+            )
+            act_s3 = cr.plan_pr_action(snap_after_s2, pol, remediate_enabled=True)
+            self.assertIsInstance(act_s3, cr.UnblockAction)
+            assert isinstance(act_s3, cr.UnblockAction)
+            self.assertEqual(act_s3.mode, "fix_ci")
+
+            # 3. fetch_ci_failure_details degrades gracefully on TimeoutExpired & UnicodeDecodeError,
+            #    and run() preserves non-UTF-8 CI log tails via replacement chars instead of crashing.
+            def fake_gh_timeout(*a):
+                ep = a[0]
+                if ep.endswith("/logs"):
+                    raise subprocess.TimeoutExpired(["gh", "api", ep], 120)
+                if ep.endswith("/actions/jobs/707"):
+                    return json.dumps({"steps": [{"name": "Test", "conclusion": "failure"}]})
+                return "[]"
+
+            with mock.patch.object(cr, "gh", side_effect=fake_gh_timeout):
+                dets_to = cr.fetch_ci_failure_details("alice/demo", actions_fail)
+            self.assertEqual(len(dets_to), 1)
+            self.assertEqual(dets_to[0].failed_steps, ("Test",))
+            self.assertEqual(dets_to[0].log_excerpt, "")
+
+            def fake_gh_bad_utf8(*a):
+                if a[0].endswith("/logs"):
+                    raise UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "invalid start byte")
+                return "[]"
+
+            with mock.patch.object(cr, "gh", side_effect=fake_gh_bad_utf8):
+                dets_u = cr.fetch_ci_failure_details("alice/demo", actions_fail)
+            self.assertEqual(len(dets_u), 1)
+            self.assertEqual(dets_u[0].log_excerpt, "")
+
+            raw_out = cr.run([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'FAIL \\xff\\xfe tail\\n')"])
+            self.assertIn("FAIL ", raw_out)
+            self.assertIn("tail", raw_out)
+
+            # 4. _write_remediation_context must NOT say "post-merge verification failed" on clean merge w/o failure
+            ctx_clean = tmp_path / "ctx_clean"
+            _, ctx_path_clean = cr._write_remediation_context(
+                ctx_clean,
+                snap_s2_ci,
+                [fp_thread],
+                rule_files=[],
+                check_command="true",
+                merge_output="Automatic merge went well; stopped before committing as requested",
+                has_merge_head=True,
+                post_merge_check_failed=False,
+            )
+            txt_clean = ctx_path_clean.read_text(encoding="utf-8")
+            self.assertNotIn("post-merge verification failed", txt_clean)
+            self.assertIn("Keep the merged base-branch changes intact", txt_clean)
+
+            ctx_fail = tmp_path / "ctx_fail"
+            _, ctx_path_fail = cr._write_remediation_context(
+                ctx_fail,
+                snap_s2_ci,
+                [],
+                rule_files=[],
+                check_command="true",
+                merge_output="Automatic merge went well; stopped before committing as requested",
+                has_merge_head=True,
+                post_merge_check_failed=True,
+            )
+            self.assertIn("post-merge verification failed", ctx_path_fail.read_text(encoding="utf-8"))
+
+            # 5. _find_new_conflict_markers allows valid merges where both sides added ======= RST headings
+            rst_wt = tmp_path / "rst_wt"
+            rst_wt.mkdir()
+            (rst_wt / "doc.rst").write_text(
+                "BaseSec\n=======\nfrom base\n\nIntro\n=======\nbody\n\nHeadSec\n=======\nfrom head\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cr._find_new_conflict_markers(rst_wt, dev_repo / ".git", ["doc.rst"], rst_head_sha, base_sha),
+                [],
+            )
+            # Adding an extra stray ======= or real conflict marker MUST still be caught!
+            (rst_wt / "doc.rst").write_text(
+                "BaseSec\n=======\nfrom base\n\nIntro\n=======\nbody\n\nHeadSec\n=======\n=======\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cr._find_new_conflict_markers(rst_wt, dev_repo / ".git", ["doc.rst"], rst_head_sha, base_sha),
+                ["doc.rst"],
+            )
 
 
 if __name__ == "__main__":

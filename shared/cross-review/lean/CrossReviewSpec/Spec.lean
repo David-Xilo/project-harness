@@ -123,6 +123,7 @@ structure PrState where
   stage2 : StageLabel
   unblock : StageLabel
   touchesProtected : Bool
+  findingsTouchProtected : Bool
   reviewFindings : CountClass
   ci : CiStatus
   mergeStatus : MergeStatus
@@ -149,10 +150,13 @@ def waitingForChecks (s : PrState) : Bool :=
 
 /-- Pure bounded 3-stage planner (`crossreview.plan_pr_action`):
     - Stage 1: read-only cross-model review (`review` / `healReviewed`)
-    - Stage 2: single-pass review-finding remediation (`remediate`, folding any CI/merge blockers)
+    - Stage 2: single-pass review-finding remediation (`remediate`, folding any merge blockers)
     - Stage 3: single-pass post-review/post-remediation blocker resolution (`unblock` for conflicts,
       required behind-base merges, and failing trusted CI/CodeQL checks once review findings are clear)
-    Protected paths NEVER invoke autonomous remediation or unblocking (`escalateProtected`). -/
+    Stage 2 escalates executable protected diffs and protected-path findings (`findingsTouchProtected`)
+    while allowing doc-only protected diffs (`touchesProtected`) when findings target non-protected files;
+    Stage 3 escalates any protected diff (`touchesProtected`) or protected CI/CodeQL finding;
+    and `touchesProtected` always keeps `hubMergeAllowed` false for manual operator merge. -/
 def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : PlannedAction :=
   if ineligible s then
     .skip
@@ -163,9 +167,12 @@ def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : Pl
       if waitingForChecks s then
         .skip
       else if s.stage2 == .none && hasReviewFindings s then
-        if s.touchesProtected then .escalateProtected else .remediate
+        if s.findingsTouchProtected then .escalateProtected else .remediate
       else if !hasReviewFindings s && !s.stage2.isFailed && s.unblock == .none && hasUnblockBlocker s then
-        if s.touchesProtected then .escalateProtected else .unblock
+        if s.touchesProtected || (s.ci == .failing && s.findingsTouchProtected) then
+          .escalateProtected
+        else
+          .unblock
       else
         .skip
     else
@@ -180,7 +187,7 @@ def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : Pl
 def planActionNat
     (isOpen isDraft sameRepoSafeHead baseMatches hasAuthorModel : Bool)
     (lblReviewed lblReviewFailed lblRemediated lblRemediationFailed lblUnblocked lblUnblockFailed : Bool)
-    (touchesProtected trustedReviewPosted : Bool)
+    (touchesProtected findingsTouchProtected trustedReviewPosted : Bool)
     (codeqlPending codeqlFailing actionsPending actionsFailing : Bool)
     (mergeUnknown mergeConflicting mergeBehind : Bool)
     (unresolvedThreads unaddressedOffDiff : Nat)
@@ -202,9 +209,12 @@ def planActionNat
       if ciPend || mergeUnk then
         .skip
       else if stage2None && reviewPos then
-        if touchesProtected then .escalateProtected else .remediate
+        if findingsTouchProtected then .escalateProtected else .remediate
       else if !reviewPos && !stage2Failed && unblockNone && (ciFail || mergeBlk) then
-        if touchesProtected then .escalateProtected else .unblock
+        if touchesProtected || (ciFail && findingsTouchProtected) then
+          .escalateProtected
+        else
+          .unblock
       else
         .skip
     else
@@ -278,7 +288,7 @@ def hubMergeAllowed (s : PrState) (allowUnreviewed : Bool) : Bool :=
   && (allowUnreviewed || !s.hasAuthorModel || (s.lblReviewed && s.trustedReviewPosted))
 
 /-- Monotone potential function bounded in `{0, 1, 2, 3}` measuring remaining autonomous passes
-    (at most 1 Stage-1 review + 1 Stage-2 review remediation + 1 Stage-3 conflict/CI unblock). -/
+    (at most 1 Stage-1 review + 1 Stage-2 review remediation + 1 Stage-3 conflict/behind/CI unblock). -/
 def potential (s : PrState) (remediateEnabled : Bool) : Nat :=
   if ineligible s || s.lblReviewFailed then
     0

@@ -12,3 +12,6 @@
   `cat`.
 - **Don't repeat what is already in context.** Use what an earlier read established
   instead of reading it again.
+- **Reset after two compactions.** Once a thread compacts twice — or lands a PR or phase
+  boundary — stop riding repeated compactions: emit a compact state handoff (branch,
+  verified state, next step, gotchas) and continue in a fresh session.

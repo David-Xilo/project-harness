@@ -60,7 +60,7 @@ one's description ends by saying it runs only when asked for by name. `rigor`, `
 agent decides a task warrants them (and compose into other skills where framing or
 verification needs them).
 
-`kickoff`, `decisions`, `refactor` and `analyze-workflow` are account skills, not plugin
+`kickoff`, `decisions`, `refactor`, `analyze-workflow` and `handoff` are account skills, not plugin
 skills, and each runs as `/<name>`. Their source is in [account-skills/](account-skills/):
 one `SKILL.md` per skill, no scripts and no reference files, installed into every harness
 on the machine by `./install.sh`. They are skills in your home folder, not skills saved
@@ -120,10 +120,12 @@ maps those roles to each harness in one place.
 
 - [shared/working-rules.md](shared/working-rules.md): the author's rules for every
   project on one machine; [shared/doc-budget.sh](shared/doc-budget.sh), a check that
-  fails when a plan file is over its size budget or still holds finished rows; and
-  [shared/hub-merge-gate.sh](shared/hub-merge-gate.sh), a deterministic pre-merge gate for
-  `/kickoff` that blocks drafts, oversized diffs, missing base ancestry, and PRs touching
-  protected control or check files.
+  fails when a plan file is over its size budget or still holds finished rows;
+  [shared/worktree-clean.sh](shared/worktree-clean.sh), a read-only audit and safe
+  cleanup script for merged git worktrees (never forces removal of dirty or unmerged
+  work); and [shared/hub-merge-gate.sh](shared/hub-merge-gate.sh), a deterministic
+  pre-merge gate for `/kickoff` that blocks drafts, oversized diffs, missing base
+  ancestry, and PRs touching protected control or check files.
 - [shared/harness-lint.sh](shared/harness-lint.sh): enforces model- and harness-agnostic
   skills (no vendor model or tool names outside the adapter layer, no `$ARGUMENTS`, valid
   portable frontmatter, and manual-only disclosure in descriptions).

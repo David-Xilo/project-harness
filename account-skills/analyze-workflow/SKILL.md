@@ -12,10 +12,13 @@ they wrote none. The operator is the person the session works for. Read-only on 
 transcripts; the only edits you make are allow rules in settings, after showing them.
 
 Inspect whichever local session logs exist on the machine (or the directory the operator
-names): Claude Code JSONL transcripts under `~/.claude/projects/`, Codex JSONL transcripts
-under `~/.codex/sessions/`, or any other JSONL transcript log the operator points to.
-Adapt the throwaway parser to the JSONL schema found; if no readable session transcripts
-exist on disk, say so and stop.
+names): Claude Code JSONL transcripts under `~/.claude/projects/`, Antigravity JSONL
+transcripts under `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`,
+Codex JSONL transcripts under `~/.codex/sessions/`, or any other JSONL transcript log the
+operator points to. Adapt the throwaway parser to the JSONL schema found; if no readable
+session transcripts exist on disk, say so and stop. Keep unattended automated checkouts
+(such as `$XDG_CACHE_HOME/project-harness-cross-review` or
+`~/.cache/project-harness-cross-review`) separate from interactive operator totals.
 
 ## Transcript schemas
 
@@ -32,9 +35,12 @@ project.
   `permissionDecision` (`decision` accept or reject, `source` `config`, `user_temporary`,
   `user_reject` or `hook`, `reasonType`). A prompt the operator answered is
   `user_temporary` on a tool other than `AskUserQuestion`, `ExitPlanMode` and messaging
-  tools; its seconds are the record's timestamp minus that of the assistant record its
+  tools (also separate automated MCP tools with sub-second median wait from human prompts);
+  its seconds are the record's timestamp minus that of the assistant record its
   `sourceToolAssistantUUID` names. `permissions.defaultMode` `auto` in their settings
-  means the classifier decides and allow rules change little; say so when it is set.
+  means the classifier decides and allow rules change little; say so when it is set, and
+  audit `autoMode.environment` (active projects missing from trusted repos) and
+  `autoMode.soft_deny` (duplicate rules) instead.
 - A denial by the operator: `toolDenialKind` `user-rejected`, or `tool_result` content
   containing "The user doesn't want to proceed with this tool use". Other
   `toolDenialKind` values (`permission-rule`, `automode-blocked`, `automode-unavailable`)
@@ -42,17 +48,38 @@ project.
   them apart, with the tool and the command's first words.
 - A failed tool: `tool_result` with `is_error`. A slow tool: a result more than two
   minutes after its call, leaving out `Skill`, `Agent`, `AskUserQuestion` and
-  `ExitPlanMode`.
+  `ExitPlanMode`; deduplicate parallel tool calls within the same assistant turn, separate
+  real runs (`2–15m`) from session-pause gaps (`>15m`), and identify the inner heavy verb
+  in compound shell commands.
 - An interrupted turn: text containing "[Request interrupted by user".
 - A compaction: a `system` record with `subtype` `compact_boundary`
-  (`compactMetadata.preTokens`). An API failure: `subtype` `api_error` (`retryInMs`).
+  (`compactMetadata.preTokens`, also note max compactions per single session). An API
+  failure: `subtype` `api_error` (`retryInMs`). Stop-hook overhead: `subtype`
+  `stop_hook_summary` (`hookInfos[].durationMs`).
 - A restart: a session opened in the same `cwd` within an hour of another whose first
   real prompt (the first user string not `isMeta` and not starting with `<`) is the
   same; compare hashes, never print prompts.
 - Allow rules live in `permissions.allow` of `~/.claude/settings.json` and
   `<project>/.claude/settings*.json` (skip `node_modules`), as `Bash(prefix:*)`,
   `Bash(prefix *)` or a tool name. Rule text can embed secrets: print prefixes and
-  counts, never whole rules.
+  counts, never whole rules. Flag stale settings clones under `.claude/worktrees/` or
+  `.scratch/`.
+
+For Antigravity (`~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`,
+skipping the current conversation): map each conversation to its project from workspace or
+file paths in `USER_INPUT` and `tool_calls`. Each `PLANNER_RESPONSE` emits `tool_calls`
+whose `GENERIC` outputs carry `Created At:` and `Completed At:` timestamps:
+
+- Approval wait: `PLANNER_RESPONSE.created_at` precedes model generation, so never count
+  `Created At - created_at` as human wait; compare paired sibling tools in the same turn
+  (`run_command` with `BypassSandbox: true` vs fast sibling tools) against the sandboxed
+  baseline.
+- Sandbox-first retries vs real failures: count `run_command` exits with non-zero code,
+  separating sandbox failures (`BypassSandbox` false/omitted with network, auth, read-only,
+  or missing-path errors, especially when followed by a `BypassSandbox: true` retry) from
+  real command failures; also count `ERROR_MESSAGE` and `CANCELED` steps.
+- Slow commands: `Completed At - Created At` between 2 and 15 minutes on `run_command`
+  (separating >15m gaps).
 
 ## Measure
 

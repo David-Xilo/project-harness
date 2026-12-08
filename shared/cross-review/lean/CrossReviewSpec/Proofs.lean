@@ -39,13 +39,13 @@ private theorem mergeStatus_ofFlags_eq_blocked (u c b : Bool) :
 theorem planActionNat_eq_quotient
     (isOpen isDraft sameRepoSafeHead baseMatches hasAuthorModel : Bool)
     (lblReviewed lblReviewFailed lblRemediated lblRemediationFailed lblUnblocked lblUnblockFailed : Bool)
-    (touchesProtected trustedReviewPosted : Bool)
+    (touchesProtected findingsTouchProtected trustedReviewPosted : Bool)
     (codeqlPending codeqlFailing actionsPending actionsFailing : Bool)
     (mergeUnknown mergeConflicting mergeBehind : Bool)
     (u o : Nat) (w : WorkerState) (allowFailed remediateEnabled : Bool) :
     planActionNat isOpen isDraft sameRepoSafeHead baseMatches hasAuthorModel
       lblReviewed lblReviewFailed lblRemediated lblRemediationFailed lblUnblocked lblUnblockFailed
-      touchesProtected trustedReviewPosted
+      touchesProtected findingsTouchProtected trustedReviewPosted
       codeqlPending codeqlFailing actionsPending actionsFailing
       mergeUnknown mergeConflicting mergeBehind u o allowFailed remediateEnabled =
     planAction {
@@ -53,7 +53,7 @@ theorem planActionNat_eq_quotient
       lblReviewed, lblReviewFailed,
       stage2 := StageLabel.ofFlags lblRemediated lblRemediationFailed,
       unblock := StageLabel.ofFlags lblUnblocked lblUnblockFailed,
-      touchesProtected,
+      touchesProtected, findingsTouchProtected,
       reviewFindings := CountClass.fromCount (u + o),
       ci := CiStatus.ofFlags (codeqlPending || actionsPending) (codeqlFailing || actionsFailing),
       mergeStatus := MergeStatus.ofFlags mergeUnknown mergeConflicting mergeBehind,
@@ -66,14 +66,14 @@ theorem planActionNat_eq_quotient
 
 /-- Quotient bisimulation for `desiredGateStatus` over arbitrary `Nat` counts. -/
 theorem desiredGateStatusNat_eq_quotient
-    (io idr srsh bm ham lrev lrf tp trp : Bool)
+    (io idr srsh bm ham lrev lrf tp ftp trp : Bool)
     (s2 ub : StageLabel) (ci : CiStatus) (ms : MergeStatus)
     (u o : Nat) (w : WorkerState) :
     desiredGateStatusNat ham bm lrev lrf trp u o w =
     desiredGateStatus {
       isOpen := io, isDraft := idr, sameRepoSafeHead := srsh, baseMatches := bm,
       hasAuthorModel := ham, lblReviewed := lrev, lblReviewFailed := lrf,
-      stage2 := s2, unblock := ub, touchesProtected := tp,
+      stage2 := s2, unblock := ub, touchesProtected := tp, findingsTouchProtected := ftp,
       reviewFindings := CountClass.fromCount (u + o),
       ci := ci, mergeStatus := ms, trustedReviewPosted := trp, worker := w
     } := by
@@ -116,13 +116,51 @@ theorem pending_ci_or_unknown_merge_waits (s : PrState) (af re : Bool)
   unfold planAction
   simp [hlrev, hwait]
 
-/-- Protected paths can NEVER invoke autonomous remediation or autonomous unblocking/merging. -/
-theorem protected_paths_block_remediation_and_unblock (s : PrState) (af re : Bool)
+/-- Executable protected diffs and protected-path findings block Stage-2 remediation, while ANY
+    protected diff (`touchesProtected`) or protected CI/CodeQL finding blocks Stage-3 unblocking. -/
+theorem protected_paths_block_remediation_and_unblock (s : PrState) (af re : Bool) :
+    (s.findingsTouchProtected = true → planAction s af re ≠ .remediate) ∧
+    (s.touchesProtected = true → planAction s af re ≠ .unblock) ∧
+    (s.ci = .failing → s.findingsTouchProtected = true → planAction s af re ≠ .unblock) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hp
+    unfold planAction
+    simp only [hp]
+    repeat' (first | split | simp_all)
+  · intro hp
+    unfold planAction
+    simp only [hp]
+    repeat' (first | split | simp_all)
+  · intro hci hp
+    unfold planAction
+    simp only [hci, hp]
+    repeat' (first | split | simp_all)
+
+/-- A PR whose diff touches a protected path is ALWAYS rejected by the autonomous hub merge gate,
+    even when `findingsTouchProtected = false`. -/
+theorem hub_merge_rejects_protected_diff (s : PrState) (allowUnreviewed : Bool)
     (hp : s.touchesProtected = true) :
-    planAction s af re ≠ .remediate ∧ planAction s af re ≠ .unblock := by
-  unfold planAction
-  simp only [hp]
-  constructor <;> repeat' (first | split | simp_all)
+    hubMergeAllowed s allowUnreviewed = false := by
+  simp [hubMergeAllowed, hp]
+
+/-- A PR touching doc-only protected files (`touchesProtected = true`) whose findings target only
+    non-protected files (`findingsTouchProtected = false`) still dispatches Stage-2 remediation
+    (while `hubMergeAllowed` remains `false`). -/
+theorem protected_diff_allows_remediation_when_findings_clean (s : PrState)
+    (he : ineligible s = false)
+    (hlrf : s.lblReviewFailed = false)
+    (hlrev : s.lblReviewed = true)
+    (htrp : s.trustedReviewPosted = true)
+    (hwc : waitingForChecks s = false)
+    (hs2 : s.stage2 = .none)
+    (hrf : hasReviewFindings s = true)
+    (htp : s.touchesProtected = true)
+    (hftp : s.findingsTouchProtected = false) :
+    planAction s false true = .remediate ∧ hubMergeAllowed s false = false := by
+  constructor
+  · unfold planAction
+    simp [he, hlrf, hlrev, htrp, hwc, hs2, hrf, hftp]
+  · exact hub_merge_rejects_protected_diff s false htp
 
 /-- Mutual exclusion: any in-flight worker blocks duplicate daemon dispatch. -/
 theorem in_flight_blocks_daemon_dispatch (s : PrState) (re : Bool) (h : s.worker ≠ .idle) :
@@ -137,7 +175,7 @@ theorem sigterm_never_poisons_stop_labels (s : PrState) (re : Bool) :
     (step s .sigtermInterrupt).stage2 = s.stage2 ∧
     (step s .sigtermInterrupt).unblock = s.unblock ∧
     planAction (step s .sigtermInterrupt) false re = planAction s false re := by
-  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, rf, ci, ms, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, ftp, rf, ci, ms, trp, w⟩
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Starting review, remediation, or unblock and receiving `SIGTERM` before completion recovers
@@ -146,15 +184,15 @@ theorem sigterm_after_start_recovers_dispatch (s : PrState) (re : Bool) (hw : s.
     daemonDispatch (step (step s (.startReview re)) .sigtermInterrupt) re = daemonDispatch s re ∧
     daemonDispatch (step (step s .startRemediate) .sigtermInterrupt) true = daemonDispatch s true ∧
     daemonDispatch (step (step s .startUnblock) .sigtermInterrupt) true = daemonDispatch s true := by
-  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, rf, ci, ms, trp, w⟩
+  rcases s with ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, ftp, rf, ci, ms, trp, w⟩
   simp only at hw
   subst hw
   refine ⟨?_, ?_, ?_⟩
-  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, rf, ci, ms, trp, .idle⟩ re <;>
+  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, ftp, rf, ci, ms, trp, .idle⟩ re <;>
       simp [step, hd]
-  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, rf, ci, ms, trp, .idle⟩ true <;>
+  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, ftp, rf, ci, ms, trp, .idle⟩ true <;>
       simp [step, hd]
-  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, rf, ci, ms, trp, .idle⟩ true <;>
+  · cases hd : daemonDispatch ⟨io, idr, srsh, bm, ham, lrev, lrf, s2, ub, tp, ftp, rf, ci, ms, trp, .idle⟩ true <;>
       simp [step, hd]
 
 /-- Autonomous potential is globally bounded by 3 (at most 1 Stage-1 review + 1 Stage-2
@@ -176,7 +214,8 @@ theorem potential_eq_zero_iff_idleSkip (s : PrState) (re : Bool) (hw : s.worker 
     cases waitingForChecks s <;> simp
     cases hs2 : s.stage2 <;> cases hrf : hasReviewFindings s <;>
       cases hub : s.unblock <;> cases hbl : hasUnblockBlocker s <;>
-      cases htp : s.touchesProtected <;> simp [StageLabel.isFailed]
+      cases hftp : s.findingsTouchProtected <;>
+      cases htp : s.touchesProtected <;> cases hci : s.ci <;> simp [StageLabel.isFailed]
 
 private theorem dispatchReview_facts (s : PrState) (re : Bool) (h : daemonDispatch s re = .dispatchReview) :
     s.worker = .idle ∧
@@ -201,7 +240,7 @@ private theorem dispatchRemediate_facts (s : PrState) (h : daemonDispatch s true
     waitingForChecks s = false ∧
     s.stage2 = .none ∧
     hasReviewFindings s = true ∧
-    s.touchesProtected = false := by
+    s.findingsTouchProtected = false := by
   unfold daemonDispatch at h
   cases hw : s.worker <;> simp only [hw] at h
   · cases hp : planAction s false true <;> simp only [hp] at h <;> try cases h
@@ -239,7 +278,6 @@ private theorem dispatchEscalate_facts (s : PrState) (h : daemonDispatch s true 
     s.lblReviewed = true ∧
     s.trustedReviewPosted = true ∧
     waitingForChecks s = false ∧
-    s.touchesProtected = true ∧
     ((s.stage2 = .none ∧ hasReviewFindings s = true) ∨
      (hasReviewFindings s = false ∧ s.stage2.isFailed = false ∧ s.unblock = .none ∧ hasUnblockBlocker s = true)) := by
   unfold daemonDispatch at h
@@ -338,7 +376,7 @@ theorem stage2_completions_strictly_decrease_potential (s : PrState) :
       rw [hpot_fail]
       cases s.unblock <;> cases hasUnblockBlocker s <;> decide
   · intro hd
-    obtain ⟨_, hi, hlrf, hlrev, htrp, hwc, _, hcases⟩ := dispatchEscalate_facts s hd
+    obtain ⟨_, hi, hlrf, hlrev, htrp, hwc, hcases⟩ := dispatchEscalate_facts s hd
     rcases hcases with ⟨hs2, hrf⟩ | ⟨hrf, hs2f, hub, hbl⟩
     · have hesc : step s .escalateProtected = { s with worker := .idle, stage2 := .failed } := by
         dsimp only [step]; rw [hd]; simp [hs2, hrf]

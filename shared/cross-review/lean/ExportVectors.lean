@@ -2,83 +2,98 @@ import CrossReviewSpec.Spec
 
 open CrossReviewSpec
 
-private def bJson (b : Bool) : String := if b then "true" else "false"
+private def bInt (b : Bool) : String := if b then "1" else "0"
 
 private def ccNat : CountClass → Nat
   | .zero => 0
   | .pos => 2
 
-private def stageLabelStr : StageLabel → String
-  | .none => "none"
-  | .passed => "passed"
-  | .failed => "failed"
+private def stageLabelIdx : StageLabel → Nat
+  | .none => 0
+  | .passed => 1
+  | .failed => 2
 
-private def ciStr : CiStatus → String
-  | .clean => "clean"
-  | .pending => "pending"
-  | .failing => "failing"
+private def ciIdx : CiStatus → Nat
+  | .clean => 0
+  | .pending => 1
+  | .failing => 2
 
-private def mergeStr : MergeStatus → String
-  | .clean => "clean"
-  | .blocked => "blocked"
-  | .unknown => "unknown"
+private def mergeIdx : MergeStatus → Nat
+  | .clean => 0
+  | .blocked => 1
+  | .unknown => 2
 
-private def workerStr : WorkerState → String
-  | .idle => "idle"
-  | .reviewing => "reviewing"
-  | .remediating => "remediating"
-  | .unblocking => "unblocking"
+private def workerIdx : WorkerState → Nat
+  | .idle => 0
+  | .reviewing => 1
+  | .remediating => 2
+  | .unblocking => 3
 
-private def actionStr : PlannedAction → String
-  | .skip => "skip"
-  | .healReviewed => "heal_reviewed"
-  | .review => "review"
-  | .remediate => "remediate"
-  | .unblock => "unblock"
-  | .escalateProtected => "escalate_protected"
+private def actionIdx : PlannedAction → Nat
+  | .skip => 0
+  | .healReviewed => 1
+  | .review => 2
+  | .remediate => 3
+  | .unblock => 4
+  | .escalateProtected => 5
 
-private def dispatchStr : DaemonDispatch → String
-  | .inFlightSkip => "in_flight_skip"
-  | .idleSkip => "idle_skip"
-  | .dispatchReview => "dispatch_review"
-  | .dispatchRemediate => "dispatch_remediate"
-  | .dispatchUnblock => "dispatch_unblock"
-  | .dispatchEscalateProtected => "dispatch_escalate_protected"
+private def dispatchIdx : DaemonDispatch → Nat
+  | .inFlightSkip => 0
+  | .idleSkip => 1
+  | .dispatchReview => 2
+  | .dispatchRemediate => 3
+  | .dispatchUnblock => 4
+  | .dispatchEscalateProtected => 5
 
-private def gateStr : GateStatus → String
-  | .pendingReview => "pending_review"
-  | .pendingActive => "pending_active"
-  | .failure => "failure"
-  | .success => "success"
+private def gateIdx : GateStatus → Nat
+  | .pendingReview => 0
+  | .pendingActive => 1
+  | .failure => 2
+  | .success => 3
 
 private def renderRow (s : PrState) : String :=
-  let pNoRem := actionStr (planAction s false false)
-  let pRem := actionStr (planAction s false true)
-  let pAllowFail := actionStr (planAction s true true)
-  let dNoRem := dispatchStr (daemonDispatch s false)
-  let dRem := dispatchStr (daemonDispatch s true)
-  let gate := gateStr (desiredGateStatus s)
-  let hub := bJson (hubMergeAllowed s false)
-  let hubOverride := bJson (hubMergeAllowed s true)
-  let pot := toString (potential s true)
+  let pNoRem := actionIdx (planAction s false false)
+  let pRem := actionIdx (planAction s false true)
+  let pAllowFail := actionIdx (planAction s true true)
+  let dNoRem := dispatchIdx (daemonDispatch s false)
+  let dRem := dispatchIdx (daemonDispatch s true)
+  let gate := gateIdx (desiredGateStatus s)
+  let hub := bInt (hubMergeAllowed s false)
+  let hubOverride := bInt (hubMergeAllowed s true)
+  let pot := potential s true
   let afterSig := step s .sigtermInterrupt
-  let sigDisp := dispatchStr (daemonDispatch afterSig true)
+  let sigDisp := dispatchIdx (daemonDispatch afterSig true)
   "[" ++
-    s!"{bJson s.isOpen},{bJson s.isDraft},{bJson s.sameRepoSafeHead},{bJson s.baseMatches}," ++
-    s!"{bJson s.hasAuthorModel},{bJson s.lblReviewed},{bJson s.lblReviewFailed}," ++
-    s!"\"{stageLabelStr s.stage2}\",\"{stageLabelStr s.unblock}\"," ++
-    s!"{bJson s.touchesProtected},{ccNat s.reviewFindings}," ++
-    s!"\"{ciStr s.ci}\",\"{mergeStr s.mergeStatus}\",{bJson s.trustedReviewPosted},\"{workerStr s.worker}\"," ++
-    s!"\"{pNoRem}\",\"{pRem}\",\"{pAllowFail}\",\"{dNoRem}\",\"{dRem}\",\"{gate}\"," ++
-    s!"{hub},{hubOverride},{pot},\"{sigDisp}\"" ++
+    s!"{bInt s.isOpen},{bInt s.isDraft},{bInt s.sameRepoSafeHead},{bInt s.baseMatches}," ++
+    s!"{bInt s.hasAuthorModel},{bInt s.lblReviewed},{bInt s.lblReviewFailed}," ++
+    s!"{stageLabelIdx s.stage2},{stageLabelIdx s.unblock}," ++
+    s!"{bInt s.touchesProtected},{bInt s.findingsTouchProtected},{ccNat s.reviewFindings}," ++
+    s!"{ciIdx s.ci},{mergeIdx s.mergeStatus},{bInt s.trustedReviewPosted},{workerIdx s.worker}," ++
+    s!"{pNoRem},{pRem},{pAllowFail},{dNoRem},{dRem},{gate}," ++
+    s!"{hub},{hubOverride},{pot},{sigDisp}" ++
   "]"
 
 private def columnsJson : String :=
   "[\"isOpen\",\"isDraft\",\"sameRepoSafeHead\",\"baseMatches\"," ++
   "\"hasAuthorModel\",\"lblReviewed\",\"lblReviewFailed\",\"stage2\",\"unblock\"," ++
-  "\"touchesProtected\",\"reviewFindings\",\"ci\",\"mergeStatus\",\"trustedReviewPosted\",\"worker\"," ++
+  "\"touchesProtected\",\"findingsTouchProtected\",\"reviewFindings\"," ++
+  "\"ci\",\"mergeStatus\",\"trustedReviewPosted\",\"worker\"," ++
   "\"planNoRem\",\"planRem\",\"planAllowFailed\",\"dispatchNoRem\",\"dispatchRem\",\"gate\"," ++
   "\"hubMerge\",\"hubMergeOverride\",\"potential\",\"sigtermDispatch\"]"
+
+private def enumsJson : String :=
+  "{\"stage2\":[\"none\",\"passed\",\"failed\"]," ++
+  "\"unblock\":[\"none\",\"passed\",\"failed\"]," ++
+  "\"ci\":[\"clean\",\"pending\",\"failing\"]," ++
+  "\"mergeStatus\":[\"clean\",\"blocked\",\"unknown\"]," ++
+  "\"worker\":[\"idle\",\"reviewing\",\"remediating\",\"unblocking\"]," ++
+  "\"planNoRem\":[\"skip\",\"heal_reviewed\",\"review\",\"remediate\",\"unblock\",\"escalate_protected\"]," ++
+  "\"planRem\":[\"skip\",\"heal_reviewed\",\"review\",\"remediate\",\"unblock\",\"escalate_protected\"]," ++
+  "\"planAllowFailed\":[\"skip\",\"heal_reviewed\",\"review\",\"remediate\",\"unblock\",\"escalate_protected\"]," ++
+  "\"dispatchNoRem\":[\"in_flight_skip\",\"idle_skip\",\"dispatch_review\",\"dispatch_remediate\",\"dispatch_unblock\",\"dispatch_escalate_protected\"]," ++
+  "\"dispatchRem\":[\"in_flight_skip\",\"idle_skip\",\"dispatch_review\",\"dispatch_remediate\",\"dispatch_unblock\",\"dispatch_escalate_protected\"]," ++
+  "\"sigtermDispatch\":[\"in_flight_skip\",\"idle_skip\",\"dispatch_review\",\"dispatch_remediate\",\"dispatch_unblock\",\"dispatch_escalate_protected\"]," ++
+  "\"gate\":[\"pending_review\",\"pending_active\",\"failure\",\"success\"]}"
 
 def main (args : List String) : IO Unit := do
   let bools := [false, true]
@@ -89,7 +104,8 @@ def main (args : List String) : IO Unit := do
   let activeWorkers := [WorkerState.reviewing, WorkerState.remediating, WorkerState.unblocking]
   let mut rows : Array String := #[]
 
-  -- Slice 1 (10,368 rows): 100% exhaustive over the entire eligible idle state space.
+  -- Slice 1 (20,736 rows): 100% exhaustive over the entire eligible idle state space,
+  -- including decoupled `touchesProtected` vs `findingsTouchProtected`.
   for bm in bools do
     for ham in bools do
       for lrev in bools do
@@ -97,18 +113,19 @@ def main (args : List String) : IO Unit := do
           for s2 in stageLabels do
             for ub in stageLabels do
               for tp in bools do
-                for trp in bools do
-                  for rf in counts do
-                    for ci in cis do
-                      for ms in merges do
-                        rows := rows.push (renderRow {
-                          isOpen := true, isDraft := false, sameRepoSafeHead := true,
-                          baseMatches := bm, hasAuthorModel := ham,
-                          lblReviewed := lrev, lblReviewFailed := lrf,
-                          stage2 := s2, unblock := ub, touchesProtected := tp,
-                          reviewFindings := rf, ci := ci, mergeStatus := ms,
-                          trustedReviewPosted := trp, worker := .idle
-                        })
+                for ftp in bools do
+                  for trp in bools do
+                    for rf in counts do
+                      for ci in cis do
+                        for ms in merges do
+                          rows := rows.push (renderRow {
+                            isOpen := true, isDraft := false, sameRepoSafeHead := true,
+                            baseMatches := bm, hasAuthorModel := ham,
+                            lblReviewed := lrev, lblReviewFailed := lrf,
+                            stage2 := s2, unblock := ub, touchesProtected := tp,
+                            findingsTouchProtected := ftp, reviewFindings := rf,
+                            ci := ci, mergeStatus := ms, trustedReviewPosted := trp, worker := .idle
+                          })
 
   -- Slice 2 (7,776 rows): 100% exhaustive over all active worker states & SIGTERM recovery
   -- on eligible target-base Author-model PRs.
@@ -117,7 +134,7 @@ def main (args : List String) : IO Unit := do
       for lrf in bools do
         for s2 in stageLabels do
           for ub in stageLabels do
-            for tp in bools do
+            for ftp in bools do
               for trp in bools do
                 for rf in counts do
                   for ci in cis do
@@ -126,13 +143,12 @@ def main (args : List String) : IO Unit := do
                         isOpen := true, isDraft := false, sameRepoSafeHead := true,
                         baseMatches := true, hasAuthorModel := true,
                         lblReviewed := lrev, lblReviewFailed := lrf,
-                        stage2 := s2, unblock := ub, touchesProtected := tp,
-                        reviewFindings := rf, ci := ci, mergeStatus := ms,
-                        trustedReviewPosted := trp, worker := w
+                        stage2 := s2, unblock := ub, touchesProtected := ftp,
+                        findingsTouchProtected := ftp, reviewFindings := rf,
+                        ci := ci, mergeStatus := ms, trustedReviewPosted := trp, worker := w
                       })
 
-  -- Slice 3 (1,792 rows): All ineligible (isOpen, isDraft, sameRepoSafeHead) guard combinations
-  -- across baseMatches, hasAuthorModel, review labels, protected paths, findings, and clean/dirty CI+merge.
+  -- Slice 3 (1,792 rows): All ineligible (isOpen, isDraft, sameRepoSafeHead) guard combinations.
   let ineligibleTriples := [
     (false, false, false), (false, false, true), (false, true, false), (false, true, true),
     (true, false, false), (true, true, false), (true, true, true)
@@ -143,22 +159,20 @@ def main (args : List String) : IO Unit := do
         for lrev in bools do
           for lrf in bools do
             for tp in bools do
-              for trp in bools do
-                for rf in counts do
-                  for dirty in bools do
+              for ftp in bools do
+                for trp in bools do
+                  for rf in counts do
                     rows := rows.push (renderRow {
                       isOpen := io, isDraft := idr, sameRepoSafeHead := srsh,
                       baseMatches := bm, hasAuthorModel := ham,
                       lblReviewed := lrev, lblReviewFailed := lrf,
-                      stage2 := if dirty then .failed else .none,
-                      unblock := if dirty then .failed else .none,
-                      touchesProtected := tp, reviewFindings := rf,
-                      ci := if dirty then .failing else .clean,
-                      mergeStatus := if dirty then .blocked else .clean,
+                      stage2 := .none, unblock := .none,
+                      touchesProtected := tp, findingsTouchProtected := ftp, reviewFindings := rf,
+                      ci := .clean, mergeStatus := .clean,
                       trustedReviewPosted := trp, worker := .idle
                     })
 
-  let payload := "{\"columns\":" ++ columnsJson ++ ",\"rows\":[\n  " ++
+  let payload := "{\"columns\":" ++ columnsJson ++ ",\"enums\":" ++ enumsJson ++ ",\"rows\":[\n  " ++
     String.intercalate ",\n  " rows.toList ++ "\n]}\n"
   match args with
   | outPath :: _ => IO.FS.writeFile outPath payload

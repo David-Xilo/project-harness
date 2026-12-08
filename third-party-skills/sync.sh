@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Keep the third-party skills in each agent harness's skill folder equal to the commits pinned
 # in sources.tsv.
-# Usage: sync.sh [--force] [--to <harness|folder>]... --check | --install | --diff [skill] | --accept [skill[@sha]...]
+# Usage: sync.sh [--force] [--to <harness|folder>]... --check | --install | --prune | --diff [skill] | --accept [skill[@sha]...]
 # Without --to: $SKILLS_DEST when set, else every harness found on this machine.
 set -euo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
@@ -17,7 +17,7 @@ reviewed_file="$cache/.last-diff.tsv"
 export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -oBatchMode=yes"
 
 usage() {
-  echo "usage: sync.sh [--force] [--to <harness|folder>]... --check | --install | --diff [skill] | --accept [skill[@sha]...]" >&2
+  echo "usage: sync.sh [--force] [--to <harness|folder>]... --check | --install | --prune | --diff [skill] | --accept [skill[@sha]...]" >&2
   exit 2
 }
 
@@ -177,7 +177,7 @@ while [[ $# -gt 0 ]]; do
       to+=("$2")
       shift 2
       ;;
-    --check | --install | --diff | --accept)
+    --check | --install | --prune | --diff | --accept)
       break
       ;;
     *)
@@ -194,9 +194,40 @@ done < <(skill_dests "${to[@]}")
 
 mode="${1:-}"
 [[ -n "$mode" ]] && shift
-case "$mode" in --check | --install | --diff | --accept) ;; *) usage ;; esac
+case "$mode" in --check | --install | --prune | --diff | --accept) ;; *) usage ;; esac
+
+listed=" "
+while IFS=$'\t' read -r name url path commit; do
+  validate_row "$name" "$url" "$path" "$commit" || exit 1
+  listed+="$name "
+done < <(grep -v -e '^#' -e '^$' "$list")
+
+prune_or_check_stale() {
+  local action="$1" dest entry base
+  for dest in "${dests[@]}"; do
+    [[ -d "$dest" ]] || continue
+    for entry in "$dest"/*; do
+      [[ -d "$entry" && ! -L "$entry" && -f "$entry/$marker" ]] || continue
+      base="$(basename "$entry")"
+      if [[ "$listed" != *" $base "* ]]; then
+        if [[ "$action" == "prune" ]]; then
+          rm -rf -- "$entry"
+          echo "pruned   $entry (removed from $list)"
+        else
+          echo "extra    $entry (installed by sync.sh, no longer in $list; run --prune)"
+          failed=1
+        fi
+      fi
+    done
+  done
+}
 
 failed=0
+if [[ "$mode" == "--prune" ]]; then
+  prune_or_check_stale prune
+  exit "$failed"
+fi
+
 fetched=" "
 while IFS=$'\t' read -r name url path commit; do
   validate_row "$name" "$url" "$path" "$commit" || exit 1
@@ -268,4 +299,7 @@ while IFS=$'\t' read -r name url path commit; do
       ;;
   esac
 done < <(grep -v -e '^#' -e '^$' "$list")
+if [[ "$mode" == "--check" ]]; then
+  prune_or_check_stale check
+fi
 exit "$failed"

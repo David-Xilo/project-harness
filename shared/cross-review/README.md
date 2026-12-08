@@ -3,7 +3,7 @@
 Read-only cross-model pull request review plus optional bounded Stage-2 author remediation
 and Stage-3 conflict/CI/base-branch unblocking in Python 3 (plus optional GitHub Actions)
 so every ready pull request gets one thorough review from the paired model family and bounded
-autonomous pickup before merging, backed by 27 machine-checked Lean 4 proofs and 19,936
+autonomous pickup before merging, backed by 29 machine-checked Lean 4 proofs and 30,304
 exported protocol conformance vectors.
 
 ## Lifecycle and bounded 3-stage state machine
@@ -32,25 +32,39 @@ exported protocol conformance vectors.
    `cross-remediation-failed`):** When `remediate: true` is enabled in `watch-repos.json`,
    [watch.py](watch.py) discovers reviewed PRs with unresolved review findings and no Stage-2
    stop label (running at most `max_remediations`, default `1`, at a time):
-   - **Protected paths blocked:** Any PR touching protected governance, CI, hook,
-     build-manifest, check-script, or cross-review paths (`AGENTS.md`, `CLAUDE.md`,
-     `.github/`, `.githooks/`, `Makefile`, `Cargo.toml`, `package.json`, `pyproject.toml`,
-     `go.mod`, `check.sh`, `scripts/check*`, `shared/cross-review/`) NEVER invokes an LLM
-     agent, runs checks, or pushes — `watch.py` posts one concise escalation comment and
-     applies `cross-remediation-failed` (or `cross-unblock-failed` in Stage 3) for the operator.
-   - **Safe single-pass pickup:** For non-protected PRs, `crossreview.py` waits while trusted
-     CI/CodeQL checks are pending or GitHub mergeability is `UNKNOWN`, then prepares an
-     isolated checkout with a detached git dir (seeded read-only from `local_roots` when
-     present, including offline `.lake/packages` and `.lake/build` caches). When review
-     findings coincide with merge conflicts, required behind-base drift, or failing trusted
-     CI/CodeQL checks, Stage 2 folds them into one pass: merges `origin/<base>` with
-     `git merge --no-commit --no-ff`, runs one fresh `Author-model` session following
-     [/desk:address-review](../../desk/skills/address-review/SKILL.md) with GitHub tokens
-     stripped and push/network tools denied, verifies zero conflict markers, zero escaping
-     symlinks, and zero protected-path modifications relative to base, runs the trusted check
-     script, commits (`-c commit.gpgsign=false`), fast-forward pushes (never `--force`), posts
-     inline replies, resolves every addressed thread (acknowledging off-diff findings),
-     applies `cross-remediated`, and flips `cross-review/threads` to `success`.
+   - **Protected paths blocked:** Stage 2 NEVER invokes an LLM agent (posting one
+     escalation comment and applying `cross-remediation-failed` for the operator) whenever a
+     PR diff modifies any executable/CI/hook/build-manifest/check-script/cross-review
+     protected path (`.github/`, `.githooks/`, `Makefile`, `Cargo.toml`, `package.json`,
+     `pyproject.toml`, `go.mod`, `check.sh`, `scripts/check*`, `shared/cross-review/`,
+     `third-party-skills/sources.tsv`) OR whenever any unresolved review thread, off-diff
+     finding, CodeQL alert, or merge conflict targets any protected path (including
+     `AGENTS.md` / `CLAUDE.md`), failing closed on empty-path findings or unannotated CodeQL
+     checks. Only in Stage 2, when a PR's protected diff is limited to pure governance docs
+     (`AGENTS.md` / `CLAUDE.md`) and every unresolved finding and conflict targets
+     non-protected files, may automation fix the non-protected items — while still refusing
+     any edit to protected paths, verifying operator-configured check scripts match
+     `base_oid`, and keeping `hub-merge-gate.sh` manual-merge on the PR. Stage 3 escalates
+     ANY protected PR diff (including `AGENTS.md` / `CLAUDE.md`) or protected CI/CodeQL
+     finding directly with `cross-unblock-failed`.
+   - **Safe single-pass pickup:** When no executable protected path or protected finding blocks
+     Stage 2 and a trusted check command resolves (from operator `check_command` verified against
+     `base_oid`, or an unchanged base-branch `scripts/check.sh`, `check.sh`, `tools/check.sh`, or
+     `package.json` `check` script — failing fast before calling an LLM when none resolves),
+     `crossreview.py` waits while trusted CI/CodeQL checks are pending or GitHub mergeability is
+     `UNKNOWN`, then prepares an isolated checkout with a detached git dir (seeded read-only
+     from `local_roots` when present, including symlink-stripped offline `.lake` and
+     `node_modules` caches plus `merge-base..HEAD` `pr.diff` for deleted-line context). When
+     review findings coincide with merge conflicts or required behind-base drift, Stage 2 merges
+     `origin/<base>` with `git merge --no-commit --no-ff` (escalating binary, delete/modify,
+     or protected-path conflicts directly without calling an LLM), runs one fresh `Author-model`
+     session following [/desk:address-review](../../desk/skills/address-review/SKILL.md) with
+     GitHub tokens stripped and push/network tools denied, performs a full-tree symlink check
+     (exempting only untracked vetted `.venv/bin/python*` interpreter symlinks), conflict-marker
+     check, and protected-edit check, deterministically runs the trusted check command, commits
+     (`-c commit.gpgsign=false`), fast-forward pushes (never `--force`), posts inline replies,
+     resolves every addressed thread (acknowledging off-diff findings), applies
+     `cross-remediated`, and flips `cross-review/threads` to `success`.
    - **Manual resolution fallback:** Authors or operators can always fix findings manually
      and run:
      ```sh
@@ -170,15 +184,16 @@ grants write permission to post reviews, and runs `crossreview.py verify-review`
   threads, `cross-review-failed` / `cross-remediation-failed` / `cross-unblock-failed`,
   merge conflicts / required behind-base / `UNKNOWN` mergeability, or failing/pending
   external CI/CodeQL checks in `statusCheckRollup`.
-- **Machine-checked Lean 4 proofs ([lean/](lean/CrossReviewSpec/Proofs.lean)):** 27 theorems
+- **Machine-checked Lean 4 proofs ([lean/](lean/CrossReviewSpec/Proofs.lean)):** 29 theorems
   proving quotient bisimulation over unbounded `Nat` thread/finding counts and raw CI/merge
   flags, stop-label absorption, Stage-2 failure blocking Stage 3, pending-CI/`UNKNOWN`-merge
-  waiting, protected-path non-remediation and non-unblocking, in-flight mutual exclusion,
-  `SIGTERM` non-poisoning and exact dispatch recovery, `potential <= 3` bounded 3-stage
-  termination, post-remediation single-pass conflict unblock liveness, zero-finding /
-  post-remediation / post-unblock green liveness, merge-gate safety, resolution liveness,
-  and hub-merge soundness. [ExportVectors.lean](lean/ExportVectors.lean) exports **19,936**
-  differential conformance vectors (100% of the eligible idle state space, 100% of active
-  worker states, and all ineligible guard boundaries), verified state-by-state against
-  `crossreview.py`, `watch.py`, and `shared/hub-merge-gate.sh` in
+  waiting, protected-finding non-remediation and non-unblocking alongside protected-diff
+  hub-merge blocking, in-flight mutual exclusion, `SIGTERM` non-poisoning and exact dispatch
+  recovery, `potential <= 3` bounded 3-stage termination, post-remediation single-pass
+  conflict unblock liveness, zero-finding / post-remediation / post-unblock green liveness,
+  merge-gate safety, resolution liveness, and hub-merge soundness.
+  [ExportVectors.lean](lean/ExportVectors.lean) exports **30,304** differential conformance
+  vectors (100% of the eligible idle state space, 100% of active worker states, and all
+  ineligible guard boundaries), verified state-by-state against `crossreview.py`, `watch.py`,
+  and `shared/hub-merge-gate.sh` in
   `tests/test_formal_conformance.py`.
