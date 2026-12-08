@@ -91,7 +91,7 @@ projects.
 |---|---|
 | Skills stay model- and harness-agnostic (no vendor model or tool names outside the adapter layer) | `shared/harness-lint.sh` (via `./scripts/check.sh`) |
 | Valid portable frontmatter, manual-only disclosure, description budgets, offline links, and doc parity | `scripts/validate_repo.py` (via `./scripts/check.sh`) |
-| Shell syntax, portability (`mawk`/`gawk`/macOS Bash 3.2), symlink refusal, formula safety, and hub-merge gate invariants | `tests/test_scripts.py` + `shellcheck` (via `./scripts/check.sh` and `.github/workflows/ci.yml`) |
+| Shell syntax, portability (`mawk`/`gawk`), symlink refusal, formula safety, and hub-merge gate invariants | `tests/test_scripts.py` + `shellcheck` (via `./scripts/check.sh` and `.github/workflows/ci.yml`) |
 | Valid Claude Code plugin/marketplace manifests | `claude plugin validate` (when `claude` is installed) + `scripts/validate_repo.py` |
 | No committed secrets or credentials | `gitleaks` (via `./scripts/check.sh` and CI) |
 | Behavioral trigger routing and coding-skill effectiveness | `evals/run.py` (run manually or before releases) |
