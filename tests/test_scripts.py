@@ -1496,7 +1496,7 @@ class TestEvalHarnessOffline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             r = run(["python3", str(ROOT / "evals/run.py"), "triggers", "--harness", "mock", "--out-dir", td])
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("Exact match: 45/45 (100.0%)", r.stdout)
+            self.assertIn("Exact match: 46/46 (100.0%)", r.stdout)
             self.assertIn("Manual-only false-autoload rate: 0/6 (0.0%)", r.stdout)
 
     def test_task_oracles_accept_valid_solutions(self) -> None:

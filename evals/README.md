@@ -13,7 +13,7 @@ adapter in `adapters.py` and a `triggers` run before it counts as supported.
    python3 evals/run.py verify-fixtures
    python3 evals/run.py redteam
    ```
-2. **Trigger-routing matrix (`triggers.jsonl`, 45 cases across all skills + traps + collisions):**
+2. **Trigger-routing matrix (`triggers.jsonl`, 46 cases across all skills + traps + collisions):**
    ```sh
    python3 evals/run.py triggers --harness claude
    python3 evals/run.py triggers --harness agy
