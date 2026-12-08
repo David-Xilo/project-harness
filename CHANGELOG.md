@@ -46,6 +46,10 @@ added as a reusable setup package.
   claude.ai project thread the operator's `/kickoff` arrives as a message, and the agent
   could not load a manual-only skill. Their descriptions still say they run only when asked
   for by name.
+- `.claude/skills/` now links every desk and account skill, so a cloud thread in a project
+  that includes this repository loads all of them under bare names. Manual-only skills
+  still cannot run in a project thread. `scripts/validate_repo.py` fails when a desk or
+  account skill has no link.
 - Cloud sessions and claude.ai project threads now get the skills that need only the
   conversation: `.claude/skills/` links `sharpen`, `unslop`, `principles` and `handoff` to
   their folders and holds pinned copies of `grill-me`, `grilling` and

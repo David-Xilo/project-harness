@@ -8,7 +8,7 @@ Validates:
   4. desk:<name> cross-references against actual desk skills and agents.
   5. Documentation parity: README.md, desk/skills/rigor/references/help.md, account-skills/README.md.
   6. third-party-skills/sources.tsv schema (4 columns, kebab name, safe path, 40-hex SHA, unique names).
-  7. .claude/skills holds only links to desk/account skill folders and third-party copies at their pins.
+  7. .claude/skills links every desk/account skill and holds only those links and third-party copies at their pins.
 """
 from __future__ import annotations
 
@@ -372,10 +372,15 @@ def check_repo_skills() -> None:
 
     Each entry is a symlink to a desk or account skill folder of the same name (or to a
     LICENSE file), a LICENSE file, or a third-party copy that sync.sh installed at the
-    commit third-party-skills/sources.tsv pins.
+    commit third-party-skills/sources.tsv pins. Every desk and account skill has its link.
     """
     if not os.path.isdir(REPO_SKILLS):
         return
+    for skill_md in sorted(glob.glob("desk/skills/*/SKILL.md") + glob.glob("account-skills/*/SKILL.md")):
+        folder = os.path.dirname(skill_md)
+        name = os.path.basename(folder)
+        if not os.path.islink(f"{REPO_SKILLS}/{name}"):
+            fail(f"{folder}: cloud sessions miss it; run `ln -s ../../{folder} {REPO_SKILLS}/{name}`")
     pins: dict[str, str] = {}
     with open("third-party-skills/sources.tsv", encoding="utf-8") as f:
         lines = f.read().splitlines()

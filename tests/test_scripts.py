@@ -1163,6 +1163,15 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
                 os.chdir(td)
                 self.assertEqual(errors(), [])
 
+                # A desk skill with no link
+                (td / "desk/skills/how").mkdir()
+                (td / "desk/skills/how/SKILL.md").write_text("---\nname: how\n---\n", encoding="utf-8")
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn("desk/skills/how: cloud sessions miss it; run `ln -s ../../desk/skills/how .claude/skills/how`", errs[0])
+                (skills / "how").symlink_to("../../desk/skills/how")
+                self.assertEqual(errors(), [])
+
                 # A third-party copy left behind after its pin moved
                 (td / "third-party-skills/sources.tsv").write_text(
                     f"grilling\thttps://example.com/s\tskills/grilling\t{'b' * 40}\n", encoding="utf-8"

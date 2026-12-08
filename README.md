@@ -129,17 +129,26 @@ maps those roles to each harness in one place.
   harness has.
 - Cloud sessions and claude.ai project threads see none of the skills installed on your
   machine. They load the skills saved to your claude.ai account and the skills committed
-  under each checked-out repository's `.claude/skills/`. This repository commits there,
-  under bare names, the skills that need only the conversation and the checkout:
-  `grill-me` with the `grilling` skill it hands off to, `writing-for-agents`, `sharpen`,
-  `unslop`, `principles` and `handoff`. The desk and account ones are symlinks to their
-  folders here; the third-party ones are copies that `sync.sh --to ../.claude/skills
-  --install` writes at their pins. `scripts/validate_repo.py` fails when a copy falls
-  behind its pin or a link points anywhere else. To add a skill, link it from the
-  repository root with `ln -s ../../desk/skills/<name> .claude/skills/<name>`. Leave out
-  manual-only skills, which a project thread cannot load, and skills that read a project's
-  plan or local files (`kickoff`, `decisions`, `refactor`, `analyze-workflow`). In a local
-  session started in this checkout, the linked desk skills show beside their `desk:` names.
+  under each checked-out repository's `.claude/skills/`. This repository commits every
+  desk and account skill there as a symlink to its folder, under its bare name (`/how`,
+  not `/desk:how`), plus the third-party skills as copies that `sync.sh --to
+  ../.claude/skills --install` writes at their pins. `scripts/validate_repo.py` fails when
+  a desk or account skill has no link, a link points anywhere else, or a copy falls behind
+  its pin; it prints the `ln -s` line to run. What a cloud thread can use:
+  - Skills Claude loads on its own, or when you name them, work in any thread of a
+    project that includes this repository.
+  - Manual-only skills (`disable-model-invocation`, such as `/why`, `/swarm` or
+    `/grill-me`) do not: a project thread receives your `/name` as a message, and Claude
+    may not load a manual-only skill itself. They run where `/name` reaches Claude Code
+    directly: on your machine, or in a cloud session outside a project. `/grill-me` still
+    works in a thread through `grilling`.
+  - Skills that read a project's files reach only the repositories in that project, and
+    nothing on your machine: `/kickoff` and `/refactor` run on this repository but not on
+    a project that lives only on your machine, `/decisions` finds no `.operator/` scripts
+    (they are gitignored), and `/analyze-workflow` sees only the thread's own transcript.
+
+  In a local session started in this checkout, each desk skill shows twice, as `/how` and
+  `/desk:how`.
 - What was checked: `claude plugin validate` passes on the marketplace and `desk`, Gemini
   CLI (`0.70.0`) discovers both copied and symlinked skills (`gemini skills list --all`),
   and Codex lists every skill `install.sh` copies (`codex debug prompt-input`). Antigravity
