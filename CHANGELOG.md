@@ -30,6 +30,15 @@ added as a reusable setup package.
   review at each model switch and quarterly) and what stays out (anything that runs on
   its own). `plan.md` lists the steps that follow, starting with moving cross-review to
   its own repository.
+- Cross-review moved to its own private repository, `David-Xilo/cross-review`, with its
+  daemon, Lean spec, setup, branch-protection script and tests; `scripts/crossreview.py`
+  and the parity, setup-render and Lean steps in `scripts/check.sh` and CI are gone.
+  `bootstrap-project.sh` runs `$CROSS_REVIEW_HOME/setup.sh <repo> --base <branch>` (default:
+  the `cross-review` folder beside the harness checkout) when it exists and otherwise says
+  it skipped cross-review; its reviewer, runner, prompt, label and `--verify-github`
+  options now belong to the service's `setup.sh`. The rules and skills name
+  `cross-review-resolve <PR>`, with an `Off-diff-ack: <summary>` PR comment as the
+  fallback.
 - `install.sh`, `third-party-skills/sync.sh` and the evals support only Claude Code and
   Antigravity. `shared/harnesses.sh` drops `codex`, `gemini` (Gemini CLI) and `agents`
   (`~/.agents/skills`) and now lists each harness on one line; `--to <folder>` still

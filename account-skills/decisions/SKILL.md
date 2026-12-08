@@ -49,7 +49,7 @@ module that cannot be read (an empty submodule folder) gets one line.
    and unresolved review thread counts when `gh` is available). Keep PRs waiting on the
    operator or author: ready PRs to review or merge (`cross-reviewed` with zero unresolved
    threads), or PRs blocked on `cross-review-failed` or unresolved review threads. When
-   `cross-review-status` (or `shared/cross-review/watch.py --status --json`) is available,
+   `cross-review-status` (installed by the `David-Xilo/cross-review` service) is available,
    run it once to read daemon health, active `in_flight` reviews (phase and elapsed time),
    and queued, blocked, or ready PRs across watched repositories. On repositories watched
    by `watch.py`, treat unreviewed ready PRs as in-flight automation (`review pending`,

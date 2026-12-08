@@ -24,8 +24,9 @@ an isolated worktree.
 Never modify protected governance, CI, hook, harness-config, build-manifest, check-script, or
 cross-review files (`AGENTS.md`, `CLAUDE.md`, `.github/`, `.githooks/`, harness configuration
 directories, `Makefile`, `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, check
-scripts, or `shared/cross-review/`). If resolving a finding, conflict, or CI failure requires
-editing a protected path, do not edit it — escalate to the operator instead.
+scripts, or the cross-review service's files such as `crossreview.py`). If resolving a
+finding, conflict, or CI failure requires editing a protected path, do not edit it — escalate
+to the operator instead.
 
 In automated runs, never run `gh`, `git push`, `git commit`, `git merge`, `curl`, `wget`, or
 branch-merge commands; leave verified edits and resolved conflict files clean in the working tree

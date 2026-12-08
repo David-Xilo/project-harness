@@ -15,7 +15,7 @@ prompts for the agent, of three kinds, plus the scripts those skills run:
 It is built for the operator's own projects and supports the harnesses they work in,
 Claude Code and Antigravity. It is public and anyone may use it, but nothing is added only
 for other users. Anything that runs on its own, keeps state or is deployed belongs in its
-own repository; cross-review is moving out ([plan.md](plan.md)). The full objective, and
+own repository; cross-review lives in `David-Xilo/cross-review`. The full objective, and
 the rules for when a skill stays or goes, are in [AGENTS.md](AGENTS.md#objective).
 
 `desk` is a Claude Code plugin; the same skills, and the account skills beside them, also
@@ -160,18 +160,17 @@ maps those roles to each harness in one place.
 - [shared/harness-lint.sh](shared/harness-lint.sh): enforces model- and harness-agnostic
   skills (no vendor model or tool names outside the adapter layer, no `$ARGUMENTS`, valid
   portable frontmatter, and manual-only disclosure in descriptions).
-- [shared/cross-review/](shared/cross-review/): cross-model pull request reviews (Claude ↔
-  Gemini, one round per ready PR, read-only sandboxed execution, diff-line inline comments,
-  stop labels preventing push loops, and safe thread resolution) — either as a deployable
-  zero-repo-footprint watcher ([watch.py](shared/cross-review/watch.py) with systemd and
-  Docker deploy templates) or as a per-repo GitHub Actions workflow (`setup.sh <repo>`).
+- Cross-model pull request reviews (Claude ↔ Gemini, one round per ready PR) run from the
+  separate `David-Xilo/cross-review` service, which installs `cross-review-resolve` and
+  `cross-review-status`. This repository keeps the `/desk:cross-review` and
+  `/desk:address-review` skills the service runs.
 - [shared/bootstrap-project.sh](shared/bootstrap-project.sh) and
   [shared/project-bootstrap.example.sh](shared/project-bootstrap.example.sh): general
   per-project installer/checker (`--local-only` installs into gitignored `.harness/` via
   `.git/info/exclude` with zero tracked files, alongside gitignored `.operator/` and
-  `.scratch/`; default mode installs guard scripts and GitHub Actions workflow). Copy the
-  example into the gitignored `local/` directory to keep machine-local per-project scripts
-  out of git.
+  `.scratch/`; default mode installs guard scripts and runs the cross-review service's
+  `setup.sh` when its checkout is present). Copy the example into the gitignored `local/`
+  directory to keep machine-local per-project scripts out of git.
 - [scripts/check.sh](scripts/check.sh) and [evals/](evals/): the repository's zero-network
   verification gate (syntax, lint, structural validator, 14 unit/adversarial tests,
   deterministic security red-team, plugin manifest validation, and `gitleaks`), plus the
