@@ -5,28 +5,37 @@
 #   harness_present <name>   true when the harness has a home on this machine
 #   skill_dests <name|dir>.. the folders to install into, one per line
 
-harness_names() { echo "claude antigravity codex gemini agents"; }
+# One line per harness: its name, then its skill folder. The folder that holds the skill
+# folder is the harness's home. Adding a harness is one line here plus an eval run.
+harness_table() {
+  printf '%s\t%s\n' \
+    claude "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" \
+    antigravity "$HOME/.gemini/config/skills"
+}
+
+harness_names() {
+  local name names=""
+  while IFS=$'\t' read -r name _; do
+    names="${names:+$names }$name"
+  done < <(harness_table)
+  echo "$names"
+}
 
 harness_dir() {
-  case "$1" in
-    claude) echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" ;;
-    antigravity) echo "$HOME/.gemini/config/skills" ;;
-    codex) echo "${CODEX_HOME:-$HOME/.codex}/skills" ;;
-    gemini) echo "$HOME/.gemini/skills" ;;
-    # Codex and Gemini CLI also read this one, so name it in place of theirs, never beside them.
-    agents) echo "$HOME/.agents/skills" ;;
-    *) return 1 ;;
-  esac
+  local name dir
+  while IFS=$'\t' read -r name dir; do
+    if [[ "$name" == "$1" ]]; then
+      echo "$dir"
+      return 0
+    fi
+  done < <(harness_table)
+  return 1
 }
 
 harness_present() {
-  case "$1" in
-    claude) [[ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ]] ;;
-    antigravity) [[ -d "$HOME/.gemini/config" ]] ;;
-    codex) [[ -d "${CODEX_HOME:-$HOME/.codex}" ]] ;;
-    gemini) [[ -f "$HOME/.gemini/settings.json" || -d "$HOME/.gemini/skills" ]] ;;
-    *) return 1 ;;
-  esac
+  local dir
+  dir="$(harness_dir "$1")" || return 1
+  [[ -d "$(dirname "$dir")" ]]
 }
 
 # With no argument: $SKILLS_DEST when set, else every harness present on this machine.

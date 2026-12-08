@@ -1,4 +1,4 @@
-"""Pluggable CLI adapters for running evals across any coding-agent harness."""
+"""CLI adapters for running evals on each supported coding-agent harness, plus an offline mock."""
 from __future__ import annotations
 
 import dataclasses
@@ -9,6 +9,9 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+
+# Claude Code, Antigravity, and the offline mock. A harness added here needs a build_command branch.
+HARNESSES = ("claude", "agy", "mock")
 
 
 @dataclasses.dataclass
@@ -84,15 +87,6 @@ def build_command(
         if allow_writes:
             cmd += ["--permission-mode", "bypassPermissions"]
         return cmd
-    if harness == "gemini":
-        cmd = ["gemini", "-p", prompt, "-o", "stream-json"]
-        if model:
-            cmd += ["-m", model]
-        if allow_writes:
-            cmd += ["--approval-mode", "yolo"]
-        else:
-            cmd += ["--approval-mode", "plan"]
-        return cmd
     if harness == "agy":
         cmd = ["agy", "-p", prompt, "--output-format", "stream-json"]
         if model:
@@ -102,12 +96,7 @@ def build_command(
         else:
             cmd += ["--mode", "plan"]
         return cmd
-    if harness == "codex":
-        cmd = ["codex", "exec", "--json", prompt]
-        if model:
-            cmd += ["-m", model]
-        return cmd
-    raise ValueError(f"unsupported harness: {harness!r} (expected: claude, gemini, agy, codex, mock)")
+    raise ValueError(f"unsupported harness: {harness!r} (expected: {', '.join(HARNESSES)})")
 
 
 def _run_mock(prompt: str) -> AdapterResult:

@@ -3,10 +3,9 @@
 # Usage: install.sh [--link] [--force] [--check] [--to <harness|folder>]... [account] [desk]
 #   account   the skills in account-skills/ (the default)
 #   desk      the skills in desk/skills/, for a harness that cannot load the plugin
-#   --to      a harness (claude, antigravity, codex, gemini, agents) or a folder; repeatable.
+#   --to      a harness named in shared/harnesses.sh, or a folder; repeatable.
 #             Without it: $SKILLS_DEST when set, else every harness found on this machine.
-#   --link    symlink each skill to this checkout instead of copying it (Codex gets a copy:
-#             it does not list a linked skill folder)
+#   --link    symlink each skill to this checkout instead of copying it
 #   --check   install nothing; exit 1 when an installed skill is missing or differs
 #   --force   replace a skill of the same name that this script did not install
 set -euo pipefail
@@ -16,7 +15,8 @@ root="$(cd "$(dirname "$0")" && pwd -P)"
 source "$root/shared/harnesses.sh"
 
 usage() {
-  sed -n '2,12s/^# \{0,1\}//p' "$0" >&2
+  sed -n '2,10s/^# \{0,1\}//p' "$0" >&2
+  echo "harnesses: $(harness_names)" >&2
   exit 2
 }
 
@@ -108,18 +108,13 @@ for set in "${sets[@]}"; do
       echo "skipped  $dest (Claude Code loads desk as a plugin: claude plugin install desk@project-harness)"
       continue
     fi
-    as_link="$link"
-    if ((link)) && [[ "$dest" == "$(harness_dir codex)" ]]; then
-      as_link=0
-      echo "note     $dest gets copies (Codex does not list a linked skill folder)"
-    fi
     for src in "$from"/*/; do
       src="${src%/}"
       [[ -f "$src/SKILL.md" ]] || continue
       if ((check)); then
         check_one "$src" "$dest/$(basename "$src")"
       else
-        install_one "$src" "$dest/$(basename "$src")" "$as_link"
+        install_one "$src" "$dest/$(basename "$src")" "$link"
       fi
     done
   done <<<"$dests"
