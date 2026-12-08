@@ -1128,6 +1128,102 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
 
+    def test_repo_skills_are_links_or_pinned_third_party_copies(self) -> None:
+        mod = self._load_validator()
+        orig_cwd = os.getcwd()
+        pin = "a" * 40
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            (td / "desk/skills/sharpen").mkdir(parents=True)
+            (td / "desk/skills/sharpen/SKILL.md").write_text("---\nname: sharpen\n---\n", encoding="utf-8")
+            (td / "desk/skills/LICENSE-pstack").write_text("MIT\n", encoding="utf-8")
+            (td / "account-skills/handoff").mkdir(parents=True)
+            (td / "account-skills/handoff/SKILL.md").write_text("---\nname: handoff\n---\n", encoding="utf-8")
+            (td / "third-party-skills").mkdir()
+            (td / "third-party-skills/sources.tsv").write_text(
+                f"# skill\trepository\tpath\tcommit\ngrilling\thttps://example.com/s\tskills/grilling\t{pin}\n",
+                encoding="utf-8",
+            )
+            skills = td / ".claude/skills"
+            skills.mkdir(parents=True)
+            (skills / "sharpen").symlink_to("../../desk/skills/sharpen")
+            (skills / "handoff").symlink_to("../../account-skills/handoff")
+            (skills / "LICENSE-pstack").symlink_to("../../desk/skills/LICENSE-pstack")
+            (skills / "LICENSE-upstream").write_text("MIT\n", encoding="utf-8")
+            (skills / "grilling").mkdir()
+            (skills / "grilling/SKILL.md").write_text("---\nname: grilling\n---\n", encoding="utf-8")
+            (skills / "grilling/.project-harness-third-party").write_text(pin + "\n", encoding="utf-8")
+
+            def errors() -> list[str]:
+                mod.errors.clear()
+                mod.check_repo_skills()
+                return list(mod.errors)
+
+            try:
+                os.chdir(td)
+                self.assertEqual(errors(), [])
+
+                # A third-party copy left behind after its pin moved
+                (td / "third-party-skills/sources.tsv").write_text(
+                    f"grilling\thttps://example.com/s\tskills/grilling\t{'b' * 40}\n", encoding="utf-8"
+                )
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn("aaaaaaa but sources.tsv pins bbbbbbb", errs[0])
+                (td / "third-party-skills/sources.tsv").write_text(
+                    f"grilling\thttps://example.com/s\tskills/grilling\t{pin}\n", encoding="utf-8"
+                )
+
+                # A hand-written skill folder, a link under another name, a dangling link, a stray file
+                (skills / "mine").mkdir()
+                (skills / "mine/SKILL.md").write_text("---\nname: mine\n---\n", encoding="utf-8")
+                (skills / "renamed").symlink_to("../../desk/skills/sharpen")
+                (skills / "gone").symlink_to("../../desk/skills/gone")
+                (skills / "notes.md").write_text("x\n", encoding="utf-8")
+                errs = "\n".join(errors())
+                self.assertIn(".claude/skills/mine: write the skill in desk/skills", errs)
+                self.assertIn(".claude/skills/renamed: must link to desk/skills/renamed", errs)
+                self.assertIn(".claude/skills/gone: broken symlink", errs)
+                self.assertIn(".claude/skills/notes.md: only skill folders and LICENSE files", errs)
+                for name in ("mine", "renamed", "gone", "notes.md"):
+                    p = skills / name
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                self.assertEqual(errors(), [])
+
+                # Links that resolve here but not in another clone, worktree or cloud checkout
+                (skills / "sharpen").unlink()
+                (skills / "sharpen").symlink_to(td / "desk/skills/sharpen")
+                (skills / "handoff").unlink()
+                (skills / "handoff").symlink_to(f"../../../{td.name}/account-skills/handoff")
+                (skills / "LICENSE-pstack").unlink()
+                (skills / "LICENSE-pstack").symlink_to(td / "desk/skills/LICENSE-pstack")
+                errs = "\n".join(errors())
+                for name in ("sharpen", "handoff", "LICENSE-pstack"):
+                    self.assertIn(f".claude/skills/{name}: use a relative link that stays inside", errs)
+                (skills / "sharpen").unlink()
+                (skills / "sharpen").symlink_to("../../desk/skills/sharpen")
+                (skills / "handoff").unlink()
+                (skills / "handoff").symlink_to("../../account-skills/handoff")
+                (skills / "LICENSE-pstack").unlink()
+                (skills / "LICENSE-pstack").symlink_to("../../desk/skills/LICENSE-pstack")
+                self.assertEqual(errors(), [])
+
+                # A third-party copy holding a symlink, then one missing its SKILL.md
+                (skills / "grilling/leak").symlink_to("/etc/passwd")
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn("third-party copies may not hold symlinks", errs[0])
+                (skills / "grilling/leak").unlink()
+                (skills / "grilling/SKILL.md").unlink()
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn("third-party copy has no SKILL.md", errs[0])
+            finally:
+                os.chdir(orig_cwd)
+
 
 class TestEnforceBranchProtection(unittest.TestCase):
     script = str(ROOT / "shared/cross-review/enforce-branch-protection.sh")

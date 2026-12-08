@@ -8,8 +8,11 @@ equal to those commits.
 
 | Skill | From | What it does |
 |---|---|---|
-| `grill-me` | [mattpocock/skills](https://github.com/mattpocock/skills) | Questions you about a plan or design, one question at a time. |
+| `grill-me` | [mattpocock/skills](https://github.com/mattpocock/skills) | Manual entry point that hands off to `grilling`. |
+| `grilling` | mattpocock/skills | Questions you about a plan or design in numbered rounds, each with a recommended answer. |
 | `writing-for-agents` | mattpocock/skills | Rules for writing skills and agent instruction files (`AGENTS.md`, `CLAUDE.md`). |
+
+`grill-me` holds one line, which loads `grilling`, so keep the two pinned together.
 
 ## Use
 
@@ -36,6 +39,16 @@ changed skill whose upstream tip matches what the last `--diff` showed (or pass
 folders that contain symlinks, and leaves existing folders it did not install alone unless
 `--force` is passed. Commit `sources.tsv` after an accept.
 
+Cloud sessions and project threads read the copies committed in the repository's
+`.claude/skills/` (see the [README](../README.md#harnesses)). That folder mirrors every
+row of `sources.tsv`, because `--install` copies every row. After an accept, refresh the
+copies and commit them with `sources.tsv`; `./scripts/check.sh` fails until you do:
+
+```sh
+cd third-party-skills
+./sync.sh --to ../.claude/skills --install
+```
+
 A skill is text an agent follows with your permissions. Read the diff before you accept it.
 
 ## Where the repositories come from
@@ -48,4 +61,6 @@ the script reads those. Without it, the script clones each repository once into
 
 Add one line to `sources.tsv`, tab-separated: the skill's name, the repository URL, the
 skill folder's path in that repository, and the full commit hash you reviewed. Then run
-`./sync.sh --install`.
+`./sync.sh --install` and `./sync.sh --to ../.claude/skills --install`, and commit the copy
+so cloud sessions get it too. Every row lands there, so pin only skills that work from the
+conversation and the checkout alone.
