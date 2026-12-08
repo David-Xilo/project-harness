@@ -22,17 +22,24 @@ guard scripts for coding agents.
   GitHub. A `cross-reviewed` label with zero trusted posted reviews fails
   `cross-review/threads` and [hub-merge-gate.sh](shared/hub-merge-gate.sh). When zero
   findings and zero unresolved threads remain, `cross-review/threads` turns `success`
-  immediately. When findings are posted, either optional Stage-2 auto-remediation in
-  [watch.py](shared/cross-review/watch.py) (running
-  [/desk:address-review](desk/skills/address-review/SKILL.md) once when no executable/CI/build/check
-  protected path is modified in the PR and no finding targets any protected path (including
-  `AGENTS.md` / `CLAUDE.md`), applying `cross-remediated` / `cross-remediation-failed` while
-  escalating executable protected diffs and protected-path findings directly to the operator) or a manual checkout fixes/answers each finding, runs
+  immediately. When findings or blockers remain, optional bounded automation in
+  [watch.py](shared/cross-review/watch.py) runs up to one Stage-2 review-remediation pass
+  ([/desk:address-review](desk/skills/address-review/SKILL.md), applying `cross-remediated`
+  / `cross-remediation-failed`) when no executable/CI/build/check protected path is modified
+  and no finding or conflict targets any protected path (including `AGENTS.md` / `CLAUDE.md`),
+  and up to one Stage-3 post-review unblock pass for merge conflicts, required behind-base
+  merges (`git merge`, never force-push), and failing trusted CI/CodeQL checks (applying
+  `cross-unblocked` / `cross-unblock-failed`) on non-protected PRs, while escalating
+  executable protected diffs, protected-path findings/conflicts, protected Stage-3 diffs,
+  and markerless binary or delete/modify conflicts directly to the operator without invoking
+  an LLM or pushing.
+  Alternatively, a manual checkout fixes/answers each finding, runs
   `cross-review-resolve <PR>` (or `python3 -I scripts/crossreview.py resolve-threads <PR>`,
   adding `--ack-off-diff "<summary>"` when off-diff findings were posted — or post a PR
   comment with `Off-diff-ack: <summary>` on its own line when no local script is installed),
   and stops for the operator to merge. Only the repository owner removes stop labels
-  (`cross-reviewed`, `cross-review-failed`, `cross-remediated`, `cross-remediation-failed`).
+  (`cross-reviewed`, `cross-review-failed`, `cross-remediated`, `cross-remediation-failed`,
+  `cross-unblocked`, `cross-unblock-failed`).
 - **Operator scripts:** Put multi-command, setup, or `sudo` steps for the operator in
   gitignored `.operator/YYYY-MM-DD-<slug>.sh` at the main checkout root (splitting root
   commands into `-sudo.sh`); commit reusable project tools in `scripts/` or `shared/`.

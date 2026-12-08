@@ -129,12 +129,12 @@ else
   [[ -n "$pr_number" ]] || usage
   command -v gh >/dev/null 2>&1 || { echo "error: gh is required without --pr-json" >&2; exit 2; }
   if [[ -n "$repo_dir" ]]; then
-    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
+    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,mergeable,mergeStateStatus,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(cd "$repo_dir" && gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   else
-    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
+    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,mergeable,mergeStateStatus,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
@@ -182,6 +182,8 @@ state="$(printf '%s' "$payload" | jq -r '.state // "OPEN"')"
 is_draft="$(printf '%s' "$payload" | jq -r 'if .isDraft == null then "true" else (.isDraft | tostring) end')"
 pr_base="$(printf '%s' "$payload" | jq -r '.baseRefName // ""')"
 head_oid="$(printf '%s' "$payload" | jq -r '.headRefOid // ""')"
+mergeable="$(printf '%s' "$payload" | jq -r '.mergeable // "" | ascii_upcase')"
+merge_state_status="$(printf '%s' "$payload" | jq -r '.mergeStateStatus // "" | ascii_upcase')"
 additions="$(printf '%s' "$payload" | jq -r '.additions // 0')"
 deletions="$(printf '%s' "$payload" | jq -r '.deletions // 0')"
 body="$(printf '%s' "$payload" | jq -r '.body // ""')"
@@ -191,6 +193,13 @@ body="$(printf '%s' "$payload" | jq -r '.body // ""')"
 [[ "$head_oid" =~ ^[0-9a-f]{40}$ ]] || reject "missing or invalid headRefOid: $head_oid"
 if [[ -n "$base_branch" && "$pr_base" != "$base_branch" ]]; then
   reject "base branch is '$pr_base', expected '$base_branch'"
+fi
+if [[ "$mergeable" == "CONFLICTING" || "$merge_state_status" == "DIRTY" ]]; then
+  reject "PR has merge conflicts (mergeable=${mergeable:-?}, mergeStateStatus=${merge_state_status:-?})"
+elif [[ "$mergeable" == "UNKNOWN" || "$merge_state_status" == "UNKNOWN" ]]; then
+  reject "PR mergeability is UNKNOWN (GitHub still computing merge state)"
+elif [[ "$merge_state_status" == "BEHIND" ]]; then
+  reject "PR branch is BEHIND base branch and requires update before merge"
 fi
 
 total_lines=$((additions + deletions))
@@ -362,7 +371,7 @@ while IFS= read -r lbl; do
     cross-reviewed)
       has_cross_reviewed=1
       ;;
-    cross-review-failed | cross-remediation-failed)
+    cross-review-failed | cross-remediation-failed | cross-unblock-failed)
       reject "PR carries failure stop label: $lbl"
       ;;
   esac

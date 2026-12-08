@@ -15,6 +15,13 @@ added as a reusable setup package.
   `cross-review-failed` stop labels, inline diff comments with safe fallback, and
   `resolve-threads` refusing unanswered threads) into any GitHub repository, dogfooded in
   `project-harness` itself and covered by `tests/test_crossreview.py`.
+- Extended `shared/cross-review/` (`watch.py`, `crossreview.py`, `state.py`, `hub-merge-gate.sh`,
+  `/desk:address-review`, and the Lean 4 `CrossReviewSpec` formal model) with a bounded
+  Stage-3 unblock pass (`cross-unblocked` / `cross-unblock-failed`, `potential <= 3`) that
+  automatically resolves merge conflicts (`git merge`, never force-pushing), merges required
+  behind-base branches cleanly without invoking an LLM (falling back to the author model on
+  semantic test failures), and fixes failing trusted GitHub Actions / CodeQL checks on
+  non-protected PRs while always escalating protected paths to the operator.
 - Retired `desk:tdd` (behavioral test discipline remains under
   `desk:principles/references/test-behavior-not-implementation.md`).
 - Load-mode tuning: `desk:architect`, `desk:rigor`, `desk:benchmark-checklist`, and

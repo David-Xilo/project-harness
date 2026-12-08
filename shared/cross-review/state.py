@@ -21,11 +21,11 @@ import time
 from typing import Any
 from urllib.parse import quote as url_quote
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_RECENT_EVENTS = 200
 
-ACTIVE_PHASES = frozenset({"reviewing", "remediating", "escalating"})
-QUEUED_PHASES = frozenset({"dirty", "queued_review", "queued_remediate", "queued_escalate"})
+ACTIVE_PHASES = frozenset({"reviewing", "remediating", "unblocking", "escalating"})
+QUEUED_PHASES = frozenset({"dirty", "queued_review", "queued_remediate", "queued_unblock", "queued_escalate"})
 TERMINAL_IDLE_PHASES = frozenset({"waiting", "ready", "untracked"})
 VALID_PHASES = ACTIVE_PHASES | QUEUED_PHASES | TERMINAL_IDLE_PHASES
 
@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS prs (
     ci_rollup_state       TEXT NOT NULL DEFAULT '',
     failing_checks_json   TEXT NOT NULL DEFAULT '[]',
     pending_checks_json   TEXT NOT NULL DEFAULT '[]',
+    mergeable             TEXT NOT NULL DEFAULT '',
+    merge_state_status    TEXT NOT NULL DEFAULT '',
     review_posted         INTEGER NOT NULL DEFAULT 0,
     phase                 TEXT NOT NULL DEFAULT 'dirty',
     provider              TEXT NOT NULL DEFAULT '',
@@ -107,6 +109,8 @@ class SweepPr:
     live_status_desc: str
     rollup_state: str = ""
     total_review_threads: int = 0
+    mergeable: str = ""
+    merge_state_status: str = ""
 
     def fingerprint(self, *, remediate_enabled: bool, base_branch: str) -> str:
         payload = json.dumps(
@@ -123,6 +127,8 @@ class SweepPr:
                 self.live_status_state,
                 self.live_status_desc,
                 self.rollup_state,
+                self.mergeable,
+                self.merge_state_status,
             ],
             separators=(",", ":"),
         )
@@ -161,6 +167,8 @@ class PrRecord:
     ci_rollup_state: str = ""
     failing_checks: tuple[str, ...] = ()
     pending_checks: tuple[str, ...] = ()
+    mergeable: str = ""
+    merge_state_status: str = ""
 
 
 @dataclass(frozen=True)
@@ -192,6 +200,8 @@ def _row_to_pr(row: sqlite3.Row) -> PrRecord:
     ci_rollup = str(row["ci_rollup_state"] or "") if "ci_rollup_state" in keys else ""
     failing_checks = _parse_json_str_tuple(row["failing_checks_json"]) if "failing_checks_json" in keys else ()
     pending_checks = _parse_json_str_tuple(row["pending_checks_json"]) if "pending_checks_json" in keys else ()
+    mergeable = str(row["mergeable"] or "") if "mergeable" in keys else ""
+    merge_state_status = str(row["merge_state_status"] or "") if "merge_state_status" in keys else ""
     return PrRecord(
         repo=str(row["repo"]),
         pr_number=int(row["pr_number"]),
@@ -221,6 +231,8 @@ def _row_to_pr(row: sqlite3.Row) -> PrRecord:
         ci_rollup_state=ci_rollup,
         failing_checks=failing_checks,
         pending_checks=pending_checks,
+        mergeable=mergeable,
+        merge_state_status=merge_state_status,
     )
 
 
@@ -280,6 +292,8 @@ class StateStore:
             ("ci_rollup_state", "TEXT NOT NULL DEFAULT ''"),
             ("failing_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("pending_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("mergeable", "TEXT NOT NULL DEFAULT ''"),
+            ("merge_state_status", "TEXT NOT NULL DEFAULT ''"),
             ("review_posted", "INTEGER NOT NULL DEFAULT 0"),
         )
         for col_name, col_def in migrations:
@@ -307,7 +321,7 @@ class StateStore:
                     phase_desc = '',
                     started_at = '',
                     updated_local_at = ?
-                WHERE phase IN ('reviewing', 'remediating', 'escalating')
+                WHERE phase IN ('reviewing', 'remediating', 'unblocking', 'escalating')
                 """,
                 (ts,),
             )
@@ -347,9 +361,11 @@ class StateStore:
                     str(r["fingerprint"] or ""),
                     str(r["phase"] or "dirty"),
                     str(r["pending_checks_json"] or "[]"),
+                    str(r["mergeable"] or ""),
+                    str(r["merge_state_status"] or ""),
                 )
                 for r in self._conn.execute(
-                    "SELECT repo, pr_number, fingerprint, phase, pending_checks_json FROM prs"
+                    "SELECT repo, pr_number, fingerprint, phase, pending_checks_json, mergeable, merge_state_status FROM prs"
                 ).fetchall()
             }
 
@@ -371,8 +387,9 @@ class StateStore:
                             repo, pr_number, title, url, base_ref, head_sha, is_draft,
                             updated_at, fingerprint, labels_json, unresolved_threads,
                             live_status_state, live_status_desc, ci_rollup_state,
+                            mergeable, merge_state_status,
                             phase, updated_local_at, last_seen_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dirty', ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dirty', ?, ?)
                         """,
                         (
                             sp.repo,
@@ -389,6 +406,8 @@ class StateStore:
                             sp.live_status_state,
                             sp.live_status_desc,
                             sp.rollup_state,
+                            sp.mergeable,
+                            sp.merge_state_status,
                             ts_iso,
                             now_ts,
                         ),
@@ -396,7 +415,7 @@ class StateStore:
                     dirty_cnt += 1
                     continue
 
-                stored_repo, old_fp, old_phase, old_pending_json = prev
+                stored_repo, old_fp, old_phase, old_pending_json, old_mergeable, old_merge_state = prev
                 if old_phase in ACTIVE_PHASES:
                     # Preserve active worker phase; clear fingerprint if GitHub mutated while running
                     # so post-finish reconciliation is guaranteed.
@@ -406,7 +425,8 @@ class StateStore:
                         UPDATE prs
                         SET title = ?, url = ?, base_ref = ?, head_sha = ?, is_draft = ?,
                             updated_at = ?, fingerprint = ?, labels_json = ?, unresolved_threads = ?,
-                            live_status_state = ?, live_status_desc = ?, ci_rollup_state = ?, last_seen_at = ?
+                            live_status_state = ?, live_status_desc = ?, ci_rollup_state = ?,
+                            mergeable = ?, merge_state_status = ?, last_seen_at = ?
                         WHERE repo = ? AND pr_number = ?
                         """,
                         (
@@ -422,6 +442,8 @@ class StateStore:
                             sp.live_status_state,
                             sp.live_status_desc,
                             sp.rollup_state,
+                            sp.mergeable,
+                            sp.merge_state_status,
                             now_ts,
                             stored_repo,
                             sp.pr_number,
@@ -430,10 +452,14 @@ class StateStore:
                     unchanged_cnt += 1
                     continue
 
-                # Force re-reconciliation while external checks are pending, even if the coarse
-                # rollup state (e.g. FAILURE from another job) did not change when CodeQL finished.
-                waiting_on_pending_ci = old_phase == "waiting" and old_pending_json != "[]"
-                if fp == old_fp and old_phase != "dirty" and not waiting_on_pending_ci:
+                # Force re-reconciliation while external checks are pending or GitHub mergeability is
+                # still UNKNOWN, even if the coarse rollup state did not change.
+                waiting_on_pending = old_phase == "waiting" and (
+                    old_pending_json != "[]"
+                    or old_mergeable.upper() == "UNKNOWN"
+                    or old_merge_state.upper() == "UNKNOWN"
+                )
+                if fp == old_fp and old_phase != "dirty" and not waiting_on_pending:
                     self._conn.execute(
                         "UPDATE prs SET last_seen_at = ? WHERE repo = ? AND pr_number = ?",
                         (now_ts, stored_repo, sp.pr_number),
@@ -449,7 +475,8 @@ class StateStore:
                     UPDATE prs
                     SET title = ?, url = ?, base_ref = ?, head_sha = ?, is_draft = ?,
                         updated_at = ?, fingerprint = ?, labels_json = ?, unresolved_threads = ?,
-                        live_status_state = ?, live_status_desc = ?, ci_rollup_state = ?, phase = 'dirty',
+                        live_status_state = ?, live_status_desc = ?, ci_rollup_state = ?,
+                        mergeable = ?, merge_state_status = ?, phase = 'dirty',
                         next_eligible_at = CASE WHEN ? THEN 0 ELSE next_eligible_at END,
                         updated_local_at = ?, last_seen_at = ?
                     WHERE repo = ? AND pr_number = ?
@@ -467,6 +494,8 @@ class StateStore:
                         sp.live_status_state,
                         sp.live_status_desc,
                         sp.rollup_state,
+                        sp.mergeable,
+                        sp.merge_state_status,
                         1 if reset_backoff else 0,
                         ts_iso,
                         now_ts,
@@ -476,7 +505,7 @@ class StateStore:
                 )
                 dirty_cnt += 1
 
-            for (rkey, num), (stored_repo, _fp, old_phase, _pending) in existing_rows.items():
+            for (rkey, num), (stored_repo, _fp, old_phase, _pending, _m, _ms) in existing_rows.items():
                 if old_phase in ACTIVE_PHASES:
                     continue
                 is_deconfigured = cfg_lc is not None and rkey not in cfg_lc
@@ -510,6 +539,8 @@ class StateStore:
         ci_rollup_state: str | None = None,
         failing_checks: tuple[str, ...] | None = None,
         pending_checks: tuple[str, ...] | None = None,
+        mergeable: str | None = None,
+        merge_state_status: str | None = None,
         head_sha: str | None = None,
         labels: tuple[str, ...] | None = None,
         fingerprint: str | None = None,
@@ -538,6 +569,8 @@ class StateStore:
                     ci_rollup_state = COALESCE(?, ci_rollup_state),
                     failing_checks_json = COALESCE(?, failing_checks_json),
                     pending_checks_json = COALESCE(?, pending_checks_json),
+                    mergeable = COALESCE(?, mergeable),
+                    merge_state_status = COALESCE(?, merge_state_status),
                     head_sha = COALESCE(?, head_sha),
                     labels_json = COALESCE(?, labels_json),
                     fingerprint = COALESCE(?, fingerprint),
@@ -556,6 +589,8 @@ class StateStore:
                     ci_rollup_state,
                     json.dumps(list(failing_checks), separators=(",", ":")) if failing_checks is not None else None,
                     json.dumps(list(pending_checks), separators=(",", ":")) if pending_checks is not None else None,
+                    mergeable,
+                    merge_state_status,
                     head_sha,
                     json.dumps(sorted(labels), separators=(",", ":")) if labels is not None else None,
                     fingerprint,
@@ -735,10 +770,14 @@ class StateStore:
                 f"""
                 SELECT 1 FROM prs
                 WHERE (
-                    phase IN ('dirty', 'reviewing', 'remediating', 'escalating')
-                    OR (phase IN ('queued_review', 'queued_remediate', 'queued_escalate')
+                    phase IN ('dirty', 'reviewing', 'remediating', 'unblocking', 'escalating')
+                    OR (phase IN ('queued_review', 'queued_remediate', 'queued_unblock', 'queued_escalate')
                         AND next_eligible_at <= ?)
-                    OR (phase = 'waiting' AND pending_checks_json != '[]')
+                    OR (phase = 'waiting' AND (
+                        pending_checks_json != '[]'
+                        OR upper(mergeable) = 'UNKNOWN'
+                        OR upper(merge_state_status) = 'UNKNOWN'
+                    ))
                 ){repo_clause}
                 LIMIT 1
                 """,

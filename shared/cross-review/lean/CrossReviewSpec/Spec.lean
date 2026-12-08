@@ -18,34 +18,78 @@ def isPos : CountClass → Bool
 
 end CountClass
 
-/-- Abstract CodeQL / external CI security-check status (`pending` dominates `failing` so Stage-2
-    waits until CodeQL analysis finishes before spending its single remediation pass). -/
-inductive CodeqlStatus where
+/-- Outcome stop-label state for Stage 2 (`cross-remediated` / `cross-remediation-failed`)
+    and Stage 3 (`cross-unblocked` / `cross-unblock-failed`). Failure dominates pass. -/
+inductive StageLabel where
+  | none
+  | passed
+  | failed
+  deriving DecidableEq, Repr, Inhabited
+
+namespace StageLabel
+
+def ofFlags (passed failed : Bool) : StageLabel :=
+  if failed then .failed else if passed then .passed else .none
+
+def isStop : StageLabel → Bool
+  | .none => false
+  | .passed | .failed => true
+
+def isFailed : StageLabel → Bool
+  | .failed => true
+  | .none | .passed => false
+
+end StageLabel
+
+/-- Abstract trusted CI / CodeQL status (`pending` dominates `failing` so automation
+    waits until trusted checks finish before spending a bounded remediation or unblock pass). -/
+inductive CiStatus where
   | clean
   | pending
   | failing
   deriving DecidableEq, Repr, Inhabited
 
-namespace CodeqlStatus
+namespace CiStatus
 
-def ofFlags (pending failing : Bool) : CodeqlStatus :=
+def ofFlags (pending failing : Bool) : CiStatus :=
   if pending then .pending else if failing then .failing else .clean
 
-end CodeqlStatus
+end CiStatus
+
+/-- Abstract GitHub mergeability state (`unknown` waits for GitHub computation;
+    `blocked` covers both merge conflicts (`CONFLICTING`/`DIRTY`) and required
+    behind-base updates (`mergeStateStatus == "BEHIND"`), while `clean` is mergeable). -/
+inductive MergeStatus where
+  | clean
+  | blocked
+  | unknown
+  deriving DecidableEq, Repr, Inhabited
+
+namespace MergeStatus
+
+def ofFlags (unknown conflicting behind : Bool) : MergeStatus :=
+  if conflicting then .blocked
+  else if unknown then .unknown
+  else if behind then .blocked
+  else .clean
+
+end MergeStatus
 
 /-- Live daemon worker state for a pull request. -/
 inductive WorkerState where
   | idle
   | reviewing
   | remediating
+  | unblocking
   deriving DecidableEq, Repr, Inhabited
 
-/-- Pure 2-stage planner output corresponding to `crossreview.plan_pr_action`. -/
+/-- Pure bounded 3-stage planner output corresponding to `crossreview.plan_pr_action`. -/
 inductive PlannedAction where
   | skip
   | healReviewed
   | review
   | remediate
+  | unblock
   | escalateProtected
   deriving DecidableEq, Repr, Inhabited
 
@@ -55,6 +99,7 @@ inductive DaemonDispatch where
   | idleSkip
   | dispatchReview
   | dispatchRemediate
+  | dispatchUnblock
   | dispatchEscalateProtected
   deriving DecidableEq, Repr, Inhabited
 
@@ -66,7 +111,7 @@ inductive GateStatus where
   | success
   deriving DecidableEq, Repr, Inhabited
 
-/-- Complete abstract state of a pull request across GitHub and the 2-stage review daemon. -/
+/-- Complete abstract state of a pull request across GitHub and the bounded 3-stage daemon. -/
 structure PrState where
   isOpen : Bool
   isDraft : Bool
@@ -75,12 +120,13 @@ structure PrState where
   hasAuthorModel : Bool
   lblReviewed : Bool
   lblReviewFailed : Bool
-  lblStage2Stop : Bool
+  stage2 : StageLabel
+  unblock : StageLabel
   touchesProtected : Bool
   findingsTouchProtected : Bool
-  unresolvedThreads : CountClass
-  unaddressedOffDiff : CountClass
-  codeql : CodeqlStatus
+  reviewFindings : CountClass
+  ci : CiStatus
+  mergeStatus : MergeStatus
   trustedReviewPosted : Bool
   worker : WorkerState
   deriving DecidableEq, Repr, Inhabited
@@ -90,22 +136,43 @@ structure PrState where
 def ineligible (s : PrState) : Bool :=
   !s.isOpen || !s.sameRepoSafeHead || !s.baseMatches || s.isDraft || !s.hasAuthorModel
 
-/-- True when any unresolved inline thread, unaddressed off-diff finding, or failing CodeQL alert remains. -/
-def hasFindings (s : PrState) : Bool :=
-  s.unresolvedThreads.isPos || s.unaddressedOffDiff.isPos || s.codeql == .failing
+/-- True when any unresolved inline review thread or unaddressed off-diff finding remains. -/
+def hasReviewFindings (s : PrState) : Bool :=
+  s.reviewFindings.isPos
 
-/-- Pure 2-stage planner (`crossreview.plan_pr_action`). -/
+/-- True when a trusted CI/CodeQL failure or merge conflict / required behind-base blocker exists. -/
+def hasUnblockBlocker (s : PrState) : Bool :=
+  s.ci == .failing || s.mergeStatus == .blocked
+
+/-- True while trusted CI is still running or GitHub has not finished computing mergeability. -/
+def waitingForChecks (s : PrState) : Bool :=
+  s.ci == .pending || s.mergeStatus == .unknown
+
+/-- Pure bounded 3-stage planner (`crossreview.plan_pr_action`):
+    - Stage 1: read-only cross-model review (`review` / `healReviewed`)
+    - Stage 2: single-pass review-finding remediation (`remediate`, folding any merge blockers)
+    - Stage 3: single-pass post-review/post-remediation blocker resolution (`unblock` for conflicts,
+      required behind-base merges, and failing trusted CI/CodeQL checks once review findings are clear)
+    Stage 2 escalates executable protected diffs and protected-path findings (`findingsTouchProtected`)
+    while allowing doc-only protected diffs (`touchesProtected`) when findings target non-protected files;
+    Stage 3 escalates any protected diff (`touchesProtected`) or protected CI/CodeQL finding;
+    and `touchesProtected` always keeps `hubMergeAllowed` false for manual operator merge. -/
 def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : PlannedAction :=
   if ineligible s then
     .skip
   else if !allowFailed && s.lblReviewFailed then
     .skip
   else if s.lblReviewed then
-    if remediateEnabled && s.trustedReviewPosted && !s.lblStage2Stop then
-      if s.codeql == .pending then
+    if remediateEnabled && s.trustedReviewPosted then
+      if waitingForChecks s then
         .skip
-      else if hasFindings s then
+      else if s.stage2 == .none && hasReviewFindings s then
         if s.findingsTouchProtected then .escalateProtected else .remediate
+      else if !hasReviewFindings s && !s.stage2.isFailed && s.unblock == .none && hasUnblockBlocker s then
+        if s.touchesProtected || (s.ci == .failing && s.findingsTouchProtected) then
+          .escalateProtected
+        else
+          .unblock
       else
         .skip
     else
@@ -115,23 +182,39 @@ def planAction (s : PrState) (allowFailed : Bool) (remediateEnabled : Bool) : Pl
   else
     .review
 
-/-- Raw-`Nat` + raw-flag planner to prove quotient bisimulation over arbitrary counts and CodeQL flags. -/
+/-- Raw-`Nat` + raw-flag planner to prove quotient bisimulation over arbitrary counts, labels,
+    CodeQL + GitHub Actions CI flags, and GitHub `(mergeable, mergeStateStatus)` flags. -/
 def planActionNat
     (isOpen isDraft sameRepoSafeHead baseMatches hasAuthorModel : Bool)
-    (lblReviewed lblReviewFailed lblStage2Stop _touchesProtected findingsTouchProtected trustedReviewPosted : Bool)
-    (codeqlPending codeqlFailing : Bool)
+    (lblReviewed lblReviewFailed lblRemediated lblRemediationFailed lblUnblocked lblUnblockFailed : Bool)
+    (touchesProtected findingsTouchProtected trustedReviewPosted : Bool)
+    (codeqlPending codeqlFailing actionsPending actionsFailing : Bool)
+    (mergeUnknown mergeConflicting mergeBehind : Bool)
     (unresolvedThreads unaddressedOffDiff : Nat)
     (allowFailed remediateEnabled : Bool) : PlannedAction :=
+  let stage2None := !lblRemediated && !lblRemediationFailed
+  let stage2Failed := lblRemediationFailed
+  let unblockNone := !lblUnblocked && !lblUnblockFailed
+  let reviewPos := unresolvedThreads != 0 || unaddressedOffDiff != 0
+  let ciPend := codeqlPending || actionsPending
+  let ciFail := !ciPend && (codeqlFailing || actionsFailing)
+  let mergeUnk := !mergeConflicting && mergeUnknown
+  let mergeBlk := mergeConflicting || (!mergeUnknown && mergeBehind)
   if !isOpen || !sameRepoSafeHead || !baseMatches || isDraft || !hasAuthorModel then
     .skip
   else if !allowFailed && lblReviewFailed then
     .skip
   else if lblReviewed then
-    if remediateEnabled && trustedReviewPosted && !lblStage2Stop then
-      if codeqlPending then
+    if remediateEnabled && trustedReviewPosted then
+      if ciPend || mergeUnk then
         .skip
-      else if unresolvedThreads != 0 || unaddressedOffDiff != 0 || codeqlFailing then
+      else if stage2None && reviewPos then
         if findingsTouchProtected then .escalateProtected else .remediate
+      else if !reviewPos && !stage2Failed && unblockNone && (ciFail || mergeBlk) then
+        if touchesProtected || (ciFail && findingsTouchProtected) then
+          .escalateProtected
+        else
+          .unblock
       else
         .skip
     else
@@ -144,18 +227,19 @@ def planActionNat
 /-- Daemon scheduler dispatch guard (`watch.py`). -/
 def daemonDispatch (s : PrState) (remediateEnabled : Bool) : DaemonDispatch :=
   match s.worker with
-  | .reviewing | .remediating => .inFlightSkip
+  | .reviewing | .remediating | .unblocking => .inFlightSkip
   | .idle =>
     match planAction s false remediateEnabled with
     | .skip => .idleSkip
     | .healReviewed | .review => .dispatchReview
     | .remediate => .dispatchRemediate
+    | .unblock => .dispatchUnblock
     | .escalateProtected => .dispatchEscalateProtected
 
 /-- Desired `cross-review/threads` commit status (`crossreview._desired_gate_status`). -/
 def desiredGateStatus (s : PrState) : GateStatus :=
   match s.worker with
-  | .reviewing | .remediating => .pendingActive
+  | .reviewing | .remediating | .unblocking => .pendingActive
   | .idle =>
     if s.lblReviewFailed then
       .failure
@@ -163,9 +247,7 @@ def desiredGateStatus (s : PrState) : GateStatus :=
       .pendingReview
     else if s.hasAuthorModel && s.baseMatches && s.lblReviewed && !s.trustedReviewPosted then
       .failure
-    else if s.unresolvedThreads.isPos then
-      .failure
-    else if s.unaddressedOffDiff.isPos then
+    else if s.reviewFindings.isPos then
       .failure
     else
       .success
@@ -176,7 +258,7 @@ def desiredGateStatusNat
     (unresolvedThreads unaddressedOffDiff : Nat)
     (worker : WorkerState) : GateStatus :=
   match worker with
-  | .reviewing | .remediating => .pendingActive
+  | .reviewing | .remediating | .unblocking => .pendingActive
   | .idle =>
     if lblReviewFailed then
       .failure
@@ -197,40 +279,53 @@ def hubMergeAllowed (s : PrState) (allowUnreviewed : Bool) : Bool :=
   && !s.isDraft
   && s.baseMatches
   && !s.touchesProtected
-  && !s.unresolvedThreads.isPos
-  && !s.unaddressedOffDiff.isPos
+  && !s.reviewFindings.isPos
   && !s.lblReviewFailed
-  && s.codeql == .clean
+  && !s.stage2.isFailed
+  && !s.unblock.isFailed
+  && s.ci == .clean
+  && s.mergeStatus == .clean
   && (allowUnreviewed || !s.hasAuthorModel || (s.lblReviewed && s.trustedReviewPosted))
 
-/-- Monotone potential function bounded in `{0, 1, 2}` measuring remaining autonomous work. -/
+/-- Monotone potential function bounded in `{0, 1, 2, 3}` measuring remaining autonomous passes
+    (at most 1 Stage-1 review + 1 Stage-2 review remediation + 1 Stage-3 conflict/behind/CI unblock). -/
 def potential (s : PrState) (remediateEnabled : Bool) : Nat :=
   if ineligible s || s.lblReviewFailed then
     0
   else if !s.lblReviewed then
-    if remediateEnabled then 2 else 1
-  else if remediateEnabled && s.trustedReviewPosted && !s.lblStage2Stop && s.codeql != .pending && hasFindings s then
-    1
+    if remediateEnabled then 3 else 1
+  else if remediateEnabled && s.trustedReviewPosted && !waitingForChecks s then
+    if s.stage2 == .none && hasReviewFindings s then
+      if s.unblock == .none && hasUnblockBlocker s then 2 else 1
+    else if !hasReviewFindings s && !s.stage2.isFailed && s.unblock == .none && hasUnblockBlocker s then
+      1
+    else
+      0
   else
     0
 
-/-- State-machine transition events (Stage 1 review, Stage 2 remediation/escalation, OS signals, author/operator actions). -/
+/-- State-machine transition events (Stage 1 review, Stage 2 remediation, Stage 3 unblock,
+    protected-path escalation, OS signals, base-branch drift, and author/operator actions). -/
 inductive Event where
   | startReview (remediateEnabled : Bool)
   | finishReviewZeroFindings
-  | finishReviewWithFindings (inlinePos offDiffPos : Bool)
+  | finishReviewWithFindings (findingsPos : Bool)
   | healAlreadyPosted
   | failReview
   | startRemediate
   | finishRemediate
   | failRemediate
+  | startUnblock
+  | finishUnblock
+  | failUnblock
   | escalateProtected
   | sigtermInterrupt
   | resolveAllFindings
+  | baseBranchConflict
   | operatorClearReviewFailed
   deriving DecidableEq, Repr
 
-/-- Deterministic transition function modeling the bounded 2-stage cross-review protocol. -/
+/-- Deterministic transition function modeling the bounded 3-stage cross-review protocol. -/
 def step (s : PrState) (ev : Event) : PrState :=
   match ev with
   | .startReview re =>
@@ -245,15 +340,14 @@ def step (s : PrState) (ev : Event) : PrState :=
         lblReviewed := true
         lblReviewFailed := false }
     else s
-  | .finishReviewWithFindings inlinePos offDiffPos =>
+  | .finishReviewWithFindings findingsPos =>
     if s.worker == .reviewing then
       { s with
         worker := .idle
         trustedReviewPosted := true
         lblReviewed := true
         lblReviewFailed := false
-        unresolvedThreads := if inlinePos then .pos else s.unresolvedThreads
-        unaddressedOffDiff := if offDiffPos then .pos else s.unaddressedOffDiff }
+        reviewFindings := if findingsPos then .pos else s.reviewFindings }
     else s
   | .healAlreadyPosted =>
     if s.worker == .reviewing && s.trustedReviewPosted then
@@ -274,25 +368,45 @@ def step (s : PrState) (ev : Event) : PrState :=
     if s.worker == .remediating then
       { s with
         worker := .idle
-        lblStage2Stop := true
-        unresolvedThreads := .zero
-        unaddressedOffDiff := .zero }
+        stage2 := .passed
+        reviewFindings := .zero }
     else s
   | .failRemediate =>
     if s.worker == .remediating then
-      { s with worker := .idle, lblStage2Stop := true }
+      { s with worker := .idle, stage2 := .failed }
+    else s
+  | .startUnblock =>
+    match daemonDispatch s true with
+    | .dispatchUnblock => { s with worker := .unblocking }
+    | _ => s
+  | .finishUnblock =>
+    if s.worker == .unblocking then
+      { s with
+        worker := .idle
+        unblock := .passed
+        ci := .clean
+        mergeStatus := .clean }
+    else s
+  | .failUnblock =>
+    if s.worker == .unblocking then
+      { s with worker := .idle, unblock := .failed }
     else s
   | .escalateProtected =>
     match daemonDispatch s true with
-    | .dispatchEscalateProtected => { s with worker := .idle, lblStage2Stop := true }
+    | .dispatchEscalateProtected =>
+      if s.stage2 == .none && hasReviewFindings s then
+        { s with worker := .idle, stage2 := .failed }
+      else
+        { s with worker := .idle, unblock := .failed }
     | _ => s
   | .sigtermInterrupt =>
     { s with worker := .idle }
   | .resolveAllFindings =>
     { s with
       worker := .idle
-      unresolvedThreads := .zero
-      unaddressedOffDiff := .zero }
+      reviewFindings := .zero }
+  | .baseBranchConflict =>
+    { s with mergeStatus := .blocked }
   | .operatorClearReviewFailed =>
     { s with lblReviewFailed := false, trustedReviewPosted := false }
 

@@ -351,7 +351,7 @@ def _pr_selection_fields(*, include_reviews: bool) -> str:
             "reviews(last: 20) { nodes { body state submittedAt author { login } } } "
         )
     return (
-        "number title url updatedAt isDraft baseRefName headRefOid body "
+        "number title url updatedAt isDraft mergeable mergeStateStatus baseRefName headRefOid body "
         "author { login } "
         "labels(first: 50) { nodes { name } } "
         "reviewThreads(first: 50) { totalCount pageInfo { hasNextPage endCursor } nodes { isResolved } } "
@@ -507,6 +507,8 @@ def _parse_swept_pr_node(
         live_status_desc=st_desc,
         rollup_state=rollup_state,
         total_review_threads=total_threads,
+        mergeable=str(node.get("mergeable") or "").upper(),
+        merge_state_status=str(node.get("mergeStateStatus") or "").upper(),
     )
     return sp, trusted_posted
 
@@ -900,10 +902,12 @@ class WorkScheduler:
         escalations = [c for c in candidates if c.key.stage == "escalate_protected"]
         reviews = [c for c in candidates if c.key.stage == "review"]
         remediations = [c for c in candidates if c.key.stage == "remediate"]
+        unblocks = [c for c in candidates if c.key.stage == "unblock"]
         ordered = (
             self.interleave_round_robin(escalations)
             + self.interleave_round_robin(reviews)
             + self.interleave_round_robin(remediations)
+            + self.interleave_round_robin(unblocks)
         )
 
         for item in ordered:
@@ -916,7 +920,7 @@ class WorkScheduler:
             cd_until = self._cooldown_until.get(item.key, 0.0)
             if cd_until > now_monotonic:
                 continue
-            if item.key.stage == "remediate":
+            if item.key.stage in ("remediate", "unblock"):
                 if rem_count >= self.budget.max_remediations:
                     continue
                 if rkey in rem_repos:
@@ -939,7 +943,7 @@ class WorkScheduler:
         rkey = item.key.repo_slug.lower()
         pr_pair = (rkey, item.key.pr_number)
         self._in_flight[pr_pair] = item
-        if item.key.stage == "remediate":
+        if item.key.stage in ("remediate", "unblock"):
             self._active_remediations += 1
             self._active_remediation_repos.add(rkey)
             self._active_by_provider[item.provider] = self._active_by_provider.get(item.provider, 0) + 1
@@ -950,7 +954,7 @@ class WorkScheduler:
         rkey = item.key.repo_slug.lower()
         pr_pair = (rkey, item.key.pr_number)
         self._in_flight.pop(pr_pair, None)
-        if item.key.stage == "remediate":
+        if item.key.stage in ("remediate", "unblock"):
             self._active_remediations = max(0, self._active_remediations - 1)
             self._active_remediation_repos.discard(rkey)
             self._active_by_provider[item.provider] = max(0, self._active_by_provider.get(item.provider, 1) - 1)
@@ -969,7 +973,7 @@ def plan_daemon_dispatch(
     *,
     remediate_enabled: bool | None = None,
 ) -> str:
-    """Pure 2-stage daemon dispatch decision matching `CrossReviewSpec.daemonDispatch`."""
+    """Pure 3-stage daemon dispatch decision matching `CrossReviewSpec.daemonDispatch`."""
     if scheduler.is_in_flight(policy.repo_slug, snapshot.number):
         return "in_flight_skip"
     action = cr.plan_pr_action(
@@ -982,6 +986,8 @@ def plan_daemon_dispatch(
         return "idle_skip"
     if isinstance(action, cr.RemediateAction):
         return "dispatch_remediate"
+    if isinstance(action, cr.UnblockAction):
+        return "dispatch_unblock"
     if isinstance(action, cr.EscalateProtectedAction):
         return "dispatch_escalate_protected"
     return "dispatch_review"
@@ -1099,12 +1105,25 @@ def _reconcile_one_pr(
         phase = "queued_remediate"
         provider = action.author
         reason = action.reason
+    elif isinstance(action, cr.UnblockAction):
+        phase = "queued_unblock"
+        provider = action.author
+        reason = action.reason
     else:
         assert isinstance(action, cr.SkipAction)
         if action.stage == cr.PrStage.READY:
             if author_fam and cr.LABEL in snap.labels and not trusted_posted:
                 phase = "waiting"
                 reason = "cross-reviewed with 0 reviews posted"
+            elif snap.is_conflicting:
+                phase = "waiting"
+                reason = "merge conflict with base branch"
+            elif snap.is_behind_strict:
+                phase = "waiting"
+                reason = "branch behind base (update required)"
+            elif snap.is_mergeable_unknown:
+                phase = "waiting"
+                reason = "mergeability check pending"
             elif snap.failing_checks:
                 phase = "waiting"
                 reason = f"CI failing: {', '.join(c.name for c in snap.failing_checks[:3])}"
@@ -1114,7 +1133,12 @@ def _reconcile_one_pr(
             else:
                 phase = "ready"
                 reason = action.reason
-        elif action.stage in (cr.PrStage.REVIEW_FAILED, cr.PrStage.REMEDIATION_FAILED, cr.PrStage.NEEDS_AUTHOR):
+        elif action.stage in (
+            cr.PrStage.REVIEW_FAILED,
+            cr.PrStage.REMEDIATION_FAILED,
+            cr.PrStage.UNBLOCK_FAILED,
+            cr.PrStage.NEEDS_AUTHOR,
+        ):
             phase = "waiting"
             if cr.FAILED in snap.labels:
                 reason = cr.FAILED
@@ -1122,20 +1146,38 @@ def _reconcile_one_pr(
                 parts: list[str] = []
                 if snap.total_unresolved_threads > 0:
                     parts.append(f"{snap.total_unresolved_threads} unresolved")
+                if snap.is_conflicting:
+                    parts.append("merge conflict")
                 if snap.failing_checks:
                     parts.append(f"CI failing: {', '.join(c.name for c in snap.failing_checks[:2])}")
                 suffix = f" ({'; '.join(parts)})" if parts else ""
                 reason = f"{cr.REMEDIATION_FAILED}{suffix}"
+            elif cr.UNBLOCK_FAILED in snap.labels:
+                parts = []
+                if snap.is_conflicting:
+                    parts.append("merge conflict")
+                elif snap.is_behind_strict:
+                    parts.append("behind base")
+                if snap.failing_checks:
+                    parts.append(f"CI failing: {', '.join(c.name for c in snap.failing_checks[:2])}")
+                suffix = f" ({'; '.join(parts)})" if parts else ""
+                reason = f"{cr.UNBLOCK_FAILED}{suffix}"
             elif author_fam and cr.LABEL in snap.labels and not trusted_posted:
                 reason = "cross-reviewed with 0 reviews posted"
-            elif snap.pending_codeql_checks:
-                reason = f"CI pending: {', '.join(c.name for c in snap.pending_codeql_checks[:3])}"
+            elif snap.pending_trusted_ci_checks:
+                reason = f"CI pending: {', '.join(c.name for c in snap.pending_trusted_ci_checks[:3])}"
+            elif snap.is_mergeable_unknown:
+                reason = "mergeability check pending"
             elif snap.total_unresolved_threads > 0:
                 n = snap.total_unresolved_threads
                 reason = f"{n} unresolved thread{'s' if n != 1 else ''}"
             elif snap.off_diff_findings:
                 n = len(snap.off_diff_findings)
                 reason = f"{n} unaddressed off-diff finding{'s' if n != 1 else ''}"
+            elif snap.is_conflicting:
+                reason = "merge conflict with base branch"
+            elif snap.is_behind_strict:
+                reason = "branch behind base (update required)"
             elif snap.failing_codeql_checks:
                 n = len(snap.codeql_findings) or len(snap.failing_codeql_checks)
                 reason = f"CodeQL failing ({n} alert{'s' if n != 1 else ''})"
@@ -1167,6 +1209,8 @@ def _reconcile_one_pr(
         live_status_desc=live_desc,
         rollup_state=snap.ci_rollup_state,
         total_review_threads=snap.total_review_threads,
+        mergeable=snap.mergeable,
+        merge_state_status=snap.merge_state_status,
     )
     new_fp = (
         ""
@@ -1190,6 +1234,8 @@ def _reconcile_one_pr(
         ci_rollup_state=snap.ci_rollup_state,
         failing_checks=tuple(c.name for c in snap.failing_checks),
         pending_checks=tuple(c.name for c in snap.pending_checks),
+        mergeable=snap.mergeable,
+        merge_state_status=snap.merge_state_status,
         head_sha=snap.head_sha,
         labels=tuple(sorted(snap.labels)),
         fingerprint=new_fp,
@@ -1246,7 +1292,7 @@ def _work_items_from_store(
     by_slug = cfg.by_slug()
     allowed_repos = {only_repo.lower()} if only_repo else set(by_slug.keys())
     rows = store.list_prs(
-        phases=("queued_escalate", "queued_review", "queued_remediate"),
+        phases=("queued_escalate", "queued_review", "queued_remediate", "queued_unblock"),
         only_repo=only_repo,
         allowed_repos=allowed_repos,
     )
@@ -1261,6 +1307,8 @@ def _work_items_from_store(
             stage = "escalate_protected"
         elif row.phase == "queued_remediate":
             stage = "remediate"
+        elif row.phase == "queued_unblock":
+            stage = "unblock"
         else:
             stage = "review"
         items.append(
@@ -1279,6 +1327,8 @@ def _work_items_from_store(
 def _active_phase_name(stage: str) -> str:
     if stage == "remediate":
         return "remediating"
+    if stage == "unblock":
+        return "unblocking"
     if stage == "escalate_protected":
         return "escalating"
     return "reviewing"
@@ -1447,17 +1497,22 @@ def _execute_remediate_item(
                 "detail": "PR lock held",
             }, False
         with contextlib.ExitStack() as stack:
-            if item.key.stage == "remediate":
+            if item.key.stage in ("remediate", "unblock"):
                 rem_slot = stack.enter_context(slot_pool.try_acquire_remediation())
                 if rem_slot is None:
-                    return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "slot_busy"}, False
+                    return {"repo": target.repo, "pr": pr_num, "stage": item.key.stage, "status": "slot_busy"}, False
                 prov_slot = stack.enter_context(slot_pool.try_acquire(item.provider))
                 if prov_slot is None:
-                    return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "slot_busy"}, False
+                    return {"repo": target.repo, "pr": pr_num, "stage": item.key.stage, "status": "slot_busy"}, False
             if stop_event is not None and stop_event.is_set():
                 return {"repo": target.repo, "pr": pr_num, "stage": item.key.stage, "status": "interrupted"}, False
             pr_start = time.monotonic()
             local_repo = (local_checkouts or {}).get(target.repo.lower())
+            exp_stage = (
+                "unblock"
+                if item.key.stage == "unblock"
+                else ("remediate" if item.key.stage == "remediate" else None)
+            )
             try:
                 log(f"{target.repo}#{pr_num}: starting {item.key.stage} via {item.provider} ({item.reason})")
                 outcome = cr.remediate_pr(
@@ -1468,17 +1523,19 @@ def _execute_remediate_item(
                     apply_labels=True,
                     dry_run=False,
                     only_escalate_protected=(item.key.stage == "escalate_protected"),
+                    expected_stage=exp_stage,
                     shutdown_event=stop_event,
                     phase_cb=_on_phase,
                 )
                 elapsed = round(time.monotonic() - pr_start, 1)
+                res_stage = "unblock" if item.key.stage == "unblock" else "remediate"
                 if outcome.status == "interrupted":
                     need_status_recovery = True
-                    log(f"{target.repo}#{pr_num}: remediation interrupted by shutdown after {elapsed}s")
+                    log(f"{target.repo}#{pr_num}: {res_stage} interrupted by shutdown after {elapsed}s")
                 elif outcome.status == "error":
                     need_status_recovery = True
                     log(
-                        f"{target.repo}#{pr_num}: remediation transient error via {item.provider} "
+                        f"{target.repo}#{pr_num}: {res_stage} transient error via {item.provider} "
                         f"in {elapsed}s ({outcome.detail})",
                         err=True,
                     )
@@ -1486,7 +1543,7 @@ def _execute_remediate_item(
                         {
                             "repo": target.repo,
                             "pr": pr_num,
-                            "stage": "remediate",
+                            "stage": res_stage,
                             "status": "error",
                             "author": item.provider,
                             "duration_s": elapsed,
@@ -1497,7 +1554,7 @@ def _execute_remediate_item(
                 elif outcome.status in ("failed", "check_failed"):
                     need_status_recovery = True
                     log(
-                        f"{target.repo}#{pr_num}: remediation {outcome.status} via {item.provider} "
+                        f"{target.repo}#{pr_num}: {res_stage} {outcome.status} via {item.provider} "
                         f"in {elapsed}s ({outcome.detail})",
                         err=True,
                     )
@@ -1512,7 +1569,7 @@ def _execute_remediate_item(
                     {
                         "repo": target.repo,
                         "pr": pr_num,
-                        "stage": "remediate",
+                        "stage": res_stage,
                         "status": outcome.status,
                         "author": item.provider,
                         "duration_s": elapsed,
@@ -1523,10 +1580,11 @@ def _execute_remediate_item(
                 )
             except Exception as exc:  # noqa: BLE001
                 need_status_recovery = True
+                res_stage = "unblock" if item.key.stage == "unblock" else "remediate"
                 if stop_event is not None and stop_event.is_set():
-                    return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "interrupted"}, False
-                log(f"{target.repo}#{pr_num}: remediation error: {exc}", err=True)
-                return {"repo": target.repo, "pr": pr_num, "stage": "remediate", "status": "error", "detail": str(exc)}, True
+                    return {"repo": target.repo, "pr": pr_num, "stage": res_stage, "status": "interrupted"}, False
+                log(f"{target.repo}#{pr_num}: {res_stage} error: {exc}", err=True)
+                return {"repo": target.repo, "pr": pr_num, "stage": res_stage, "status": "error", "detail": str(exc)}, True
     finally:
         if need_status_recovery:
             try:
@@ -1545,7 +1603,7 @@ def _execute_work_item(
     store: st.StateStore | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    if item.key.stage in ("remediate", "escalate_protected"):
+    if item.key.stage in ("remediate", "unblock", "escalate_protected"):
         return _execute_remediate_item(
             item,
             cfg,
@@ -1632,6 +1690,7 @@ def run_tick(
         "candidates": 0,
         "reviewed": 0,
         "remediated": 0,
+        "unblocked": 0,
         "escalated": 0,
         "skipped": 0,
         "failed": 0,
@@ -1715,6 +1774,18 @@ def run_tick(
                                 "author": item.provider,
                             }
                         )
+                    elif item.key.stage == "unblock":
+                        log(f"{item.target.repo}#{item.key.pr_number}: would unblock via {item.provider} ({item.reason})")
+                        summary["unblocked"] += 1
+                        summary["results"].append(
+                            {
+                                "repo": item.target.repo,
+                                "pr": item.key.pr_number,
+                                "stage": "unblock",
+                                "status": "would_unblock",
+                                "author": item.provider,
+                            }
+                        )
                     else:
                         model_name = (
                             cr.selected_claude_model(override=item.target.claude_model)
@@ -1789,6 +1860,8 @@ def run_tick(
                             summary["reviewed"] += 1
                         elif status_s == "remediated":
                             summary["remediated"] += 1
+                        elif status_s == "unblocked":
+                            summary["unblocked"] += 1
                         elif status_s in ("escalated_protected", "escalated"):
                             summary["escalated"] += 1
                         elif status_s in ("skipped", "slot_busy"):
@@ -1894,7 +1967,7 @@ def run_daemon(
                         if transient_err
                         else (float(CONTENTION_COOLDOWN_S) if contention_cool else 0.0)
                     )
-                    if status_s in ("reviewed", "remediated", "escalated_protected", "escalated"):
+                    if status_s in ("reviewed", "remediated", "unblocked", "escalated_protected", "escalated"):
                         any_substantive_finished = True
                     scheduler.mark_finished(item, transient_error=transient_err, now_monotonic=now_mono)
                     store.mark_finished(
@@ -1926,7 +1999,7 @@ def run_daemon(
                             dry_run=dry_run,
                         )
                         work_items = _work_items_from_store(cfg, store, now_epoch=time.time(), only_repo=only_repo)
-                        if any(it.key.stage == "remediate" for it in work_items) and cfg.local_roots:
+                        if any(it.key.stage in ("remediate", "unblock") for it in work_items) and cfg.local_roots:
                             local_checkouts = discover_local_checkouts(cfg.local_roots)
                         admitted = scheduler.select_dispatchable(work_items, now_monotonic=now_mono)
                         for item in admitted:
@@ -2248,8 +2321,13 @@ def _status_from_live_sweep(
                 "unresolved_threads": sp.unresolved_threads,
                 "review_posted": True if has_review else False,
                 "ci_rollup_state": sp.rollup_state,
+                "mergeable": sp.mergeable,
+                "merge_state_status": sp.merge_state_status,
                 "url": sp.url,
             }
+            is_conflicting = sp.mergeable == "CONFLICTING" or sp.merge_state_status == "DIRTY"
+            is_unknown_merge = (not is_conflicting) and (sp.mergeable == "UNKNOWN" or sp.merge_state_status == "UNKNOWN")
+            is_behind = (not is_conflicting) and (not is_unknown_merge) and sp.merge_state_status == "BEHIND"
             if cr.FAILED in label_set:
                 rec["blocker"] = cr.FAILED
                 escalated.append(rec)
@@ -2264,6 +2342,8 @@ def _status_from_live_sweep(
                         and author_fam
                         and has_review
                         and not has_stage2_stop
+                        and sp.rollup_state not in cr.PENDING_STATUS_STATES
+                        and not is_unknown_merge
                     ):
                         rec["next_stage"] = "remediate"
                         rec["provider"] = author_fam
@@ -2284,12 +2364,36 @@ def _status_from_live_sweep(
                         else:
                             rec["blocker"] = sp.live_status_desc or "cross-review/threads failing"
                         escalated.append(rec)
-                elif sp.rollup_state in cr.FAILING_STATUS_STATES:
-                    rec["blocker"] = "CI check failing"
+                elif cr.REMEDIATION_FAILED in label_set:
+                    rec["blocker"] = cr.REMEDIATION_FAILED
+                    escalated.append(rec)
+                elif cr.UNBLOCK_FAILED in label_set:
+                    rec["blocker"] = cr.UNBLOCK_FAILED
                     escalated.append(rec)
                 elif sp.rollup_state in cr.PENDING_STATUS_STATES:
                     rec["blocker"] = "CI check pending"
                     escalated.append(rec)
+                elif is_unknown_merge:
+                    rec["blocker"] = "mergeability check pending"
+                    escalated.append(rec)
+                elif is_conflicting or is_behind or sp.rollup_state in cr.FAILING_STATUS_STATES:
+                    has_unblock_stop = any(lbl in label_set for lbl in cr.UNBLOCK_STOP_LABELS)
+                    if cfg.is_remediate_enabled(target) and author_fam and has_review and not has_unblock_stop:
+                        rec["next_stage"] = "unblock"
+                        rec["provider"] = author_fam
+                        rec["reason"] = (
+                            "merge conflict with base"
+                            if is_conflicting
+                            else ("behind base branch" if is_behind else "CI check failing")
+                        )
+                        queued_rem.append(rec)
+                    else:
+                        rec["blocker"] = (
+                            "merge conflict with base"
+                            if is_conflicting
+                            else ("branch behind base" if is_behind else "CI check failing")
+                        )
+                        escalated.append(rec)
                 else:
                     ready.append(rec)
             elif author_fam is None or sp.base_ref != target.base:
@@ -2377,7 +2481,15 @@ def collect_fleet_status(
                 continue
             started_dt = _parse_iso_utc(row.started_at)
             elapsed_s = round((now_dt - started_dt).total_seconds(), 1) if started_dt else None
-            stage = "remediate" if row.phase == "remediating" else ("escalate" if row.phase == "escalating" else "review")
+            stage = (
+                "remediate"
+                if row.phase == "remediating"
+                else (
+                    "unblock"
+                    if row.phase == "unblocking"
+                    else ("escalate" if row.phase == "escalating" else "review")
+                )
+            )
             in_flight_keys.add((row.repo.lower(), row.pr_number))
             in_flight.append(
                 {
@@ -2418,14 +2530,20 @@ def collect_fleet_status(
                 "ci_rollup_state": row.ci_rollup_state,
                 "failing_checks": list(row.failing_checks),
                 "pending_checks": list(row.pending_checks),
+                "mergeable": row.mergeable,
+                "merge_state_status": row.merge_state_status,
                 "url": row.url,
             }
             if row.phase in ("queued_review", "dirty"):
                 rec["next_stage"] = "review" if row.phase == "queued_review" else "reconcile"
                 rec["provider"] = row.provider or "pending"
                 queued.append(rec)
-            elif row.phase in ("queued_remediate", "queued_escalate"):
-                rec["next_stage"] = "escalate" if row.phase == "queued_escalate" else "remediate"
+            elif row.phase in ("queued_remediate", "queued_unblock", "queued_escalate"):
+                rec["next_stage"] = (
+                    "escalate"
+                    if row.phase == "queued_escalate"
+                    else ("unblock" if row.phase == "queued_unblock" else "remediate")
+                )
                 rec["provider"] = row.provider
                 rec["reason"] = (
                     f"{row.unresolved_threads} unresolved thread{'s' if row.unresolved_threads != 1 else ''}"
