@@ -40,8 +40,9 @@ folders that contain symlinks, and leaves existing folders it did not install al
 `--force` is passed. Commit `sources.tsv` after an accept.
 
 Cloud sessions and project threads read the copies committed in the repository's
-`.claude/skills/` (see the [README](../README.md#harnesses)). After an accept, refresh
-those copies and commit them with `sources.tsv`; `./scripts/check.sh` fails until you do:
+`.claude/skills/` (see the [README](../README.md#harnesses)). That folder mirrors every
+row of `sources.tsv`, because `--install` copies every row. After an accept, refresh the
+copies and commit them with `sources.tsv`; `./scripts/check.sh` fails until you do:
 
 ```sh
 cd third-party-skills
@@ -60,5 +61,6 @@ the script reads those. Without it, the script clones each repository once into
 
 Add one line to `sources.tsv`, tab-separated: the skill's name, the repository URL, the
 skill folder's path in that repository, and the full commit hash you reviewed. Then run
-`./sync.sh --install`. When the skill needs only the conversation, also run
-`./sync.sh --to ../.claude/skills --install` so cloud sessions get it.
+`./sync.sh --install` and `./sync.sh --to ../.claude/skills --install`, and commit the copy
+so cloud sessions get it too. Every row lands there, so pin only skills that work from the
+conversation and the checkout alone.

@@ -1185,6 +1185,42 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
                 self.assertIn(".claude/skills/renamed: must link to desk/skills/renamed", errs)
                 self.assertIn(".claude/skills/gone: broken symlink", errs)
                 self.assertIn(".claude/skills/notes.md: only skill folders and LICENSE files", errs)
+                for name in ("mine", "renamed", "gone", "notes.md"):
+                    p = skills / name
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                self.assertEqual(errors(), [])
+
+                # Links that resolve here but not in another clone, worktree or cloud checkout
+                (skills / "sharpen").unlink()
+                (skills / "sharpen").symlink_to(td / "desk/skills/sharpen")
+                (skills / "handoff").unlink()
+                (skills / "handoff").symlink_to(f"../../../{td.name}/account-skills/handoff")
+                (skills / "LICENSE-pstack").unlink()
+                (skills / "LICENSE-pstack").symlink_to(td / "desk/skills/LICENSE-pstack")
+                errs = "\n".join(errors())
+                for name in ("sharpen", "handoff", "LICENSE-pstack"):
+                    self.assertIn(f".claude/skills/{name}: use a relative link that stays inside", errs)
+                (skills / "sharpen").unlink()
+                (skills / "sharpen").symlink_to("../../desk/skills/sharpen")
+                (skills / "handoff").unlink()
+                (skills / "handoff").symlink_to("../../account-skills/handoff")
+                (skills / "LICENSE-pstack").unlink()
+                (skills / "LICENSE-pstack").symlink_to("../../desk/skills/LICENSE-pstack")
+                self.assertEqual(errors(), [])
+
+                # A third-party copy holding a symlink, then one missing its SKILL.md
+                (skills / "grilling/leak").symlink_to("/etc/passwd")
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn("third-party copies may not hold symlinks", errs[0])
+                (skills / "grilling/leak").unlink()
+                (skills / "grilling/SKILL.md").unlink()
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn("third-party copy has no SKILL.md", errs[0])
             finally:
                 os.chdir(orig_cwd)
 

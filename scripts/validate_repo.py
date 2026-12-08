@@ -389,15 +389,22 @@ def check_repo_skills() -> None:
         rel = f"{REPO_SKILLS}/{entry}"
         is_license = entry.startswith("LICENSE")
         if os.path.islink(rel):
+            # Judge the link text, not only where it resolves on this machine: an absolute link,
+            # or one that leaves and re-enters through the checkout's folder name, breaks in
+            # other clones, worktrees and cloud sessions.
+            raw = os.readlink(rel)
+            lexical = os.path.normpath(os.path.join(REPO_SKILLS, raw))
             target = os.path.realpath(rel)
             inside = os.path.relpath(target, root)
-            if not os.path.exists(target):
+            if os.path.isabs(raw) or lexical.startswith(".."):
+                fail(f"{rel}: use a relative link that stays inside this repository, not {raw}")
+            elif not os.path.exists(target):
                 fail(f"{rel}: broken symlink")
             elif is_license:
-                if not os.path.isfile(target) or inside.startswith(".."):
+                if not os.path.isfile(target) or inside != lexical:
                     fail(f"{rel}: a LICENSE link must point at a file in this repository")
-            elif inside not in {f"{r}/{entry}" for r in LINKABLE_SKILL_ROOTS}:
-                fail(f"{rel}: must link to desk/skills/{entry} or account-skills/{entry}, not {inside}")
+            elif lexical not in {f"{r}/{entry}" for r in LINKABLE_SKILL_ROOTS} or inside != lexical:
+                fail(f"{rel}: must link to desk/skills/{entry} or account-skills/{entry}, not {raw}")
             elif not os.path.isfile(os.path.join(target, "SKILL.md")):
                 fail(f"{rel}: linked folder has no SKILL.md")
             continue
@@ -405,6 +412,13 @@ def check_repo_skills() -> None:
             continue
         if not os.path.isdir(rel):
             fail(f"{rel}: only skill folders and LICENSE files belong in {REPO_SKILLS}")
+            continue
+        # sync.sh refuses upstream symlinks; refuse them here too, the marker included.
+        nested_links = sorted(
+            os.path.join(d, n) for d, dirs, files in os.walk(rel) for n in dirs + files if os.path.islink(os.path.join(d, n))
+        )
+        if nested_links:
+            fail(f"{rel}: third-party copies may not hold symlinks: {', '.join(nested_links)}")
             continue
         marker = os.path.join(rel, THIRD_PARTY_MARKER)
         if entry not in pins or not os.path.isfile(marker):
@@ -417,6 +431,8 @@ def check_repo_skills() -> None:
             installed = f.read().strip()
         if installed != pins[entry]:
             fail(f"{rel}: copy is at {installed[:7]} but sources.tsv pins {pins[entry][:7]}; run `{refresh}`")
+        elif not os.path.isfile(os.path.join(rel, "SKILL.md")):
+            fail(f"{rel}: third-party copy has no SKILL.md; run `{refresh}`")
 
 
 def check_no_tracked_local_files() -> None:
