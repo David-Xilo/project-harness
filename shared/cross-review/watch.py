@@ -2111,7 +2111,8 @@ def default_work_dir(cfg_path: Path | None = None) -> Path:
         return Path(os.environ["CROSS_REVIEW_WORK_DIR"])
     if cfg_path is not None:
         try:
-            if cfg_path.resolve().is_relative_to(Path("/etc")):
+            # Compare resolved paths on both sides: on macOS /etc is a link to /private/etc.
+            if cfg_path.resolve().is_relative_to(Path("/etc").resolve()):
                 return Path("/var/cache/cross-review")
         except (OSError, ValueError):
             pass
