@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Iterator
 
 SKIP_DIRS = {".git", "node_modules", ".scratch", ".operator", ".worktrees", "worktrees", ".venv", "__pycache__"}
-# Claude Code's tool names, then the Antigravity ones shared/cross-review/crossreview.py denies agy.
+# Claude Code's tool names, then the Antigravity ones the cross-review service denies agy.
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit",
                "write_to_file", "replace_file_content", "multi_replace_file_content", "write_file", "edit_file"}
 DELEGATE_TOOLS = {"Agent", "Task", "SendMessage",
