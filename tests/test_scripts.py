@@ -1128,6 +1128,30 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
 
+    def test_skills_may_not_set_disable_model_invocation(self) -> None:
+        mod = self._load_validator()
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            skill = td / "desk/skills/why/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            by_name = '---\nname: why\ndescription: "Explain a design. Manual-only: run it only when asked for by name."\n'
+            try:
+                os.chdir(td)
+                skill.write_text(by_name + "---\nBody.\n", encoding="utf-8")
+                mod.errors.clear()
+                mod.check_skills_and_agents()
+                self.assertEqual(mod.errors, [])
+
+                skill.write_text(by_name + "disable-model-invocation: true\n---\nBody.\n", encoding="utf-8")
+                mod.errors.clear()
+                mod.check_skills_and_agents()
+                self.assertEqual(len(mod.errors), 1)
+                self.assertIn("drop disable-model-invocation", mod.errors[0])
+            finally:
+                os.chdir(orig_cwd)
+                mod.errors.clear()
+
     def test_repo_skills_are_links_or_pinned_third_party_copies(self) -> None:
         mod = self._load_validator()
         orig_cwd = os.getcwd()

@@ -2,7 +2,6 @@
 name: code-cleanup
 description: "Run an ad-hoc maintenance pass on a repository or path: fewer, truer comments, no dead code or stale docs, merged duplicates, simpler code, only the tests that earn their place, and a verdict on the design. Behaviour stays the same, each area is its own reviewed commit, and design changes come back as plan steps. Use for /desk:code-cleanup, 'clean up this repo', or a maintenance pass after a run of feature work (for a churn-measured, plan-tracked module pass with guards, use refactor). Manual-only: run it only when asked for by name."
 argument-hint: "[<repo or path>]"
-disable-model-invocation: true
 ---
 
 # Code cleanup

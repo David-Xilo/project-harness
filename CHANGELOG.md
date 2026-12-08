@@ -47,9 +47,15 @@ added as a reusable setup package.
   could not load a manual-only skill. Their descriptions still say they run only when asked
   for by name.
 - `.claude/skills/` now links every desk and account skill, so a cloud thread in a project
-  that includes this repository loads all of them under bare names. Manual-only skills
-  still cannot run in a project thread. `scripts/validate_repo.py` fails when a desk or
-  account skill has no link.
+  that includes this repository loads all of them under bare names. `scripts/validate_repo.py`
+  fails when a desk or account skill has no link.
+- The 13 manual-only desk skills (`address-review`, `arena`, `code-cleanup`,
+  `create-verification-skill`, `cross-review`, `figure-it-out`, `interrogate`,
+  `maintain-verification-skill`, `recall`, `reflect`, `swarm`, `technical-writing`, `why`)
+  drop `disable-model-invocation`, so they run in project threads too; their descriptions
+  still say they run only when asked for by name. `scripts/validate_repo.py` fails when a
+  desk or account skill sets the key, and the trigger evals count a skill as manual-only
+  when its description says so.
 - Cloud sessions and claude.ai project threads now get the skills that need only the
   conversation: `.claude/skills/` links `sharpen`, `unslop`, `principles` and `handoff` to
   their folders and holds pinned copies of `grill-me`, `grilling` and

@@ -260,8 +260,11 @@ def check_skills_and_agents() -> tuple[set[str], set[str], set[str]]:
         elif len(desc) > max_desc_chars:
             fail(f"{rel}: description is {len(desc)} chars (max {max_desc_chars})")
         if fm.get("disable-model-invocation") is True:
-            if not re.search(r"only when .*by name", desc, re.I):
-                fail(f"{rel}: manual-only skill must state 'only when ... by name' in description")
+            fail(
+                f"{rel}: drop disable-model-invocation; a claude.ai project thread refuses to load "
+                "such a skill, so a manual-only skill says 'run it only when asked for by name' "
+                "in its description instead"
+            )
         if rel.startswith("desk/skills/"):
             desk_skills.add(folder)
         else:

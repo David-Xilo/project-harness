@@ -1,7 +1,6 @@
 ---
 name: cross-review
 description: "Read-only single-pass defect review of a pull request or branch diff inside a checkout, reading repo rules, per-file patches, callers, and tests to return structured high-signal findings. Used by the cross-review watcher and available interactively. Manual-only: run only when asked for by name."
-disable-model-invocation: true
 effort: high
 ---
 

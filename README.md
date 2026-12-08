@@ -68,9 +68,10 @@ For any other harness, see [Harnesses](#harnesses).
 
 Not sure which skill fits? Ask `/desk:rigor help`.
 
-Half the skills are manual-only (`disable-model-invocation: true`): they cost nothing until
-you type them. A harness that ignores that key lists them like any other skill, so each
-one's description ends by saying it runs only when asked for by name. `rigor`, `architect`,
+Half the skills are manual-only: each one's description ends by saying it runs only when
+asked for by name. They do not set `disable-model-invocation`, because a claude.ai project
+thread receives your `/name` as a message and refuses to load a skill with that key, so
+their descriptions take a little context in every session. `rigor`, `architect`,
 `sharpen`, `benchmark-checklist`, `how`, `blast-radius`, `principles`, `show-me-your-work`,
 `no-comments`, `unslop` and `typescript-best-practices` also load on their own when the
 agent decides a task warrants them (and compose into other skills where framing or
@@ -82,9 +83,8 @@ one `SKILL.md` per skill, no scripts and no reference files, installed into ever
 on the machine by `./install.sh`. They are skills in your home folder, not skills saved
 to a claude.ai account, so a session sees them only if it started after the install, and
 in the Claude desktop app they show up in Code sessions; Cowork lists only the skills saved
-to the account. None of them is manual-only: in a claude.ai project thread the operator's
-`/kickoff` reaches the agent as a message, and only the agent can load the skill, so each
-description says instead that it runs only when the operator asks for it by name. Each
+to the account. `kickoff`, `refactor` and `handoff` are manual-only the same way: their
+descriptions say they run only when the operator asks for them by name. Each
 runs from a project's root folder and reads that project's `AGENTS.md` to learn where its plan, its items
 waiting on the operator (the person the session works for), its decision log, its check
 and its git rules live; it names no project and keeps no files between runs.
@@ -135,13 +135,11 @@ maps those roles to each harness in one place.
   ../.claude/skills --install` writes at their pins. `scripts/validate_repo.py` fails when
   a desk or account skill has no link, a link points anywhere else, or a copy falls behind
   its pin; it prints the `ln -s` line to run. What a cloud thread can use:
-  - Skills Claude loads on its own, or when you name them, work in any thread of a
-    project that includes this repository.
-  - Manual-only skills (`disable-model-invocation`, such as `/why`, `/swarm` or
-    `/grill-me`) do not: a project thread receives your `/name` as a message, and Claude
-    may not load a manual-only skill itself. They run where `/name` reaches Claude Code
-    directly: on your machine, or in a cloud session outside a project. `/grill-me` still
-    works in a thread through `grilling`.
+  - Every desk and account skill works in any thread of a project that includes this
+    repository, manual-only ones such as `/why` or `/swarm` included, because none of
+    them sets `disable-model-invocation`; `validate_repo.py` fails if one does. The
+    third-party `grill-me` keeps that key upstream, so a thread refuses it, but asking
+    to be grilled loads `grilling`, which does the same work.
   - Skills that read a project's files reach only the repositories in that project, and
     nothing on your machine: `/kickoff` and `/refactor` run on this repository but not on
     a project that lives only on your machine, `/decisions` finds no `.operator/` scripts

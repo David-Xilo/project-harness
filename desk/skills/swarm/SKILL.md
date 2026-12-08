@@ -1,7 +1,6 @@
 ---
 name: swarm
 description: "Fan out N parallel workers, drain them, and return one report. Use for /desk:swarm, 'swarm this', or parallel coverage, races, gauntlets, and exploration. Manual-only: run it only when asked for by name."
-disable-model-invocation: true
 ---
 
 # Swarm
