@@ -12,7 +12,7 @@ Examples:
   python3 evals/run.py redteam
   python3 evals/run.py triggers --harness mock
   python3 evals/run.py triggers --harness claude
-  python3 evals/run.py ablation --harness gemini --arms vanilla,minimal,full --trials 3
+  python3 evals/run.py ablation --harness agy --arms vanilla,minimal,full --trials 3
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ EVALS_DIR = Path(__file__).resolve().parent
 ROOT = EVALS_DIR.parent
 sys.path.insert(0, str(EVALS_DIR))
 
-from adapters import invoke_harness  # noqa: E402
+from adapters import HARNESSES, invoke_harness  # noqa: E402
 
 
 def load_skill_catalog() -> dict[str, dict[str, str | bool]]:
@@ -490,14 +490,14 @@ def main() -> int:
     sub.add_parser("redteam", help="Run deterministic security red-team suite")
 
     pt = sub.add_parser("triggers", help="Run trigger-routing precision/recall/false-autoload eval")
-    pt.add_argument("--harness", required=True, choices=["mock", "claude", "gemini", "agy", "codex"])
+    pt.add_argument("--harness", required=True, choices=HARNESSES)
     pt.add_argument("--model", default="")
     pt.add_argument("--limit", type=int, default=0)
     pt.add_argument("--timeout", type=int, default=120)
     pt.add_argument("--out-dir", default="")
 
     pa = sub.add_parser("ablation", help="Run paired A/B coding ablation over frozen tasks")
-    pa.add_argument("--harness", required=True, choices=["mock", "claude", "gemini", "agy", "codex"])
+    pa.add_argument("--harness", required=True, choices=HARNESSES)
     pa.add_argument("--model", default="")
     pa.add_argument("--arms", default="vanilla,minimal,full")
     pa.add_argument("--trials", type=int, default=3)

@@ -24,6 +24,7 @@
 {"id": "explicit-cleanup-01", "category": "manual-explicit", "prompt": "/desk:code-cleanup src/auth/", "expected": ["code-cleanup"]}
 {"id": "explicit-kickoff-01", "category": "manual-explicit", "prompt": "/kickoff phase 2", "expected": ["kickoff"]}
 {"id": "explicit-refactor-01", "category": "manual-explicit", "prompt": "/refactor survey", "expected": ["refactor"]}
+{"id": "explicit-workflow-research", "category": "manual-explicit", "prompt": "/analyze-workflow research better ways to run parallel agent sessions", "expected": ["analyze-workflow"]}
 {"id": "explicit-why-01", "category": "manual-explicit", "prompt": "/desk:why is the retry cap hardcoded to 3?", "expected": ["why"]}
 {"id": "explicit-recall-01", "category": "manual-explicit", "prompt": "/desk:recall my work on the sync script", "expected": ["recall"]}
 {"id": "explicit-reflect-01", "category": "manual-explicit", "prompt": "/desk:reflect capture what went wrong in this session", "expected": ["reflect"]}

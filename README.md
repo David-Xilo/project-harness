@@ -19,7 +19,7 @@ own repository; cross-review lives in `David-Xilo/cross-review`. The full object
 the rules for when a skill stays or goes, are in [AGENTS.md](AGENTS.md#objective).
 
 `desk` is a Claude Code plugin; the same skills, and the account skills beside them, also
-install into other harnesses ([Harnesses](#harnesses)).
+install into Antigravity ([Harnesses](#harnesses)).
 
 Until v0.2.0, this repository also held a harness for running several sessions in
 parallel: mods, hooks, git rules and workspace templates. That is gone. The
@@ -79,7 +79,7 @@ verification needs them).
 
 `kickoff`, `decisions`, `refactor`, `analyze-workflow` and `handoff` are account skills, not plugin
 skills, and each runs as `/<name>`. Their source is in [account-skills/](account-skills/):
-one `SKILL.md` per skill, no scripts and no reference files, installed into every harness
+one `SKILL.md` per skill (`analyze-workflow` adds one script), installed into every harness
 on the machine by `./install.sh`. They are skills in your home folder, not skills saved
 to a claude.ai account, so a session sees them only if it started after the install, and
 in the Claude desktop app they show up in Code sessions; Cowork lists only the skills saved
@@ -104,26 +104,22 @@ maps those roles to each harness in one place.
 | Harness | Account and third-party skills | desk skills | How `/kickoff` starts work |
 |---|---|---|---|
 | Claude Code, CLI and desktop app | `./install.sh`, `third-party-skills/sync.sh --install` | the plugin, as above | desktop sessions; in the CLI, subagents in worktrees |
-| Codex | the same two commands | `./install.sh --to codex desk` | subagents in worktrees |
 | Antigravity | the same two commands | `./install.sh --to antigravity desk` | subagents in worktrees |
-| Gemini CLI | the same two commands | `./install.sh --to gemini desk` | subagents in worktrees, else printed briefs |
-| Another harness | add `--to <its skill folder>`, or `--to agents` for `~/.agents/skills` | `./install.sh --to <folder> desk` | printed briefs to start by hand |
 
 ```sh
-./install.sh                 # the account skills, into every harness found on this machine
-./install.sh --check         # is each installed copy equal to this checkout?
-./install.sh --link          # symlink to this checkout instead of copying
-./install.sh --to codex desk # the desk skills, into one harness
+./install.sh                       # the account skills, into every harness found on this machine
+./install.sh --check               # is each installed copy equal to this checkout?
+./install.sh --link                # symlink to this checkout instead of copying
+./install.sh --to antigravity desk # the desk skills, into one harness
+./install.sh --to <folder> desk    # the desk skills, into any other skill folder
 ```
 
 - With no `--to`, both scripts install into every harness whose home folder exists;
-  [harnesses.sh](shared/harnesses.sh) holds the folders.
+  [harnesses.sh](shared/harnesses.sh) holds the folders, one line per harness. Adding a
+  harness is one line there plus an eval run ([evals/](evals/README.md)).
 - `install.sh` replaces only a skill it installed. A folder of the same name that it did
   not install stays, and the run exits 1; `--force` replaces it. Skills installed by the
   old `account-skills/build.sh` need `--force` once.
-- Codex does not list a skill folder that is a symlink, so `--link` gives it copies.
-  Codex and Gemini CLI also read `~/.agents/skills`: install there or into their own
-  folder, never both.
 - Outside Claude Code the desk skills load under their bare names (`how`, not
   `desk:how`), and a step that asks for a model on another tier runs on the models that
   harness has.
@@ -143,14 +139,13 @@ maps those roles to each harness in one place.
   - Skills that read a project's files reach only the repositories in that project, and
     nothing on your machine: `/kickoff` and `/refactor` run on this repository but not on
     a project that lives only on your machine, `/decisions` finds no `.operator/` scripts
-    (they are gitignored), and `/analyze-workflow` sees only the thread's own transcript.
+    (they are gitignored), and `/analyze-workflow` sees only the thread's own transcript
+    (its `research` mode needs none).
 
   In a local session started in this checkout, each desk skill shows twice, as `/how` and
   `/desk:how`.
-- What was checked: `claude plugin validate` passes on the marketplace and `desk`, Gemini
-  CLI (`0.70.0`) discovers both copied and symlinked skills (`gemini skills list --all`),
-  and Codex lists every skill `install.sh` copies (`codex debug prompt-input`). Antigravity
-  reads `~/.gemini/config/skills/`.
+- What was checked: `claude plugin validate` passes on the marketplace and `desk`, and
+  Antigravity reads `~/.gemini/config/skills/`.
 
 ## More
 

@@ -9,6 +9,13 @@ brings.
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
+- `/analyze-workflow` is the improvement skill the quarterly and model-switch review runs:
+  it measures the three biggest bottlenecks and lists the skills unused for 90 days
+  (its `scripts/skill_usage.py`, with a warning when Claude Code keeps less history than
+  that), reads the skills and rules behind each, researches how others solve them, ranks
+  changes, and applies only the ones the operator picks, by pull request. `research`
+  starts at the research step for an open look at better ways to work. It no longer reads
+  Codex transcripts.
 - CI runs again. Every run since `ci.yml` came back on 2026-12-02 had ended in
   `startup_failure`, because the repository allows only GitHub-owned actions pinned to a
   full commit SHA. `ci.yml` now pins `actions/checkout` and `actions/cache` by SHA, and the
@@ -32,6 +39,11 @@ added as a reusable setup package.
   options now belong to the service's `setup.sh`. The rules and skills name
   `cross-review-resolve <PR>`, with an `Off-diff-ack: <summary>` PR comment as the
   fallback.
+- `install.sh`, `third-party-skills/sync.sh` and the evals support only Claude Code and
+  Antigravity. `shared/harnesses.sh` drops `codex`, `gemini` (Gemini CLI) and `agents`
+  (`~/.agents/skills`) and now lists each harness on one line; `--to <folder>` still
+  installs anywhere. `install.sh --link` no longer copies for Codex, and `evals/run.py`
+  drops its `gemini` and `codex` adapters (`claude`, `agy` and `mock` remain).
 - Added `shared/cross-review/` (`crossreview.py`, `cross-review.yml.tmpl`, `setup.sh`,
   `README.md`): one command installs automated cross-model PR reviews (one read-only
   review round per ready PR, never re-triggered on push, `cross-reviewed` /
