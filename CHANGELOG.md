@@ -9,6 +9,12 @@ brings.
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
+- `README.md` and `AGENTS.md` state the repository's objective: the operator's way of
+  working with agents and the skills they run, for their own projects, in Claude Code and
+  Antigravity. `AGENTS.md` adds when a skill stays or goes (two tests, 90 days unused,
+  review at each model switch and quarterly) and what stays out (anything that runs on
+  its own). `plan.md` lists the steps that follow, starting with moving cross-review to
+  its own repository.
 - Added `shared/cross-review/` (`crossreview.py`, `cross-review.yml.tmpl`, `setup.sh`,
   `README.md`): one command installs automated cross-model PR reviews (one read-only
   review round per ready PR, never re-triggered on push, `cross-reviewed` /
@@ -40,13 +46,6 @@ added as a reusable setup package.
   claude.ai project thread the operator's `/kickoff` arrives as a message, and the agent
   could not load a manual-only skill. Their descriptions still say they run only when asked
   for by name.
-- Cloud sessions and claude.ai project threads now get the skills that need only the
-  conversation: `.claude/skills/` links `sharpen`, `unslop`, `principles` and `handoff` to
-  their folders and holds pinned copies of `grill-me`, `grilling` and
-  `writing-for-agents` (MIT, license beside them). `grilling` is back in `sources.tsv`,
-  because the pinned `grill-me` only loads it; run `./sync.sh --install` once to restore
-  it on machines that pruned it. `scripts/validate_repo.py` fails when a copy falls
-  behind its pin or an entry is not a link to a desk or account skill.
 - Pruned `diagnosing-bugs`, `prototype`, `handoff`, `security-audit`, `grilling`,
   `wizard`, and global `socratic-tutor` from `third-party-skills/sources.tsv` (zero/near-zero
   uses or redundant with built-in/repo-local skills), keeping `grill-me` and

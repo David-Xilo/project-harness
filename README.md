@@ -1,9 +1,25 @@
 # project-harness
 
-Engineering skills for coding agents. `desk` is a Claude Code plugin; the same skills, and
-the account skills beside them, also install into Codex, Antigravity and Gemini CLI. Use
-them to understand code before you change it, design and verify changes, review diffs,
-and write docs. They work in any project and assume no particular workflow.
+How the operator (the person the agents work for) works with coding agents, written down
+once so every agent in every project follows it. The repository holds skills, which are
+prompts for the agent, of three kinds, plus the scripts those skills run:
+
+- **Conventions** set the way of working: document structure, the pull request workflow,
+  and how work starts and comes back to the operator (`shared/working-rules.md`,
+  `/kickoff`, `/decisions`).
+- **Commands** are prompts run often or every once in a while (`/refactor`,
+  `/desk:code-cleanup`, `/desk:blast-radius`).
+- **Learning** skills help the operator study code and ideas (`/desk:how` and its teach
+  mode, `/desk:why`, `/desk:recall`).
+
+It is built for the operator's own projects and supports the harnesses they work in,
+Claude Code and Antigravity. It is public and anyone may use it, but nothing is added only
+for other users. Anything that runs on its own, keeps state or is deployed belongs in its
+own repository; cross-review is moving out ([plan.md](plan.md)). The full objective, and
+the rules for when a skill stays or goes, are in [AGENTS.md](AGENTS.md#objective).
+
+`desk` is a Claude Code plugin; the same skills, and the account skills beside them, also
+install into other harnesses ([Harnesses](#harnesses)).
 
 Until v0.2.0, this repository also held a harness for running several sessions in
 parallel: mods, hooks, git rules and workspace templates. That is gone. The
@@ -111,19 +127,6 @@ maps those roles to each harness in one place.
 - Outside Claude Code the desk skills load under their bare names (`how`, not
   `desk:how`), and a step that asks for a model on another tier runs on the models that
   harness has.
-- Cloud sessions and claude.ai project threads see none of the skills installed on your
-  machine. They load the skills saved to your claude.ai account and the skills committed
-  under each checked-out repository's `.claude/skills/`. This repository commits there,
-  under bare names, the skills that need only the conversation and the checkout:
-  `grill-me` with the `grilling` skill it hands off to, `writing-for-agents`, `sharpen`,
-  `unslop`, `principles` and `handoff`. The desk and account ones are symlinks to their
-  folders here; the third-party ones are copies that `sync.sh --to ../.claude/skills
-  --install` writes at their pins. `scripts/validate_repo.py` fails when a copy falls
-  behind its pin or a link points anywhere else. To add a skill, link it from the
-  repository root with `ln -s ../../desk/skills/<name> .claude/skills/<name>`. Leave out
-  manual-only skills, which a project thread cannot load, and skills that read a project's
-  plan or local files (`kickoff`, `decisions`, `refactor`, `analyze-workflow`). In a local
-  session started in this checkout, the linked desk skills show beside their `desk:` names.
 - What was checked: `claude plugin validate` passes on the marketplace and `desk`, Gemini
   CLI (`0.70.0`) discovers both copied and symlinked skills (`gemini skills list --all`),
   and Codex lists every skill `install.sh` copies (`codex debug prompt-input`). Antigravity
