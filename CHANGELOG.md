@@ -15,7 +15,8 @@ added as a reusable setup package.
   secret scan builds gitleaks `v8.30.1` with `go install` instead of using
   `gitleaks/gitleaks-action`. The first real runs found that the cross-review Stage-3
   base merge failed on a host with no git identity: `git merge --no-commit` now gets the
-  same fallback identity as the commit that completes it.
+  same fallback identity as the commit that completes it, and on macOS a watcher config
+  under `/etc` (a link to `/private/etc`) now gets the system work dir as on Linux.
 - `README.md` and `AGENTS.md` state the repository's objective: the operator's way of
   working with agents and the skills they run, for their own projects, in Claude Code and
   Antigravity. `AGENTS.md` adds when a skill stays or goes (two tests, 90 days unused,
