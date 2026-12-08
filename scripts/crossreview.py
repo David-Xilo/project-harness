@@ -5511,8 +5511,11 @@ def _start_base_merge(checkout_dir: Path, git_dir: Path, base_oid: str) -> tuple
     )
     if anc.returncode == 0:
         return False, [], ""
+    # `git merge` needs a committer identity even with --no-commit; use the same fallback
+    # as the commit that completes the merge, so hosts without user.name/email still work.
+    id_args = _git_commit_identity_args(git_dir, checkout_dir)
     proc = subprocess.run(
-        [*gbase, "-c", "merge.renormalize=false", "merge", "--no-commit", "--no-ff", base_oid],
+        [*gbase, *id_args, "-c", "merge.renormalize=false", "merge", "--no-commit", "--no-ff", base_oid],
         env=safe_env,
         capture_output=True,
         text=True,
