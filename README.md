@@ -1,9 +1,25 @@
 # project-harness
 
-Engineering skills for coding agents. `desk` is a Claude Code plugin; the same skills, and
-the account skills beside them, also install into Codex, Antigravity and Gemini CLI. Use
-them to understand code before you change it, design and verify changes, review diffs,
-and write docs. They work in any project and assume no particular workflow.
+How the operator (the person the agents work for) works with coding agents, written down
+once so every agent in every project follows it. The repository holds skills, which are
+prompts for the agent, of three kinds, plus the scripts those skills run:
+
+- **Conventions** set the way of working: document structure, the pull request workflow,
+  and how work starts and comes back to the operator (`shared/working-rules.md`,
+  `/kickoff`, `/decisions`).
+- **Commands** are prompts run often or every once in a while (`/refactor`,
+  `/desk:code-cleanup`, `/desk:blast-radius`).
+- **Learning** skills help the operator study code and ideas (`/desk:how` and its teach
+  mode, `/desk:why`, `/desk:recall`).
+
+It is built for the operator's own projects and supports the harnesses they work in,
+Claude Code and Antigravity. It is public and anyone may use it, but nothing is added only
+for other users. Anything that runs on its own, keeps state or is deployed belongs in its
+own repository; cross-review is moving out ([plan.md](plan.md)). The full objective, and
+the rules for when a skill stays or goes, are in [AGENTS.md](AGENTS.md#objective).
+
+`desk` is a Claude Code plugin; the same skills, and the account skills beside them, also
+install into other harnesses ([Harnesses](#harnesses)).
 
 Until v0.2.0, this repository also held a harness for running several sessions in
 parallel: mods, hooks, git rules and workspace templates. That is gone. The

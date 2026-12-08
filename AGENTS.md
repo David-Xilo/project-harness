@@ -1,12 +1,49 @@
 # project-harness
 
-Model- and harness-agnostic engineering skills, operator workflows, and deterministic
-guard scripts for coding agents.
+The operator's way of working with coding agents, written once so every agent in every
+project follows it, and the skills (prompts for the agent) the operator runs in their
+projects.
+
+## Objective
+
+- **What it holds.** Skills of three kinds, plus the scripts those skills run:
+  - *Conventions* set the way of working: document structure, the pull request
+    workflow, and how work starts and comes back to the operator
+    (`shared/working-rules.md`, `/kickoff`, `/decisions`).
+  - *Commands* are prompts the operator runs often or every once in a while
+    (`/refactor`, `desk:code-cleanup`, `desk:blast-radius`).
+  - *Learning* skills help the operator study code and ideas (`desk:how` and its teach
+    mode, `desk:why`, `desk:recall`).
+- **Who it is for.** The operator's own projects. The repository is public and others may
+  use it, but nothing is added only for other users.
+- **What stays out.** Anything that runs on its own, keeps state or is deployed (a
+  daemon, a service, a hosted workflow) lives in its own repository with its own release
+  and install. Scripts an agent or a skill runs stay: the merge gate, the doc budget, the
+  worktree cleaner, the project bootstrap, the installer, the lint and the evals. A script
+  both repositories need is copied into both.
+- **When a skill earns its place.** It holds something the operator would otherwise
+  retype, and it changes what the agent does compared with the plain model. A skill that
+  loads on its own must show use in session history and pass the trigger evals; a
+  manual-only skill is judged at the review.
+- **Unused skills.** A skill unused for 90 days gets one decision: change the way of
+  working so a convention or another skill calls it, or remove it. A skill that was wired
+  in and is still unused at the next review is removed.
+- **Review.** When the operator switches main model, and otherwise once a quarter,
+  `/analyze-workflow` lists the bottlenecks and the skills unused for 90 days. A model
+  switch also reruns the evals ablation, since a newer model may already do what a skill
+  asks for.
+- **Supported harnesses.** Claude Code and Antigravity, the ones the operator works in,
+  under the same 90-day rule. Adding one is a line in `shared/harnesses.sh` plus an eval
+  run. Skill text stays harness-neutral, but working in any harness is not a goal.
+- **When the harness changes.** Only when the operator's workflow changes, or when the
+  operator sets out to improve it (tune skills, close gaps). It keeps no roadmap beyond the
+  steps in `plan.md` that come from those two.
 
 ## Operator contract
 
 - **Base branch:** `development`. `main` moves only at tagged releases.
 - **Check command:** `./scripts/check.sh`
+- **Plan:** `plan.md`, open steps only. Delete a step in the commit that finishes it.
 - **Parallelism & queue caps:** No fixed cap on parallel subagent streams with disjoint
   paths; pause new streams when **3** or more open PRs wait on the operator. List written
   paths on a `Locks:` line in each PR body.

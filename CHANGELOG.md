@@ -9,6 +9,12 @@ brings.
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
+- `README.md` and `AGENTS.md` state the repository's objective: the operator's way of
+  working with agents and the skills they run, for their own projects, in Claude Code and
+  Antigravity. `AGENTS.md` adds when a skill stays or goes (two tests, 90 days unused,
+  review at each model switch and quarterly) and what stays out (anything that runs on
+  its own). `plan.md` lists the steps that follow, starting with moving cross-review to
+  its own repository.
 - Added `shared/cross-review/` (`crossreview.py`, `cross-review.yml.tmpl`, `setup.sh`,
   `README.md`): one command installs automated cross-model PR reviews (one read-only
   review round per ready PR, never re-triggered on push, `cross-reviewed` /
