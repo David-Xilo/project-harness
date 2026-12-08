@@ -52,11 +52,16 @@ def load_skill_catalog() -> dict[str, dict[str, str | bool]]:
         fm = m.group(1)
         name_m = re.search(r"^name:\s*(.+)$", fm, re.M)
         desc_m = re.search(r"^description:\s*(.+)$", fm, re.M)
-        manual = bool(re.search(r"^disable-model-invocation:\s*true\s*$", fm, re.M))
         if not name_m or not desc_m:
             continue
         name = name_m.group(1).strip().strip('"').strip("'")
         desc = desc_m.group(1).strip().strip('"').strip("'")
+        # Manual-only skills say so in their description; the frontmatter flag is the
+        # older form, which claude.ai project threads refuse to load.
+        manual = bool(
+            re.search(r"^disable-model-invocation:\s*true\s*$", fm, re.M)
+            or re.search(r"only when .*by name", desc, re.I)
+        )
         catalog[name] = {
             "name": name,
             "description": desc,

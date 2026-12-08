@@ -1,7 +1,6 @@
 ---
 name: reflect
 description: "Spawn three parallel review subagents over the active transcript, surface learnings, and route each to a concrete edit on an existing skill. With 'correct', instead find the mistakes agents keep repeating in this repo and make each one impossible (architecture, types, a lint, a test, docs last). Use when the user says reflect, runs /desk:reflect, or /desk:reflect correct. Manual-only: run it only when asked for by name."
-disable-model-invocation: true
 ---
 
 # Reflect

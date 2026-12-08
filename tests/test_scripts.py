@@ -1128,6 +1128,30 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
 
+    def test_skills_may_not_set_disable_model_invocation(self) -> None:
+        mod = self._load_validator()
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            skill = td / "desk/skills/why/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            by_name = '---\nname: why\ndescription: "Explain a design. Manual-only: run it only when asked for by name."\n'
+            try:
+                os.chdir(td)
+                skill.write_text(by_name + "---\nBody.\n", encoding="utf-8")
+                mod.errors.clear()
+                mod.check_skills_and_agents()
+                self.assertEqual(mod.errors, [])
+
+                skill.write_text(by_name + "disable-model-invocation: true\n---\nBody.\n", encoding="utf-8")
+                mod.errors.clear()
+                mod.check_skills_and_agents()
+                self.assertEqual(len(mod.errors), 1)
+                self.assertIn("drop disable-model-invocation", mod.errors[0])
+            finally:
+                os.chdir(orig_cwd)
+                mod.errors.clear()
+
     def test_repo_skills_are_links_or_pinned_third_party_copies(self) -> None:
         mod = self._load_validator()
         orig_cwd = os.getcwd()
@@ -1161,6 +1185,32 @@ class TestFrontmatterYamlValidation(unittest.TestCase):
 
             try:
                 os.chdir(td)
+                self.assertEqual(errors(), [])
+
+                # No .claude/skills at all
+                skills.rename(td / "skills-moved")
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn(".claude/skills is missing", errs[0])
+                (td / "skills-moved").rename(skills)
+                self.assertEqual(errors(), [])
+
+                # A desk skill with no link
+                (td / "desk/skills/how").mkdir()
+                (td / "desk/skills/how/SKILL.md").write_text("---\nname: how\n---\n", encoding="utf-8")
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn("desk/skills/how: cloud sessions miss it; run `ln -s ../../desk/skills/how .claude/skills/how`", errs[0])
+                (skills / "how").symlink_to("../../desk/skills/how")
+                self.assertEqual(errors(), [])
+
+                # The same name in desk/skills and account-skills: one folder is shadowed
+                (td / "account-skills/how").mkdir()
+                (td / "account-skills/how/SKILL.md").write_text("---\nname: how\n---\n", encoding="utf-8")
+                errs = errors()
+                self.assertEqual(len(errs), 1)
+                self.assertIn("account-skills/how: .claude/skills/how points elsewhere", errs[0])
+                shutil.rmtree(td / "account-skills/how")
                 self.assertEqual(errors(), [])
 
                 # A third-party copy left behind after its pin moved

@@ -1,7 +1,6 @@
 ---
 name: interrogate
 description: "Adversarial multi-model review of a diff: reviewers on different models challenge it through a rubric and a strict code-quality lens, and you sort their findings into act on, consider, noted and dismissed. Use for /desk:interrogate, adversarial review, stress-test this, find blind spots. It adds to code-review and never replaces it. Manual-only: run it only when asked for by name."
-disable-model-invocation: true
 effort: high
 ---
 

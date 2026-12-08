@@ -8,7 +8,7 @@ Validates:
   4. desk:<name> cross-references against actual desk skills and agents.
   5. Documentation parity: README.md, desk/skills/rigor/references/help.md, account-skills/README.md.
   6. third-party-skills/sources.tsv schema (4 columns, kebab name, safe path, 40-hex SHA, unique names).
-  7. .claude/skills holds only links to desk/account skill folders and third-party copies at their pins.
+  7. .claude/skills links every desk/account skill and holds only those links and third-party copies at their pins.
 """
 from __future__ import annotations
 
@@ -260,8 +260,11 @@ def check_skills_and_agents() -> tuple[set[str], set[str], set[str]]:
         elif len(desc) > max_desc_chars:
             fail(f"{rel}: description is {len(desc)} chars (max {max_desc_chars})")
         if fm.get("disable-model-invocation") is True:
-            if not re.search(r"only when .*by name", desc, re.I):
-                fail(f"{rel}: manual-only skill must state 'only when ... by name' in description")
+            fail(
+                f"{rel}: drop disable-model-invocation; a claude.ai project thread refuses to load "
+                "such a skill, so a manual-only skill says 'run it only when asked for by name' "
+                "in its description instead"
+            )
         if rel.startswith("desk/skills/"):
             desk_skills.add(folder)
         else:
@@ -372,10 +375,20 @@ def check_repo_skills() -> None:
 
     Each entry is a symlink to a desk or account skill folder of the same name (or to a
     LICENSE file), a LICENSE file, or a third-party copy that sync.sh installed at the
-    commit third-party-skills/sources.tsv pins.
+    commit third-party-skills/sources.tsv pins. Every desk and account skill has its link.
     """
     if not os.path.isdir(REPO_SKILLS):
+        fail(f"{REPO_SKILLS} is missing; cloud sessions load no skills from this repository")
         return
+    for skill_md in sorted(glob.glob("desk/skills/*/SKILL.md") + glob.glob("account-skills/*/SKILL.md")):
+        folder = os.path.dirname(skill_md)
+        name = os.path.basename(folder)
+        link = f"{REPO_SKILLS}/{name}"
+        if not os.path.islink(link):
+            fail(f"{folder}: cloud sessions miss it; run `ln -s ../../{folder} {link}`")
+        elif os.path.normpath(os.path.join(REPO_SKILLS, os.readlink(link))) != folder:
+            # Also catches one name in both desk/skills and account-skills: one of them is shadowed.
+            fail(f"{folder}: {link} points elsewhere, so cloud sessions load a different skill under this name")
     pins: dict[str, str] = {}
     with open("third-party-skills/sources.tsv", encoding="utf-8") as f:
         lines = f.read().splitlines()

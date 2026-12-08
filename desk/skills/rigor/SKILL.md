@@ -6,8 +6,8 @@ description: "Rigorous engineering mode: match non-trivial multi-step work to a 
 # Rigor
 
 The playbooks this file names are in `playbooks/<name>.md`, next to it. The other skills
-are beside this folder, at `../<name>/SKILL.md`. Most of the skills named below are manual-only,
-so an automated skill loader may refuse them: read that `SKILL.md` and follow it directly.
+are beside this folder, at `../<name>/SKILL.md`. Most of the skills named below are manual-only:
+their descriptions say to run them only when asked for by name, so read that `SKILL.md` and follow it directly.
 Read `references/harness.md` to map abstract jobs, model tiers, effort levels, and folders
 to the harness you run in. For a help question ("rigor help",
 "which skill does X", "how do I word this"), read `references/help.md` and answer from it

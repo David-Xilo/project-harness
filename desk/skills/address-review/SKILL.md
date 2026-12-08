@@ -1,7 +1,6 @@
 ---
 name: address-review
 description: "Single-pass author remediation of posted pull-request review findings, merge conflicts, and failing CI/security checks inside a clean checkout, verifying repository checks and replying without pushing or merging. Manual-only: run only when asked for by name."
-disable-model-invocation: true
 effort: high
 ---
 
