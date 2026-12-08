@@ -8,6 +8,7 @@ Validates:
   4. desk:<name> cross-references against actual desk skills and agents.
   5. Documentation parity: README.md, desk/skills/rigor/references/help.md, account-skills/README.md.
   6. third-party-skills/sources.tsv schema (4 columns, kebab name, safe path, 40-hex SHA, unique names).
+  7. .claude/skills holds only links to desk/account skill folders and third-party copies at their pins.
 """
 from __future__ import annotations
 
@@ -361,6 +362,63 @@ def check_sources_tsv() -> None:
             fail(f"{rel}:{lineno}: commit must be a 40-char lowercase hex SHA, got {commit!r}")
 
 
+REPO_SKILLS = ".claude/skills"
+THIRD_PARTY_MARKER = ".project-harness-third-party"
+LINKABLE_SKILL_ROOTS = ("desk/skills", "account-skills")
+
+
+def check_repo_skills() -> None:
+    """Keep .claude/skills, the skills cloud sessions load from this repository, single-sourced.
+
+    Each entry is a symlink to a desk or account skill folder of the same name (or to a
+    LICENSE file), a LICENSE file, or a third-party copy that sync.sh installed at the
+    commit third-party-skills/sources.tsv pins.
+    """
+    if not os.path.isdir(REPO_SKILLS):
+        return
+    pins: dict[str, str] = {}
+    with open("third-party-skills/sources.tsv", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    for line in lines:
+        parts = line.split("\t")
+        if line.strip() and not line.startswith("#") and len(parts) == 4:
+            pins[parts[0]] = parts[3]
+    root = os.path.realpath(".")
+    refresh = "cd third-party-skills && ./sync.sh --to ../.claude/skills --install"
+    for entry in sorted(os.listdir(REPO_SKILLS)):
+        rel = f"{REPO_SKILLS}/{entry}"
+        is_license = entry.startswith("LICENSE")
+        if os.path.islink(rel):
+            target = os.path.realpath(rel)
+            inside = os.path.relpath(target, root)
+            if not os.path.exists(target):
+                fail(f"{rel}: broken symlink")
+            elif is_license:
+                if not os.path.isfile(target) or inside.startswith(".."):
+                    fail(f"{rel}: a LICENSE link must point at a file in this repository")
+            elif inside not in {f"{r}/{entry}" for r in LINKABLE_SKILL_ROOTS}:
+                fail(f"{rel}: must link to desk/skills/{entry} or account-skills/{entry}, not {inside}")
+            elif not os.path.isfile(os.path.join(target, "SKILL.md")):
+                fail(f"{rel}: linked folder has no SKILL.md")
+            continue
+        if is_license and os.path.isfile(rel):
+            continue
+        if not os.path.isdir(rel):
+            fail(f"{rel}: only skill folders and LICENSE files belong in {REPO_SKILLS}")
+            continue
+        marker = os.path.join(rel, THIRD_PARTY_MARKER)
+        if entry not in pins or not os.path.isfile(marker):
+            fail(
+                f"{rel}: write the skill in desk/skills or account-skills and symlink it here, "
+                f"or pin it in third-party-skills/sources.tsv and run `{refresh}`"
+            )
+            continue
+        with open(marker, encoding="utf-8") as f:
+            installed = f.read().strip()
+        if installed != pins[entry]:
+            fail(f"{rel}: copy is at {installed[:7]} but sources.tsv pins {pins[entry][:7]}; run `{refresh}`")
+
+
 def check_no_tracked_local_files() -> None:
     """Refuse tracked files under local/ or .operator/ so machine-local scripts can never be pushed."""
     if not os.path.exists(".git"):
@@ -388,6 +446,7 @@ def main() -> int:
     check_links_and_refs(desk_skills, desk_agents)
     check_doc_parity(desk_skills, account_skills)
     check_sources_tsv()
+    check_repo_skills()
     check_no_tracked_local_files()
 
     if errors:
@@ -398,7 +457,7 @@ def main() -> int:
 
     print(
         f"ok       manifests, {len(desk_skills)} desk skills, {len(desk_agents)} agent, "
-        f"{len(account_skills)} account skills, links, doc parity, and sources.tsv"
+        f"{len(account_skills)} account skills, links, doc parity, sources.tsv, and .claude/skills"
     )
     return 0
 
