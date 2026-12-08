@@ -1,10 +1,9 @@
 # Third-party skills
 
 Skills written by other people, installed unchanged into the skill folder of every agent
-harness on this machine (Claude Code, Antigravity, Codex, Gemini CLI). This folder
-holds no skill text: [sources.tsv](sources.tsv) names each skill, its repository, its path
-there and the commit it is pinned to, and [sync.sh](sync.sh) keeps the installed copies
-equal to those commits.
+harness on this machine (Claude Code, Antigravity). This folder holds no skill text:
+[sources.tsv](sources.tsv) names each skill, its repository, its path there and the commit
+it is pinned to, and [sync.sh](sync.sh) keeps the installed copies equal to those commits.
 
 | Skill | From | What it does |
 |---|---|---|
@@ -18,13 +17,13 @@ equal to those commits.
 
 ```sh
 cd third-party-skills
-./sync.sh --check            # is each installed copy the pinned commit (and no stale pins)?
-./sync.sh --install          # install every skill at its pinned commit
-./sync.sh --prune            # remove skills sync.sh previously installed that left sources.tsv
-./sync.sh --diff             # fetch, then list what changed upstream since each pin
-./sync.sh --diff grill-me    # the full upstream diff for one skill
-./sync.sh --accept grill-me  # move that pin to the fetched commit and install it
-./sync.sh --to codex --check # one harness, or a folder; repeat --to for more
+./sync.sh --check                  # is each installed copy the pinned commit (and no stale pins)?
+./sync.sh --install                # install every skill at its pinned commit
+./sync.sh --prune                  # remove skills sync.sh previously installed that left sources.tsv
+./sync.sh --diff                   # fetch, then list what changed upstream since each pin
+./sync.sh --diff grill-me          # the full upstream diff for one skill
+./sync.sh --accept grill-me        # move that pin to the fetched commit and install it
+./sync.sh --to antigravity --check # one harness, or a folder; repeat --to for more
 ```
 
 Without `--to`, the script works on `$SKILLS_DEST` when it is set, else on every harness

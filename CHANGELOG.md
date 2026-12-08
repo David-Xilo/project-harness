@@ -30,6 +30,11 @@ added as a reusable setup package.
   review at each model switch and quarterly) and what stays out (anything that runs on
   its own). `plan.md` lists the steps that follow, starting with moving cross-review to
   its own repository.
+- `install.sh`, `third-party-skills/sync.sh` and the evals support only Claude Code and
+  Antigravity. `shared/harnesses.sh` drops `codex`, `gemini` (Gemini CLI) and `agents`
+  (`~/.agents/skills`) and now lists each harness on one line; `--to <folder>` still
+  installs anywhere. `install.sh --link` no longer copies for Codex, and `evals/run.py`
+  drops its `gemini` and `codex` adapters (`claude`, `agy` and `mock` remain).
 - Added `shared/cross-review/` (`crossreview.py`, `cross-review.yml.tmpl`, `setup.sh`,
   `README.md`): one command installs automated cross-model PR reviews (one read-only
   review round per ready PR, never re-triggered on push, `cross-reviewed` /

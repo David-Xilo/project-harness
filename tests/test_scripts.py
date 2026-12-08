@@ -136,7 +136,7 @@ class TestLogSh(unittest.TestCase):
 class TestInstallSh(unittest.TestCase):
     script = str(ROOT / "install.sh")
 
-    def test_copy_check_link_codex_copy_and_foreign_protection(self) -> None:
+    def test_copy_check_link_and_foreign_protection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
             dest = home / "custom-skills"
@@ -167,11 +167,42 @@ class TestInstallSh(unittest.TestCase):
             self.assertEqual(r_force.returncode, 0, r_force.stdout + r_force.stderr)
             self.assertIn("Kickoff", (foreign_dest / "kickoff" / "SKILL.md").read_text(encoding="utf-8"))
 
-            # --link to codex must copy, not symlink
-            r_codex = run(["bash", self.script, "--link", "--to", "codex", "account"], env=env)
-            self.assertEqual(r_codex.returncode, 0, r_codex.stdout + r_codex.stderr)
-            codex_kickoff = home / ".codex" / "skills" / "kickoff"
-            self.assertTrue(codex_kickoff.is_dir() and not codex_kickoff.is_symlink())
+            # --link to a folder symlinks each skill to this checkout
+            linked = home / "linked skills"
+            r_link = run(["bash", self.script, "--link", "--to", str(linked), "account"], env=env)
+            self.assertEqual(r_link.returncode, 0, r_link.stdout + r_link.stderr)
+            linked_kickoff = linked / "kickoff"
+            self.assertTrue(linked_kickoff.is_symlink())
+            self.assertEqual(linked_kickoff.resolve(), (ROOT / "account-skills" / "kickoff").resolve())
+
+            # A name that shared/harnesses.sh does not list is refused, never read as a folder
+            r_unknown = run(["bash", self.script, "--to", "no-such-harness", "account"], env=env)
+            self.assertEqual(r_unknown.returncode, 1)
+            self.assertIn("unknown harness: no-such-harness", r_unknown.stderr)
+            self.assertFalse((ROOT / "no-such-harness").exists())
+
+    def test_default_install_finds_each_harness_home(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            claude_home = home / ".claude"
+            claude_home.mkdir(parents=True)
+            env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(claude_home), "SKILLS_DEST": ""}
+
+            # Only Claude Code has a home: account skills go there alone
+            r = run(["bash", self.script, "account"], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue((claude_home / "skills" / "kickoff" / "SKILL.md").is_file())
+            self.assertFalse((home / ".gemini").exists())
+
+            # With Antigravity's home too, desk skips Claude Code (it loads the plugin)
+            (home / ".gemini" / "config").mkdir(parents=True)
+            r_desk = run(["bash", self.script, "account", "desk"], env=env)
+            self.assertEqual(r_desk.returncode, 0, r_desk.stdout + r_desk.stderr)
+            agy_skills = home / ".gemini" / "config" / "skills"
+            self.assertTrue((agy_skills / "kickoff" / "SKILL.md").is_file())
+            self.assertTrue((agy_skills / "how" / "SKILL.md").is_file())
+            self.assertFalse((claude_home / "skills" / "how").exists())
+            self.assertIn("skipped  " + str(claude_home / "skills"), r_desk.stdout)
 
 
 class TestThirdPartySync(unittest.TestCase):
@@ -1440,6 +1471,27 @@ class TestEnforceBranchProtection(unittest.TestCase):
 
 
 class TestEvalHarnessOffline(unittest.TestCase):
+    def test_every_eval_harness_has_an_adapter(self) -> None:
+        import importlib.util
+        import sys
+
+        spec = importlib.util.spec_from_file_location("eval_adapters", str(ROOT / "evals/adapters.py"))
+        assert spec and spec.loader
+        adapters = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = adapters  # dataclasses look their module up here
+        try:
+            spec.loader.exec_module(adapters)
+        finally:
+            sys.modules.pop(spec.name, None)
+        self.assertIn("mock", adapters.HARNESSES)
+        for harness in adapters.HARNESSES:
+            if harness != "mock":
+                self.assertEqual(adapters.build_command(harness, "prompt")[0], harness)
+        with self.assertRaises(ValueError):
+            adapters.build_command("no-such-harness", "prompt")
+        r = run(["python3", str(ROOT / "evals/run.py"), "triggers", "--harness", "no-such-harness"])
+        self.assertEqual(r.returncode, 2)
+
     def test_triggers_mock_exact_and_zero_false_autoload(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             r = run(["python3", str(ROOT / "evals/run.py"), "triggers", "--harness", "mock", "--out-dir", td])
