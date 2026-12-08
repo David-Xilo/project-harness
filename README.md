@@ -127,6 +127,19 @@ maps those roles to each harness in one place.
 - Outside Claude Code the desk skills load under their bare names (`how`, not
   `desk:how`), and a step that asks for a model on another tier runs on the models that
   harness has.
+- Cloud sessions and claude.ai project threads see none of the skills installed on your
+  machine. They load the skills saved to your claude.ai account and the skills committed
+  under each checked-out repository's `.claude/skills/`. This repository commits there,
+  under bare names, the skills that need only the conversation and the checkout:
+  `grill-me` with the `grilling` skill it hands off to, `writing-for-agents`, `sharpen`,
+  `unslop`, `principles` and `handoff`. The desk and account ones are symlinks to their
+  folders here; the third-party ones are copies that `sync.sh --to ../.claude/skills
+  --install` writes at their pins. `scripts/validate_repo.py` fails when a copy falls
+  behind its pin or a link points anywhere else. To add a skill, link it from the
+  repository root with `ln -s ../../desk/skills/<name> .claude/skills/<name>`. Leave out
+  manual-only skills, which a project thread cannot load, and skills that read a project's
+  plan or local files (`kickoff`, `decisions`, `refactor`, `analyze-workflow`). In a local
+  session started in this checkout, the linked desk skills show beside their `desk:` names.
 - What was checked: `claude plugin validate` passes on the marketplace and `desk`, Gemini
   CLI (`0.70.0`) discovers both copied and symlinked skills (`gemini skills list --all`),
   and Codex lists every skill `install.sh` copies (`codex debug prompt-input`). Antigravity
