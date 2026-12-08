@@ -12,7 +12,7 @@ are the state.
 | `/kickoff` | Reads the plan, asks one round of questions, starts each ready unit with its brief (a desktop session, else a subagent in its own worktree, else a printed brief), then stays up as the hub. Where a project's `AGENTS.md` has a `Hub merge` line, the hub merges the PRs that pass its gate. |
 | `/decisions` | Summary table and grouped briefing of pending `.operator/` scripts and commands, open PRs, decisions with trade-offs, and manual steps (with subagent links); `apply` records answers in plans and marks finished scripts `.done.sh`. |
 | `/refactor` | Surveys hotspots into plan rows, or refactors one module: pin, subtract, reshape, guard, PR with numbers. |
-| `/analyze-workflow` | Reads local coding-agent session transcripts (Claude Code, Antigravity, Codex, or another JSONL log) and names the three biggest time sinks with copy-paste fixes. |
+| `/analyze-workflow` | Reads local coding-agent session transcripts (Claude Code, Antigravity, or another JSONL log) and names the three biggest time sinks with copy-paste fixes. |
 | `/handoff` | Writes a compact, copy-pasteable 5-line state handoff from live git state before clearing or resetting a session to avoid marathon compactions. |
 
 Install or update them all, from the root of your checkout:
@@ -23,8 +23,8 @@ cd <your checkout>
 ```
 
 The script copies each skill into the skill folder of every harness found on this machine
-(Claude Code, Antigravity, Codex, Gemini CLI); `--to <harness or folder>` picks one, and
-`--link` symlinks instead of copying. It replaces only a skill it installed itself, so
-pass `--force` once over copies the old `build.sh` made. Claude Code picks the change up
-without a restart; start a new session in the others. The repository's
-[README](../README.md#harnesses) has the rest.
+(Claude Code, Antigravity); `--to <harness or folder>` picks one, and `--link` symlinks
+instead of copying. It replaces only a skill it installed itself, so pass `--force` once
+over copies the old `build.sh` made. Claude Code picks the change up without a restart;
+start a new session in Antigravity. The repository's [README](../README.md#harnesses) has
+the rest.
