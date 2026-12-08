@@ -941,7 +941,13 @@ class TestBootstrapProject(unittest.TestCase):
             # No checkout beside the harness: one skip line, and the check still passes
             r_skip = run(["bash", script, str(repo)], env={"CROSS_REVIEW_HOME": ""})
             self.assertEqual(r_skip.returncode, 0, r_skip.stdout + r_skip.stderr)
-            skips = [line for line in r_skip.stdout.splitlines() if "cross-review" in line]
+            # Drop the temp path first: a TMPDIR that names cross-review must not add matches
+            tmp_paths = (str(td.resolve()), str(td))
+            def outside_tmp(line: str) -> str:
+                for t in tmp_paths:
+                    line = line.replace(t, "")
+                return line
+            skips = [line for line in r_skip.stdout.splitlines() if "cross-review" in outside_tmp(line)]
             self.assertEqual(len(skips), 1, r_skip.stdout)
             self.assertTrue(skips[0].startswith("skip     cross-review"), skips[0])
             self.assertIn(str(td.resolve() / "cross-review/setup.sh"), skips[0])

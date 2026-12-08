@@ -384,7 +384,7 @@ run_cross_review_setup() {
   elif ((dry_run)); then
     cr_args+=("--dry-run")
   fi
-  if ! "$cr_setup" "${cr_args[@]}"; then
+  if ! bash "$cr_setup" "${cr_args[@]}"; then
     failed=1
   fi
 }
