@@ -8,7 +8,8 @@ harness still holds. Read-only; prints skill names, counts and dates, never prom
 
 A use is a slash command naming the skill, a skill-tool call, or a tool call that reads
 its SKILL.md. A read in a session that also writes into that skill's folder is authoring,
-not use. Sessions whose working folder contains a --service string count apart.
+not use. Sessions whose working folder contains a --service string count apart; in logs
+without a working folder (Antigravity), the session's opening prompt stands in for it.
 
 Usage: python3 -I skill_usage.py [--days 90] [--project DIR]... [--skills DIR]...
            [--transcripts DIR]... [--service TEXT]... [--home DIR] [--now ISO-TIME]
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -28,14 +30,24 @@ from pathlib import Path
 from typing import Iterator
 
 SKIP_DIRS = {".git", "node_modules", ".scratch", ".operator", ".worktrees", "worktrees", ".venv", "__pycache__"}
-WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
-DELEGATE_TOOLS = {"Agent", "Task", "SendMessage"}
+# Claude Code's tool names, then the Antigravity ones shared/cross-review/crossreview.py denies agy.
+WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit",
+               "write_to_file", "replace_file_content", "multi_replace_file_content", "write_file", "edit_file"}
+DELEGATE_TOOLS = {"Agent", "Task", "SendMessage",
+                  "invoke_subagent", "define_subagent", "send_message", "browser_subagent", "run_workflow",
+                  "swarm", "manage_subagents"}
+# Where a generic tool call keeps its name and arguments; a guess wider than Antigravity needs.
+NAME_KEYS = ("name", "tool_name", "toolName")
+ARGS_KEYS = ("args", "arguments", "input", "parameters", "params")
+TARGET_KEY_RE = re.compile(r"path|file", re.I)
 SERVICE_DEFAULT = "project-harness-cross-review"
 COMMAND_RE = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
 SKILL_MD_RE = re.compile(r"skills/([A-Za-z0-9_.:-]+)/SKILL\.md")
 SKILL_DIR_RE = re.compile(r"skills/([A-Za-z0-9_.:-]+)/")
-SLASH_RE = re.compile(r"/([a-z0-9][a-z0-9_-]*(?::[a-z0-9][a-z0-9_-]*)?)\b")
-QUICK = ("command-name", "skills/", '"Skill"', "USER_INPUT", '"content":"/', '"text":"/')
+SLASH_RE = re.compile(r"/([a-z0-9][a-z0-9_-]*(?::[a-z0-9][a-z0-9_-]*)?)(?=\s|$)")
+QUICK = ("command-name", "skills/", '"Skill"', "USER_INPUT")
+# A JSON string field that opens with a slash command, in compact or spaced JSON.
+QUICK_SLASH_RE = re.compile(r'"(?:content|text|prompt|message|input)"\s*:\s*"(?:\s|\\[nrt])*/')
 NAME_RE = re.compile(r"^name:\s*[\"']?([^\"'\n]+?)[\"']?\s*$", re.M)
 DEFAULT_RETENTION_DAYS = 30
 
@@ -82,7 +94,7 @@ def plugin_name(skills_root: Path) -> str | None:
 class Inventory:
     def __init__(self) -> None:
         self.skills: dict[str, Skill] = {}
-        self._seen: set[str] = set()
+        self._seen: dict[str, str] = {}
 
     def add_folder(self, skills_root: Path, source: str, plugin: str | None = None) -> None:
         for md in sorted(skills_root.glob("*/SKILL.md")):
@@ -91,9 +103,11 @@ class Inventory:
     def add(self, md: Path, source: str, plugin: str | None) -> None:
         real = os.path.realpath(md)
         if real in self._seen:
+            # The same file linked into another harness: one skill, one more source.
+            self.skills[self._seen[real]].sources.add(source)
             return
-        self._seen.add(real)
         name = skill_name(md)
+        self._seen[real] = bare(name)
         shown = f"{plugin}:{name}" if plugin else name
         entry = self.skills.setdefault(bare(name), Skill(shown))
         entry.sources.add(source)
@@ -134,17 +148,24 @@ def plugin_roots(config: Path) -> Iterator[tuple[Path, str]]:
 
 
 def parse_time(value: object) -> datetime | None:
-    if isinstance(value, dict) and "seconds" in value:
-        value = value["seconds"]
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        seconds = value / 1000 if value > 1e12 else value
-        return datetime.fromtimestamp(seconds, timezone.utc)
-    if isinstance(value, str) and value[:4].isdigit():
-        try:
+    """An ISO string or epoch number (seconds to nanoseconds, or proto `{"seconds": ...}`); None if neither."""
+    if isinstance(value, dict):
+        value = value.get("seconds")
+    try:
+        if isinstance(value, str) and value.strip().isdigit():
+            value = int(value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if not math.isfinite(value):
+                return None
+            for _ in range(3):  # milliseconds, microseconds, nanoseconds
+                if abs(value) > 1e11:
+                    value /= 1000
+            return datetime.fromtimestamp(value, timezone.utc)
+        if isinstance(value, str) and value[:4].isdigit():
             t = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+            return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
     return None
 
 
@@ -205,17 +226,55 @@ def claude_events(rec: dict) -> Iterator[tuple[str, str]]:
                     yield "read", m.group(1)
 
 
+def is_user_input(rec: dict) -> bool:
+    return rec.get("role") in ("user", "human") or any(v == "USER_INPUT" for v in strings(rec))
+
+
+def tool_calls(obj: object) -> Iterator[tuple[str, dict]]:
+    """(name, arguments) of every dict holding a tool name and its arguments, at any depth."""
+    if isinstance(obj, list):
+        for v in obj:
+            yield from tool_calls(v)
+    if not isinstance(obj, dict):
+        return
+    name = next((obj[k] for k in NAME_KEYS if isinstance(obj.get(k), str)), None)
+    key = next((k for k in ARGS_KEYS if k in obj), None)
+    if name is None or key is None:
+        for v in obj.values():
+            yield from tool_calls(v)
+        return
+    args = obj[key]
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            pass
+    yield name, args if isinstance(args, dict) else {"value": args}
+
+
 def generic_events(rec: dict) -> Iterator[tuple[str, str]]:
-    """Schema-tolerant scan for Antigravity steps and other JSONL logs."""
-    if rec.get("role") in ("user", "human") or any(v == "USER_INPUT" for v in strings(rec)):
+    """Schema-tolerant scan for Antigravity steps and other JSONL logs.
+
+    Only tool-call arguments count, never prose or tool output: a write tool's path into a
+    skill folder is authoring, any other tool's mention of a SKILL.md is a read."""
+    if is_user_input(rec):
         for s in strings(rec):
             m = SLASH_RE.match(s.lstrip())
             if m:
                 yield "invoked", m.group(1)
         return
-    for s in strings(rec):
-        for m in SKILL_MD_RE.finditer(s):
-            yield "read", m.group(1)
+    for tool, args in tool_calls(rec):
+        if tool in DELEGATE_TOOLS:
+            continue
+        if tool in WRITE_TOOLS:
+            for key, target in args.items():
+                if TARGET_KEY_RE.search(key) and isinstance(target, str):
+                    for m in SKILL_DIR_RE.finditer(target):
+                        yield "wrote", m.group(1)
+        else:
+            for s in strings(args):
+                for m in SKILL_MD_RE.finditer(s):
+                    yield "read", m.group(1)
 
 
 class Scanner:
@@ -237,18 +296,19 @@ class Scanner:
         events: list[tuple[str, str, datetime]] = []
         wrote: set[str] = set()
         first: datetime | None = None
-        cwd: str | None = None
+        # The working folder, or for logs without one the opening prompt's text.
+        where: str | None = None
         try:
             with path.open(encoding="utf-8", errors="replace") as f:
                 for lineno, line in enumerate(f):
-                    # Until the first dated record and the first working folder are found,
+                    # Until the first dated record and the working folder are found,
                     # parse every line; after that only lines that can name a skill.
                     if lineno >= 50:
-                        first, cwd = first or mtime, cwd or ""
+                        first, where = first or mtime, where or ""
                     if first is not None and not recent:
                         break
-                    quick = recent and any(k in line for k in QUICK)
-                    if not quick and first is not None and cwd is not None:
+                    quick = recent and (any(k in line for k in QUICK) or QUICK_SLASH_RE.search(line) is not None)
+                    if not quick and first is not None and where is not None:
                         continue
                     try:
                         rec = json.loads(line)
@@ -258,8 +318,11 @@ class Scanner:
                         continue
                     t = record_time(rec)
                     first = first or t
-                    if cwd is None and isinstance(rec.get("cwd"), str):
-                        cwd = rec["cwd"]
+                    if where is None:
+                        if isinstance(rec.get("cwd"), str):
+                            where = rec["cwd"]
+                        elif not is_claude(rec) and is_user_input(rec):
+                            where = "\n".join(strings(rec))
                     if not quick:
                         continue
                     uid = rec.get("uuid")
@@ -278,7 +341,7 @@ class Scanner:
         first = first or mtime
         if hist.earliest is None or first < hist.earliest:
             hist.earliest = first
-        service = bool(cwd) and any(s in cwd for s in self.services)
+        service = bool(where) and any(s in where for s in self.services)
         for kind, name, when in events:
             skill = self.inv.skills.get(name)
             if skill is None or (kind == "read" and name in wrote):
@@ -346,9 +409,11 @@ def main() -> int:
         return 1
 
     scanner = Scanner(inv, since, args.service if args.service is not None else [SERVICE_DEFAULT])
+    antigravity = [Path(p) for app in ("antigravity", "antigravity-cli")
+                   for p in glob.glob(str(gemini / app / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl"))]
     sources = [
         ("claude", sorted(p for p in (config / "projects").rglob("*.jsonl") if p.is_file()) if (config / "projects").is_dir() else []),
-        ("antigravity", sorted(Path(p) for p in glob.glob(str(gemini / "antigravity" / "brain" / "*" / ".system_generated" / "logs" / "*.jsonl")))),
+        ("antigravity", sorted(antigravity)),
     ]
     for extra in args.transcripts:
         sources.append((f"other:{extra}", jsonl_files(Path(extra).expanduser())))
@@ -357,19 +422,23 @@ def main() -> int:
             scanner.scan(path, harness)
 
     print(f"# Skill use over the last {args.days} days ({since:%Y-%m-%d} to {now:%Y-%m-%d})\n")
-    covered = 0
+    # Days every harness's history reaches back: the shortest one bounds what "unused" proves.
+    covered, shortest = args.days, ""
     for harness, hist in scanner.history.items():
         start = f"from {hist.earliest:%Y-%m-%d}" if hist.earliest else "with no dated record"
         print(f"- History: {harness}, {hist.files} transcript file{'s' if hist.files != 1 else ''} {start}")
-        if hist.earliest:
-            covered = max(covered, min(args.days, (now - hist.earliest).days))
+        span = min(args.days, max(0, (now - hist.earliest).days)) if hist.earliest else 0
+        if span < covered:
+            covered, shortest = span, harness
     if not scanner.history:
+        covered = 0
         print("- History: no transcripts found on this machine")
     keep, why = retention(config)
     if "claude" in scanner.history and keep < args.days:
         print(f"- Retention: Claude Code deletes transcripts after {keep} days ({why}); uses older than that are gone.")
     if covered < args.days:
-        print(f"- Short history: transcripts reach back {covered} of {args.days} days, so a skill below with no use is unused for at least {covered} days, not proven unused for {args.days}.")
+        limit = f" ({shortest} history is the shortest)" if shortest else ""
+        print(f"- Short history: transcripts reach back {covered} of {args.days} days{limit}, so a skill below with no use is unused for at least {covered} days, not proven unused for {args.days}.")
     print()
     print("| skill | sources | invoked | read | service | last use | idle days |")
     print("|---|---|---|---|---|---|---|")

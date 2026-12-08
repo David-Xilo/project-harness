@@ -27,12 +27,12 @@ secret and no prompt text beyond the first words of a command.
 
 Inspect whichever local session logs exist on the machine (or the directory the operator
 names): Claude Code JSONL transcripts under `~/.claude/projects/`, Antigravity JSONL
-transcripts under `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`,
-or any other JSONL transcript log the operator points to. Adapt the throwaway parser to
-the JSONL schema found; if no readable session transcript exists on disk, say so, offer
-`research`, and stop. Keep unattended automated checkouts (such as
-`$XDG_CACHE_HOME/project-harness-cross-review` or `~/.cache/project-harness-cross-review`)
-separate from interactive operator totals.
+transcripts under `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`
+(its CLI's under `~/.gemini/antigravity-cli/brain/`), or any other JSONL transcript log
+the operator points to. Adapt the throwaway parser to the JSONL schema found; if no
+readable session transcript exists on disk, say so, offer `research`, and stop. Keep
+unattended automated checkouts (such as `$XDG_CACHE_HOME/project-harness-cross-review`
+or `~/.cache/project-harness-cross-review`) separate from interactive operator totals.
 
 For Claude Code (`~/.claude/projects/<slug>/<id>.jsonl`, where `<slug>` replaces `/` with
 `-`; pass leading-`-` paths as `./…` to shell tools; include `<id>/subagents/*.jsonl`):
@@ -79,10 +79,11 @@ worktree `cwd` (`.worktrees/`, `.claude/worktrees/`) into its project.
   counts, never whole rules. Flag stale settings clones under `.claude/worktrees/` or
   `.scratch/`.
 
-For Antigravity (`~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`,
-skipping the current conversation): map each conversation to its project from workspace or
-file paths in `USER_INPUT` and `tool_calls`. Each `PLANNER_RESPONSE` emits `tool_calls`
-whose `GENERIC` outputs carry `Created At:` and `Completed At:` timestamps:
+For Antigravity (`~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`
+and the same under `~/.gemini/antigravity-cli/brain/`, skipping the current
+conversation): map each conversation to its project from workspace or file paths in
+`USER_INPUT` and `tool_calls`. Each `PLANNER_RESPONSE` emits `tool_calls` whose `GENERIC`
+outputs carry `Created At:` and `Completed At:` timestamps:
 
 - Approval wait: `PLANNER_RESPONSE.created_at` precedes model generation, so never count
   `Created At - created_at` as human wait; compare paired sibling tools in the same turn
@@ -131,9 +132,9 @@ its row is unused. Before the list is final:
 - Cloud sessions (claude.ai project threads, web sessions) leave no transcript on this
   machine: ask in the report whether the operator uses the skill there.
 - Wired in before: in the repository holding the skill's source, run
-  `git log -i --oneline --all-match --grep 'unused-skill review' --grep '<name>'`. A hit
-  means an earlier review chose adapt and the skill is still unused, so the choice now is
-  remove.
+  `git log --oneline -E --grep '^Unused-skill-review: <name>$'` with the name as its row
+  shows it. A hit means an earlier review chose adapt and the skill is still unused, so
+  the choice now is remove.
 
 Done when every bottleneck signal is counted per project and overall, and every listed
 skill has a row with its use or the reason it counts as unused.
@@ -215,8 +216,9 @@ Apply only the numbers the operator picked:
   its commit style, its check command green, and a pull request against the base branch
   whose body lists each change with the bottleneck (and minutes) or unused-skill choice it
   carries out. The operator merges.
-- Adapt: wire the skill in where its caller should call it, and write `unused-skill
-  review` and the skill's name in that commit's message so the next review finds it.
+- Adapt: wire the skill in where its caller should call it, and end that commit's message
+  with the line `Unused-skill-review: <name>`, the name as its row shows it, so the next
+  review finds it.
 - Remove: delete the skill folder and every mention the repository's check or
   `grep -rn <name>` finds (READMEs, links, eval cases, install lists), with a changelog
   line where the repository keeps one.
