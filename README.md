@@ -79,7 +79,7 @@ verification needs them).
 
 `kickoff`, `decisions`, `refactor`, `analyze-workflow` and `handoff` are account skills, not plugin
 skills, and each runs as `/<name>`. Their source is in [account-skills/](account-skills/):
-one `SKILL.md` per skill, no scripts and no reference files, installed into every harness
+one `SKILL.md` per skill (`analyze-workflow` adds one script), installed into every harness
 on the machine by `./install.sh`. They are skills in your home folder, not skills saved
 to a claude.ai account, so a session sees them only if it started after the install, and
 in the Claude desktop app they show up in Code sessions; Cowork lists only the skills saved
@@ -143,7 +143,8 @@ maps those roles to each harness in one place.
   - Skills that read a project's files reach only the repositories in that project, and
     nothing on your machine: `/kickoff` and `/refactor` run on this repository but not on
     a project that lives only on your machine, `/decisions` finds no `.operator/` scripts
-    (they are gitignored), and `/analyze-workflow` sees only the thread's own transcript.
+    (they are gitignored), and `/analyze-workflow` sees only the thread's own transcript
+    (its `research` mode needs none).
 
   In a local session started in this checkout, each desk skill shows twice, as `/how` and
   `/desk:how`.

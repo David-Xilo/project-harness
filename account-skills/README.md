@@ -1,6 +1,6 @@
 # Account skills
 
-Five skills for any agent harness, one `SKILL.md` each, no scripts and no reference files.
+Five skills for any agent harness, one `SKILL.md` each (`analyze-workflow` adds one script).
 Each runs from a project's root folder and reads that project's `AGENTS.md` to learn where its
 plan, its items waiting on the operator (the person the session works for), its decision
 log, its check command and its git rules live. They name no project and keep no files
@@ -12,7 +12,7 @@ are the state.
 | `/kickoff` | Reads the plan, asks one round of questions, starts each ready unit with its brief (a desktop session, else a subagent in its own worktree, else a printed brief), then stays up as the hub. Where a project's `AGENTS.md` has a `Hub merge` line, the hub merges the PRs that pass its gate. |
 | `/decisions` | Summary table and grouped briefing of pending `.operator/` scripts and commands, open PRs, decisions with trade-offs, and manual steps (with subagent links); `apply` records answers in plans and marks finished scripts `.done.sh`. |
 | `/refactor` | Surveys hotspots into plan rows, or refactors one module: pin, subtract, reshape, guard, PR with numbers. |
-| `/analyze-workflow` | Reads local coding-agent session transcripts (Claude Code, Antigravity, Codex, or another JSONL log) and names the three biggest time sinks with copy-paste fixes. |
+| `/analyze-workflow` | Measures the three biggest bottlenecks in local Claude Code and Antigravity session transcripts and the skills unused for 90 days, reads the skills and rules behind each, researches how others solve them, and ranks changes; applies only the ones the operator picks, by pull request. `research` skips measuring for an open look at better ways to work. |
 | `/handoff` | Writes a compact, copy-pasteable 5-line state handoff from live git state before clearing or resetting a session to avoid marathon compactions. |
 
 Install or update them all, from the root of your checkout:

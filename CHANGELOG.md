@@ -9,6 +9,13 @@ brings.
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
+- `/analyze-workflow` is the improvement skill the quarterly and model-switch review runs:
+  it measures the three biggest bottlenecks and lists the skills unused for 90 days
+  (its `scripts/skill_usage.py`, with a warning when Claude Code keeps less history than
+  that), reads the skills and rules behind each, researches how others solve them, ranks
+  changes, and applies only the ones the operator picks, by pull request. `research`
+  starts at the research step for an open look at better ways to work. It no longer reads
+  Codex transcripts.
 - CI runs again. Every run since `ci.yml` came back on 2026-12-02 had ended in
   `startup_failure`, because the repository allows only GitHub-owned actions pinned to a
   full commit SHA. `ci.yml` now pins `actions/checkout` and `actions/cache` by SHA, and the
