@@ -56,7 +56,6 @@ For any other harness, see [Harnesses](#harnesses).
 | `/desk:interrogate` | Review a diff from subagents on other models |
 | `/desk:code-cleanup` | Run a maintenance pass: comments, dead code, duplication, tests and a verdict on the design |
 | `/desk:show-me-your-work` | Keep a log of each decision and its evidence during a long run, and check it at the end |
-| `/desk:reflect` | Turn what went wrong in a chat into fixes for the project's skills and its `AGENTS.md` or `CLAUDE.md`; `/desk:reflect correct` makes a mistake agents keep repeating impossible (architecture, types, a lint, then a test) |
 | `/desk:create-verification-skill`, `/desk:maintain-verification-skill` | Give the project a skill that drives the real app to verify a change, and keep it true |
 | `/desk:benchmark-checklist` | Vet a performance measurement before you report or act on it |
 | `/desk:typescript-best-practices` | Write TypeScript with types that make bad states impossible |

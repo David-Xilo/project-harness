@@ -49,8 +49,9 @@ Each line is a trigger and the skill it calls.
 - **A skill that is wrong mid-task:** fix it in its own commit, not inside the feature
   work. Don't work around it silently.
 - **Long, unattended or multi-phase work:** a trail with `desk:show-me-your-work`.
-- **The same correction a second time:** the `desk:reflect` skill's correct mode
-  (`../reflect/references/correct.md`).
+- **The same correction a second time:** make the mistake impossible structurally
+  (architecture, types, a lint, or a test; docs last) per the
+  `encode-lessons-in-structure` principle.
 
 ## Principles
 
@@ -72,7 +73,7 @@ principles you read this session.
 
 Spawn subagents with your harness's subagent tool (see `references/harness.md` for mappings
 and single-context fallbacks). A skill that specifies its own model tiers (`how`, `why`,
-`interrogate`, `reflect`, `architect`) keeps them. Otherwise:
+`interrogate`, `architect`) keeps them. Otherwise:
 
 - Use the `strong` tier for the hardest changes (cross-cutting design, concurrency, subtle
   algorithms) and for judgment and prose; `fast` for routine code and verification; `cheap`

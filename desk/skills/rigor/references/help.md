@@ -43,8 +43,6 @@ gives.
 | Keep a decision trail, and review it afterwards | `/desk:show-me-your-work` |
 | Look up an engineering principle | `/desk:principles` |
 | Run a maintenance pass on a repository | `/desk:code-cleanup` |
-| Turn what a session taught into skill edits | `/desk:reflect` |
-| Stop agents repeating the same mistakes | `/desk:reflect correct` |
 
 If a desk skill is missing from the table, read its frontmatter and route by its
 description.
@@ -78,7 +76,6 @@ Swap in the real paths and done checks. Informal wording works.
 - `/desk:rigor turn this design into a plan: small verifiable steps, each with its check.`
 - `/desk:interrogate the whole branch, skeptically. no changes yet, no nitpicks unless it's a real bug.`
 - `/desk:show-me-your-work catch me up on what you did.` Read its Attention section first.
-- `/desk:reflect capture what we learned so the next run doesn't repeat it.`
 
 ## Word the prompt
 
