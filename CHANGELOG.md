@@ -5,10 +5,12 @@ brings.
 
 ## Unreleased (v1.2.0)
 
-`desk` moves to `1.2.0` (22 skills; `tdd` retired to avoid test bloat), skill load modes
+`desk` moves to `1.2.0` (21 skills; `tdd` and unused skills retired), skill load modes
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
+- Removed unused `desk:swarm` skill (0 real uses in 90-day review; superseded by native
+  harness fan-out and `/kickoff`).
 - CI drops the macOS job. The operator's machines run Linux, the job never gated a merge,
   and on 2026-12-08 five of its last sixteen runs were cancelled after 15 minutes with no
   macOS runner. The Linux `mawk` and `gawk` jobs still run `./scripts/check.sh`.

@@ -52,7 +52,6 @@ For any other harness, see [Harnesses](#harnesses).
 | `/desk:principles` | Load the engineering rules before a design choice or before calling work done |
 | `/desk:architect`, `/desk:arena` | Design a change from competing sketches on two models, and pick or merge the best |
 | `/desk:figure-it-out` | Plan an auditable run when no narrower skill fits, such as a large migration you review after stepping away |
-| `/desk:swarm` | Fan out parallel workers for coverage, races or exploration, and get one report back |
 | `/desk:blast-radius` | Find what a change could break outside its diff |
 | `/desk:cross-review` | Run a read-only single-pass defect review of a pull request or branch diff against repo rules, callers, and tests |
 | `/desk:address-review` | Run a single-pass author remediation on posted pull-request review findings, verify repo checks, and prepare thread replies |
@@ -132,7 +131,7 @@ maps those roles to each harness in one place.
   a desk or account skill has no link, a link points anywhere else, or a copy falls behind
   its pin; it prints the `ln -s` line to run. What a cloud thread can use:
   - Every desk and account skill works in any thread of a project that includes this
-    repository, manual-only ones such as `/why` or `/swarm` included, because none of
+    repository, manual-only ones such as `/why` or `/interrogate` included, because none of
     them sets `disable-model-invocation`; `validate_repo.py` fails if one does. The
     third-party `grill-me` keeps that key upstream, so a thread refuses it, but asking
     to be grilled loads `grilling`, which does the same work.

@@ -29,8 +29,9 @@ Each line is a trigger and the skill it calls.
 - **Any code:** name the data shape first, and pick its structure (the `model-the-domain`
   principle).
 - **Code that crosses a function boundary:** the `desk:architect` skill.
-- **Fan-out:** `desk:swarm` for coverage, races and exploration; `desk:arena` for design
-  or code bake-offs with a base and grafts.
+- **Fan-out:** parallel subagents in isolated worktrees (or the harness's native fan-out
+  tool) for coverage, races and exploration; `desk:arena` for design or code bake-offs
+  with a base and grafts.
 - **A contested design:** `desk:interrogate` before the PR.
 - **Non-trivial multi-step work:** the throughput checkpoint (Feature, step 3).
 - **Any prose, the reply included:** `desk:unslop`. Docs, commit messages and PR bodies:
@@ -72,7 +73,7 @@ principles you read this session.
 
 Spawn subagents with your harness's subagent tool (see `references/harness.md` for mappings
 and single-context fallbacks). A skill that specifies its own model tiers (`how`, `why`,
-`interrogate`, `reflect`, `arena`, `swarm`, `architect`) keeps them. Otherwise:
+`interrogate`, `reflect`, `arena`, `architect`) keeps them. Otherwise:
 
 - Use the `strong` tier for the hardest changes (cross-cutting design, concurrency, subtle
   algorithms) and for judgment and prose; `fast` for routine code and verification; `cheap`

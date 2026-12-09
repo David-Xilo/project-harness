@@ -35,7 +35,6 @@ gives.
 | Address posted PR review findings in a clean checkout and verify checks | `/desk:address-review` |
 | Settle types and module shape before code | `/desk:architect` |
 | Get several attempts at one brief, merged into the best | `/desk:arena` |
-| Run parallel checks over slices, or race workers | `/desk:swarm` |
 | Have two models review a diff and try to break it | `/desk:interrogate` |
 | Apply TypeScript rules to `.ts` work | `/desk:typescript-best-practices` |
 | Strip comments before review | `/desk:no-comments` |
@@ -58,8 +57,7 @@ Close calls:
 
 - `/desk:how` explains what the code does, `/desk:why` the reasons; "teach me" puts `/desk:how`
   in teach mode, which runs one or both and explains plainly.
-- `/desk:arena` gives every worker the same brief and merges the best parts; `/desk:swarm` splits
-  the work into slices or a race and returns one report.
+- `/desk:arena` gives every worker the same brief and merges the best parts.
 - `/desk:architect` implements right after it settles the design; add "with checkpoint" to
   review the design first.
 - `/desk:interrogate` reviews the diff; `/desk:blast-radius` looks for breakage outside it. Neither
@@ -88,7 +86,6 @@ Swap in the real paths and done checks. Informal wording works.
 - `/desk:rigor prototype a few options for <feature>, with screenshots to compare.`
 - `/desk:rigor turn this design into a plan: small verifiable steps, each with its check.`
 - `/desk:interrogate the whole branch, skeptically. no changes yet, no nitpicks unless it's a real bug.`
-- `/desk:swarm check every module against its verify skill. one worker per module, one report.`
 - `/desk:show-me-your-work catch me up on what you did.` Read its Attention section first.
 - `/desk:reflect capture what we learned so the next run doesn't repeat it.`
 
