@@ -133,9 +133,9 @@ class TestOtherLog(unittest.TestCase):
 
 
 class TestReadFiltering(unittest.TestCase):
-    """Non-read tools and in-repo inspections do not inflate read counts; service hits do not hide them."""
+    """Non-read tools do not inflate read counts; in-project and tilde reads still surface; service hits do not hide them."""
 
-    def test_ignores_bash_structured_output_and_in_project_reads(self) -> None:
+    def test_ignores_non_read_tools_but_keeps_in_project_and_tilde_reads(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             proj = (home / "repo").resolve()
@@ -152,13 +152,8 @@ class TestReadFiltering(unittest.TestCase):
                       "input": {"files": [f"{proj}/skills/alpha/SKILL.md"]}},
                      {"type": "tool_use", "id": "t3", "name": "Read",
                       "input": {"file_path": f"{proj}/skills/beta/SKILL.md"}},
-                 ]}},
-            ])
-            write_jsonl(home / ".claude/projects/repo-other/s3.jsonl", [
-                {"type": "assistant", "uuid": "a3", "cwd": f"{proj}-other", "timestamp": ago(1),
-                 "message": {"role": "assistant", "content": [
-                     {"type": "tool_use", "id": "t6", "name": "Read",
-                      "input": {"file_path": f"{proj}/skills/gamma/SKILL.md"}},
+                     {"type": "tool_use", "id": "t3b", "name": "Read",
+                      "input": {"file_path": "~/.gemini/config/skills/gamma/SKILL.md"}},
                  ]}},
             ])
             write_jsonl(home / ".gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl", [
@@ -181,10 +176,10 @@ class TestReadFiltering(unittest.TestCase):
             ])
             out, rows = run(home, "--project", str(proj))
         self.assertEqual(rows["alpha"][2:5], ["0", "0", "0"])
-        self.assertEqual(rows["beta"][2:5], ["0", "0", "0"])
+        self.assertEqual(rows["beta"][2:5], ["0", "1", "0"])
         self.assertEqual(rows["gamma"][2:5], ["0", "2", "1"])
         self.assertEqual(rows["delta"][2:5], ["0", "0", "1"])
-        self.assertIn("Read but never invoked (check each read was a real use): gamma", out)
+        self.assertIn("Read but never invoked (check each read was a real use): beta, gamma", out)
         self.assertIn("Service-only (check whether service-driven or unused interactively): delta", out)
 
 
