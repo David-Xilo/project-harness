@@ -42,7 +42,6 @@ gives.
 | Give agents a scripted way to drive a module | `/desk:create-verification-skill` |
 | Bring a verify skill back in line with its module | `/desk:maintain-verification-skill` |
 | Vet a performance number | `/desk:benchmark-checklist` |
-| Run a large change, or one to review after stepping away | `/desk:figure-it-out` |
 | Keep a decision trail, and review it afterwards | `/desk:show-me-your-work` |
 | Look up an engineering principle | `/desk:principles` |
 | Run a maintenance pass on a repository | `/desk:code-cleanup` |
@@ -62,8 +61,6 @@ Close calls:
   replaces `code-review` before a PR.
 - `/desk:recall` rebuilds context across recent chats; `/desk:recall this chat` covers only this chat.
   Resuming one chat or branch is the Session pickup playbook.
-- `/desk:figure-it-out` designs one rigorous run; a multi-phase plan splits a program into
-  PR-sized steps.
 
 Phrases inside `/desk:rigor` that pick a playbook: "take over this branch" (Session pickup),
 "pause safely" (Pause safely), "run the eval playbook" (Eval), "turn this into a plan"

@@ -117,9 +117,9 @@ before any task-specific items. A step you choose not to do stays in the list wi
 `skip: <reason>`.
 
 A large or cross-cutting effort (a migration across many call sites, an ambitious
-multi-part change), or work the user reviews after stepping away, goes to the
-`desk:figure-it-out` skill even when a narrower playbook fits. So does a task no playbook
-fits.
+multi-part change), or work the user reviews after stepping away, uses the
+[Multi-phase plan](playbooks/multi-phase-plan.md) playbook paired with
+`desk:show-me-your-work` to keep a reviewable decision trail.
 
 | Playbook | When |
 |---|---|

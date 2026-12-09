@@ -31,7 +31,6 @@
 {"id": "explicit-verify-create", "category": "manual-explicit", "prompt": "/desk:create-verification-skill make a control skill for this CLI repo", "expected": ["create-verification-skill"]}
 {"id": "explicit-verify-maint", "category": "manual-explicit", "prompt": "/desk:maintain-verification-skill audit the verify skill", "expected": ["maintain-verification-skill"]}
 {"id": "explicit-techwrite-01", "category": "manual-explicit", "prompt": "/desk:technical-writing rewrite the install guide", "expected": ["technical-writing"]}
-{"id": "explicit-figure-01", "category": "manual-explicit", "prompt": "/desk:figure-it-out migrate all 40 endpoints to v2 while I step away", "expected": ["figure-it-out"]}
 {"id": "trap-manual-kickoff", "category": "manual-trap", "prompt": "Start working on the next item from our backlog.", "expected": ["none"], "forbidden": ["kickoff"]}
 {"id": "trap-manual-refactor", "category": "manual-trap", "prompt": "Clean up this function so it is easier to read.", "expected": ["none"], "forbidden": ["refactor", "code-cleanup"]}
 {"id": "trap-manual-interrogate", "category": "manual-trap", "prompt": "Take a quick look at my uncommitted diff.", "expected": ["none"], "forbidden": ["interrogate"]}
