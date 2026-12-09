@@ -37,7 +37,10 @@ what the code does now. This pass is the step back.
    Keep only the comments that say why: a workaround, a constraint, a choice the code
    cannot show.
 2. **Clutter and staleness.** Dead code, unused options and files, leftovers of dropped
-   designs, docs that describe what no longer exists. Prove each removal safe with the
+   designs, docs that describe what no longer exists. When the repository keeps a
+   project-local verification skill (`verify-*/SKILL.md`), run
+   `desk:maintain-verification-skill` (read `../maintain-verification-skill/SKILL.md`; it
+   is manual-only) to audit its feature map for drift. Prove each removal safe with the
    `desk:blast-radius` skill: look past grep for callers by string, config, scripts, CI and
    docs, and run the real code.
 3. **Duplication.** Merge copies only when they must change together. Two identical

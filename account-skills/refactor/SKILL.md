@@ -34,7 +34,9 @@ whatever it says to skip in git scans; in a root whose modules are their own
 repositories, run it inside each module. Code files that keep changing in the same
 commits across folders are a leaking boundary. Add the stack's own counts where a tool
 exists (dead code, unused dependencies, functions over the tool's complexity threshold,
-else 10, import cycles). Write one row "Refactor pass: run the refactor skill on
+else 10, import cycles). When the module also keeps a project-local verification skill
+(`verify-*/SKILL.md`), note whether its feature map needs a `/desk:maintain-verification-skill`
+pass alongside refactoring. Write one row "Refactor pass: run the refactor skill on
 `<module>`; <the evidence in one line>" per module worth it, at most three and often none, in the shape
 and place the project lists ready work; commit that file alone by the project's git rule;
 stop. Reply with the ranking.
@@ -76,7 +78,9 @@ stop. Reply with the ranking.
    violation, then revert. Commit: `chore(<module>): guard <rule>`.
 6. Verify: the full check against the baseline; the before and after numbers (lines,
    dead code, unused dependencies, cycles, functions over the complexity threshold, the
-   top hotspots). Review the branch diff for bugs the moves introduced: with the
+   top hotspots). When the module has a project-local `verify-*/SKILL.md` whose targets
+   moved, run `desk:maintain-verification-skill` (read its `SKILL.md`; it is manual-only)
+   to keep the feature map honest. Review the branch diff for bugs the moves introduced: with the
    harness's own review command where it has one, else by reading `git diff <base>...`
    yourself; fix what holds. Revert any
    step that did not make the code easier to read somewhere: fewer branches, layers,
