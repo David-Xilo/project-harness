@@ -54,10 +54,10 @@ stop. Reply with the ranking.
    fails if its behaviour changes. Where none does, write characterisation tests of what
    the code does today, odd outputs included (a snapshot, golden files, a script that diffs
    old and new output on recorded input). An odd output is the contract until a plan row
-   says otherwise. Before reshaping code that looks wrong on purpose, read why it is there
-   (`git log -L`, the PR, the callers); a reason found is a constraint to keep or turn into
-   a check. Commit the pins that guard tricky logic: `test(<module>): pin <behaviour>
-   before refactor`.
+   says otherwise. Before reshaping code that looks wrong on purpose, run `desk:why` (read
+   its `SKILL.md`; it is manual-only) to trace `git log -L`, PRs, local decision logs, and
+   callers; a reason found is a constraint to keep or turn into a check. Commit the pins
+   that guard tricky logic: `test(<module>): pin <behaviour> before refactor`.
 3. Subtract: comments that restate the code, stale TODOs and section markers; dead code,
    unused dependencies, options and files, docs of what no longer exists. Prove each
    removal of anything reached by name (config keys, routes, serialised fields,
