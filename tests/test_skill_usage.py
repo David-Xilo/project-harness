@@ -132,6 +132,57 @@ class TestOtherLog(unittest.TestCase):
         })
 
 
+class TestReadFiltering(unittest.TestCase):
+    """Non-read tools do not inflate read counts; in-project and tilde reads still surface; service hits do not hide them."""
+
+    def test_ignores_non_read_tools_but_keeps_in_project_and_tilde_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            proj = (home / "repo").resolve()
+            for name in ("alpha", "beta", "gamma", "delta"):
+                src = make_skill(proj / "skills", name)
+                (home / ".gemini/config/skills").mkdir(parents=True, exist_ok=True)
+                (home / ".gemini/config/skills" / name).symlink_to(src)
+            write_jsonl(home / ".claude/projects/repo/s1.jsonl", [
+                {"type": "assistant", "uuid": "a1", "cwd": str(proj), "timestamp": ago(1),
+                 "message": {"role": "assistant", "content": [
+                     {"type": "tool_use", "id": "t1", "name": "Bash",
+                      "input": {"command": f"ls {proj}/skills/alpha/SKILL.md"}},
+                     {"type": "tool_use", "id": "t2", "name": "StructuredOutput",
+                      "input": {"files": [f"{proj}/skills/alpha/SKILL.md"]}},
+                     {"type": "tool_use", "id": "t3", "name": "Read",
+                      "input": {"file_path": f"{proj}/skills/beta/SKILL.md"}},
+                     {"type": "tool_use", "id": "t3b", "name": "Read",
+                      "input": {"file_path": "~/.gemini/config/skills/gamma/SKILL.md"}},
+                 ]}},
+            ])
+            write_jsonl(home / ".gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl", [
+                {"type": "USER_INPUT", "created_at": ago(1), "content": "Work on /other/project"},
+                {"type": "PLANNER_RESPONSE", "created_at": ago(1),
+                 "tool_calls": [
+                     {"name": "read_file", "args": {"Path": str(home / ".gemini/config/skills/gamma/SKILL.md")}},
+                     {"name": "run_command", "args": {"CommandLine": "cat skills/alpha/SKILL.md"}},
+                 ]},
+            ])
+            checkout = "/home/u/.cache/project-harness-cross-review/r/pr-2"
+            write_jsonl(home / ".claude/projects/svc/s2.jsonl", [
+                {"type": "assistant", "uuid": "a2", "cwd": checkout, "timestamp": ago(1),
+                 "message": {"role": "assistant", "content": [
+                     {"type": "tool_use", "id": "t4", "name": "Read",
+                      "input": {"file_path": f"{checkout}/skills/gamma/SKILL.md"}},
+                     {"type": "tool_use", "id": "t5", "name": "Read",
+                      "input": {"file_path": f"{checkout}/skills/delta/SKILL.md"}},
+                 ]}},
+            ])
+            out, rows = run(home, "--project", str(proj))
+        self.assertEqual(rows["alpha"][2:5], ["0", "0", "0"])
+        self.assertEqual(rows["beta"][2:5], ["0", "1", "0"])
+        self.assertEqual(rows["gamma"][2:5], ["0", "2", "1"])
+        self.assertEqual(rows["delta"][2:5], ["0", "0", "1"])
+        self.assertIn("Read but never invoked (check each read was a real use): beta, gamma", out)
+        self.assertIn("Service-only (check whether service-driven or unused interactively): delta", out)
+
+
 class TestParsers(unittest.TestCase):
     def test_slash_command_ends_at_whitespace(self) -> None:
         self.assertEqual(su.SLASH_RE.match("/desk:how explain").group(1), "desk:how")

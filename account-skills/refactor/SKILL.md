@@ -34,7 +34,9 @@ whatever it says to skip in git scans; in a root whose modules are their own
 repositories, run it inside each module. Code files that keep changing in the same
 commits across folders are a leaking boundary. Add the stack's own counts where a tool
 exists (dead code, unused dependencies, functions over the tool's complexity threshold,
-else 10, import cycles). Write one row "Refactor pass: run the refactor skill on
+else 10, import cycles). When the module also keeps a project-local verification skill
+(`verify-*/SKILL.md`), note whether its feature map needs a `/desk:maintain-verification-skill`
+pass alongside refactoring. Write one row "Refactor pass: run the refactor skill on
 `<module>`; <the evidence in one line>" per module worth it, at most three and often none, in the shape
 and place the project lists ready work; commit that file alone by the project's git rule;
 stop. Reply with the ranking.
@@ -47,14 +49,15 @@ stop. Reply with the ranking.
 1. Baseline: run the module's check as the project states it. Keep the commands and
    numbers in the reply. A red check on the base is not yours to fix: write a plan row
    and stop.
-2. Pin: before touching a hotspot, make sure a test fails if its behaviour changes.
-   Where none does, write characterisation tests of what the code does today, odd
-   outputs included (a snapshot, golden files, a script that diffs old and new output on
-   recorded input). An odd output is the contract until a plan row says otherwise.
-   Before reshaping code that looks wrong on purpose, read why it is there (`git log -L`,
-   the PR, the callers); a reason found is a constraint to keep or turn into a check.
-   Commit the pins that guard tricky logic: `test(<module>): pin <behaviour> before
-   refactor`.
+2. Pin: before touching an unfamiliar multi-file hotspot, run `desk:how` over the
+   subsystem so its contract and ownership boundaries are clear, then make sure a test
+   fails if its behaviour changes. Where none does, write characterisation tests of what
+   the code does today, odd outputs included (a snapshot, golden files, a script that diffs
+   old and new output on recorded input). An odd output is the contract until a plan row
+   says otherwise. Before reshaping code that looks wrong on purpose, run `desk:why` (read
+   its `SKILL.md`; it is manual-only) to trace `git log -L`, PRs, local decision logs, and
+   callers; a reason found is a constraint to keep or turn into a check. Commit the pins
+   that guard tricky logic: `test(<module>): pin <behaviour> before refactor`.
 3. Subtract: comments that restate the code, stale TODOs and section markers; dead code,
    unused dependencies, options and files, docs of what no longer exists. Prove each
    removal of anything reached by name (config keys, routes, serialised fields,
@@ -76,7 +79,9 @@ stop. Reply with the ranking.
    violation, then revert. Commit: `chore(<module>): guard <rule>`.
 6. Verify: the full check against the baseline; the before and after numbers (lines,
    dead code, unused dependencies, cycles, functions over the complexity threshold, the
-   top hotspots). Review the branch diff for bugs the moves introduced: with the
+   top hotspots). When the module has a project-local `verify-*/SKILL.md` whose targets
+   moved, run `desk:maintain-verification-skill` (read its `SKILL.md`; it is manual-only)
+   to keep the feature map honest. Review the branch diff for bugs the moves introduced: with the
    harness's own review command where it has one, else by reading `git diff <base>...`
    yourself; fix what holds. Revert any
    step that did not make the code easier to read somewhere: fewer branches, layers,

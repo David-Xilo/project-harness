@@ -5,8 +5,9 @@ which adds behaviour, and Bug fix, which corrects it.
 
 If the cleanup reveals a missing feature or a real bug, split it out and ship the
 structural change first, against the pinned contract. A redesign is allowed, but name it
-and route it to Feature. Large or cross-cutting structural work belongs to
-`desk:figure-it-out`; this playbook is the small-to-medium change.
+and route it to Feature. Large or cross-cutting structural work uses the
+[Multi-phase plan](multi-phase-plan.md) playbook with `desk:show-me-your-work`; this
+playbook is the small-to-medium change.
 
 1. Pin the behaviour first. Learn the contract with `desk:how`, then capture the current
    behaviour before any structure moves: a characterization test, a snapshot, or an

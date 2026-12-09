@@ -45,7 +45,10 @@ the state of the work, in the root and in each module repository a candidate liv
 `git worktree list` (flagging already-merged worktrees with leftover untracked files for
 the operator to review rather than removing them automatically), branches ahead of the base branch, and any sessions or subagents
 already running if your harness exposes a session/subagent list (otherwise skip that
-check and say so). A row that already has a PR, a worktree or a running session is in
+check and say so). Run multi-repo `git fetch` and `gh pr list` checks concurrently (in
+parallel tool calls or bounded parallel jobs, never a serial loop across every module),
+and invoke `git` and `gh` directly with literal paths rather than wrapping them in
+`bash -c`, variable assignments, or chained `cd` commands so prefix allowlists match. A row that already has a PR, a worktree or a running session is in
 flight, not a candidate; also read each open PR body's `Locks:` line so no new stream
 writes a path already locked by an open PR. Count open ready PRs waiting on the operator
 (excluding unreviewed ready PRs still queued or running in `watch.py` when the review
@@ -192,7 +195,9 @@ After the last start you are the hub; stay in this session. Keep a status table
   remove only worktrees with nothing uncommitted or unpushed (using
   `shared/worktree-clean.sh --apply` where available, only once no streams are active; it
   keeps dirty worktrees and worktrees sitting at the base tip), and say what you kept.
-- After a context compaction, run this skill again; it rebuilds the state from git.
+- After two context compactions in a long-running hub, prefer `/handoff` and a fresh hub
+  session instead of riding repeated compactions; after any compaction or fresh start, run
+  this skill again to rebuild state from git.
 
 ## Hub merge
 

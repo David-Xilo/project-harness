@@ -33,6 +33,7 @@ SKIP_DIRS = {".git", "node_modules", ".scratch", ".operator", ".worktrees", "wor
 # Claude Code's tool names, then the Antigravity ones the cross-review service denies agy.
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit",
                "write_to_file", "replace_file_content", "multi_replace_file_content", "write_file", "edit_file"}
+READ_TOOLS = {"Read", "read_file", "view_file", "read"}
 DELEGATE_TOOLS = {"Agent", "Task", "SendMessage",
                   "invoke_subagent", "define_subagent", "send_message", "browser_subagent", "run_workflow",
                   "swarm", "manage_subagents"}
@@ -221,9 +222,11 @@ def claude_events(rec: dict) -> Iterator[tuple[str, str]]:
                 target = args.get("file_path") or args.get("notebook_path")
                 for m in SKILL_DIR_RE.finditer(target if isinstance(target, str) else ""):
                     yield "wrote", m.group(1)
-            else:
-                for m in SKILL_MD_RE.finditer(json.dumps(args)):
-                    yield "read", m.group(1)
+            elif tool in READ_TOOLS:
+                target = args.get("file_path") or args.get("path")
+                if isinstance(target, str):
+                    for m in SKILL_MD_RE.finditer(target):
+                        yield "read", m.group(1)
 
 
 def is_user_input(rec: dict) -> bool:
@@ -255,8 +258,9 @@ def tool_calls(obj: object) -> Iterator[tuple[str, dict]]:
 def generic_events(rec: dict) -> Iterator[tuple[str, str]]:
     """Schema-tolerant scan for Antigravity steps and other JSONL logs.
 
-    Only tool-call arguments count, never prose or tool output: a write tool's path into a
-    skill folder is authoring, any other tool's mention of a SKILL.md is a read."""
+    Only explicit file-read/write tool arguments count, never prose, shell output, or non-read
+    tools: a write tool's path into a skill folder is authoring, a read tool's path to a
+    SKILL.md is a read."""
     if is_user_input(rec):
         for s in strings(rec):
             m = SLASH_RE.match(s.lstrip())
@@ -271,10 +275,11 @@ def generic_events(rec: dict) -> Iterator[tuple[str, str]]:
                 if TARGET_KEY_RE.search(key) and isinstance(target, str):
                     for m in SKILL_DIR_RE.finditer(target):
                         yield "wrote", m.group(1)
-        else:
-            for s in strings(args):
-                for m in SKILL_MD_RE.finditer(s):
-                    yield "read", m.group(1)
+        elif tool in READ_TOOLS:
+            for key, target in args.items():
+                if TARGET_KEY_RE.search(key) and isinstance(target, str):
+                    for m in SKILL_MD_RE.finditer(target):
+                        yield "read", m.group(1)
 
 
 class Scanner:
@@ -448,10 +453,13 @@ def main() -> int:
         idle = str((now - s.last).days) if s.last else f">{covered}"
         print(f"| {s.shown} | {', '.join(sorted(s.sources))} | {s.invoked} | {s.read} | {s.service} | {last} | {idle} |")
     unused = [s.shown for s in rows if s.last is None]
-    read_only = [s.shown for s in rows if s.last is not None and s.invoked == 0 and s.service == 0]
+    read_only = [s.shown for s in rows if s.read > 0 and s.invoked == 0]
+    service_only = [s.shown for s in rows if s.service > 0 and s.invoked == 0 and s.read == 0]
     print(f"\nUnused in the window: {len(unused)} of {len(rows)}" + (f": {', '.join(unused)}" if unused else ""))
     if read_only:
         print(f"Read but never invoked (check each read was a real use): {', '.join(read_only)}")
+    if service_only:
+        print(f"Service-only (check whether service-driven or unused interactively): {', '.join(service_only)}")
     return 0
 
 

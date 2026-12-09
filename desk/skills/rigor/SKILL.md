@@ -29,8 +29,8 @@ Each line is a trigger and the skill it calls.
 - **Any code:** name the data shape first, and pick its structure (the `model-the-domain`
   principle).
 - **Code that crosses a function boundary:** the `desk:architect` skill.
-- **Fan-out:** `desk:swarm` for coverage, races and exploration; `desk:arena` for design
-  or code bake-offs with a base and grafts.
+- **Fan-out:** parallel subagents in isolated worktrees (or the harness's native fan-out
+  tool) for coverage, races, and exploration.
 - **A contested design:** `desk:interrogate` before the PR.
 - **Non-trivial multi-step work:** the throughput checkpoint (Feature, step 3).
 - **Any prose, the reply included:** `desk:unslop`. Docs, commit messages and PR bodies:
@@ -49,8 +49,9 @@ Each line is a trigger and the skill it calls.
 - **A skill that is wrong mid-task:** fix it in its own commit, not inside the feature
   work. Don't work around it silently.
 - **Long, unattended or multi-phase work:** a trail with `desk:show-me-your-work`.
-- **The same correction a second time:** the `desk:reflect` skill's correct mode
-  (`../reflect/references/correct.md`).
+- **The same correction a second time:** make the mistake impossible structurally
+  (architecture, types, a lint, or a test; docs last) per the
+  `encode-lessons-in-structure` principle.
 
 ## Principles
 
@@ -72,7 +73,7 @@ principles you read this session.
 
 Spawn subagents with your harness's subagent tool (see `references/harness.md` for mappings
 and single-context fallbacks). A skill that specifies its own model tiers (`how`, `why`,
-`interrogate`, `reflect`, `arena`, `swarm`, `architect`) keeps them. Otherwise:
+`interrogate`, `architect`) keeps them. Otherwise:
 
 - Use the `strong` tier for the hardest changes (cross-cutting design, concurrency, subtle
   algorithms) and for judgment and prose; `fast` for routine code and verification; `cheap`
@@ -84,7 +85,7 @@ and single-context fallbacks). A skill that specifies its own model tiers (`how`
   other; give every writer its own isolated git worktree.
 - **Scale depth to blast radius:** do not impose an arbitrary cap on parallel subagents
   when independent slices benefit from fan-out, but skip unavailable MCP categories
-  silently and do not stack `arena` + `interrogate` + `show-me-your-work` on routine
+  silently and do not stack `interrogate` + `show-me-your-work` on routine
   changes.
 - You own their work: review the diff, check the artifact, and write your own summary.
   A second opinion is the same brief on another model; agreement is a strong signal.
@@ -117,9 +118,9 @@ before any task-specific items. A step you choose not to do stays in the list wi
 `skip: <reason>`.
 
 A large or cross-cutting effort (a migration across many call sites, an ambitious
-multi-part change), or work the user reviews after stepping away, goes to the
-`desk:figure-it-out` skill even when a narrower playbook fits. So does a task no playbook
-fits.
+multi-part change), or work the user reviews after stepping away, uses the
+[Multi-phase plan](playbooks/multi-phase-plan.md) playbook paired with
+`desk:show-me-your-work` to keep a reviewable decision trail.
 
 | Playbook | When |
 |---|---|

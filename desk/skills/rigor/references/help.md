@@ -28,14 +28,10 @@ gives.
 | Know how code works, or where new code should live | `/desk:how` |
 | Know why code is this way, or where a number came from | `/desk:why` |
 | Understand a change or subsystem, explained plainly | `/desk:how` (teach mode) |
-| Catch up on their recent work on a topic | `/desk:recall` |
-| Catch up on this chat since their last message | `/desk:recall this chat` |
 | Know what a small diff could break outside itself | `/desk:blast-radius` |
 | Run a read-only single-pass defect review of a PR or branch diff | `/desk:cross-review` |
 | Address posted PR review findings in a clean checkout and verify checks | `/desk:address-review` |
 | Settle types and module shape before code | `/desk:architect` |
-| Get several attempts at one brief, merged into the best | `/desk:arena` |
-| Run parallel checks over slices, or race workers | `/desk:swarm` |
 | Have two models review a diff and try to break it | `/desk:interrogate` |
 | Apply TypeScript rules to `.ts` work | `/desk:typescript-best-practices` |
 | Strip comments before review | `/desk:no-comments` |
@@ -44,12 +40,9 @@ gives.
 | Give agents a scripted way to drive a module | `/desk:create-verification-skill` |
 | Bring a verify skill back in line with its module | `/desk:maintain-verification-skill` |
 | Vet a performance number | `/desk:benchmark-checklist` |
-| Run a large change, or one to review after stepping away | `/desk:figure-it-out` |
 | Keep a decision trail, and review it afterwards | `/desk:show-me-your-work` |
 | Look up an engineering principle | `/desk:principles` |
 | Run a maintenance pass on a repository | `/desk:code-cleanup` |
-| Turn what a session taught into skill edits | `/desk:reflect` |
-| Stop agents repeating the same mistakes | `/desk:reflect correct` |
 
 If a desk skill is missing from the table, read its frontmatter and route by its
 description.
@@ -58,16 +51,10 @@ Close calls:
 
 - `/desk:how` explains what the code does, `/desk:why` the reasons; "teach me" puts `/desk:how`
   in teach mode, which runs one or both and explains plainly.
-- `/desk:arena` gives every worker the same brief and merges the best parts; `/desk:swarm` splits
-  the work into slices or a race and returns one report.
 - `/desk:architect` implements right after it settles the design; add "with checkpoint" to
   review the design first.
 - `/desk:interrogate` reviews the diff; `/desk:blast-radius` looks for breakage outside it. Neither
   replaces `code-review` before a PR.
-- `/desk:recall` rebuilds context across recent chats; `/desk:recall this chat` covers only this chat.
-  Resuming one chat or branch is the Session pickup playbook.
-- `/desk:figure-it-out` designs one rigorous run; a multi-phase plan splits a program into
-  PR-sized steps.
 
 Phrases inside `/desk:rigor` that pick a playbook: "take over this branch" (Session pickup),
 "pause safely" (Pause safely), "run the eval playbook" (Eval), "turn this into a plan"
@@ -88,9 +75,7 @@ Swap in the real paths and done checks. Informal wording works.
 - `/desk:rigor prototype a few options for <feature>, with screenshots to compare.`
 - `/desk:rigor turn this design into a plan: small verifiable steps, each with its check.`
 - `/desk:interrogate the whole branch, skeptically. no changes yet, no nitpicks unless it's a real bug.`
-- `/desk:swarm check every module against its verify skill. one worker per module, one report.`
 - `/desk:show-me-your-work catch me up on what you did.` Read its Attention section first.
-- `/desk:reflect capture what we learned so the next run doesn't repeat it.`
 
 ## Word the prompt
 

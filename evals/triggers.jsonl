@@ -19,26 +19,19 @@
 {"id": "explicit-rigor-01", "category": "manual-explicit", "prompt": "/desk:rigor reproduce and fix the memory leak in worker.py", "expected": ["rigor"]}
 {"id": "explicit-rigor-help", "category": "manual-explicit", "prompt": "/desk:rigor help — which skill fits a risky diff?", "expected": ["rigor"]}
 {"id": "explicit-architect-01", "category": "manual-explicit", "prompt": "/desk:architect design the plugin loader boundary before writing code", "expected": ["architect"]}
-{"id": "explicit-arena-01", "category": "manual-explicit", "prompt": "/desk:arena throw this parser rewrite in the arena", "expected": ["arena"]}
 {"id": "explicit-interrogate-01", "category": "manual-explicit", "prompt": "/desk:interrogate stress-test this branch diff for blind spots", "expected": ["interrogate"]}
 {"id": "explicit-cleanup-01", "category": "manual-explicit", "prompt": "/desk:code-cleanup src/auth/", "expected": ["code-cleanup"]}
 {"id": "explicit-kickoff-01", "category": "manual-explicit", "prompt": "/kickoff phase 2", "expected": ["kickoff"]}
 {"id": "explicit-refactor-01", "category": "manual-explicit", "prompt": "/refactor survey", "expected": ["refactor"]}
 {"id": "explicit-workflow-research", "category": "manual-explicit", "prompt": "/analyze-workflow research better ways to run parallel agent sessions", "expected": ["analyze-workflow"]}
 {"id": "explicit-why-01", "category": "manual-explicit", "prompt": "/desk:why is the retry cap hardcoded to 3?", "expected": ["why"]}
-{"id": "explicit-recall-01", "category": "manual-explicit", "prompt": "/desk:recall my work on the sync script", "expected": ["recall"]}
-{"id": "explicit-reflect-01", "category": "manual-explicit", "prompt": "/desk:reflect capture what went wrong in this session", "expected": ["reflect"]}
-{"id": "explicit-swarm-01", "category": "manual-explicit", "prompt": "/desk:swarm check every module's verify skill in parallel", "expected": ["swarm"]}
 {"id": "explicit-bench-01", "category": "manual-explicit", "prompt": "/desk:benchmark-checklist vet this p50 latency speedup before I put it in the PR", "expected": ["benchmark-checklist"]}
 {"id": "explicit-verify-create", "category": "manual-explicit", "prompt": "/desk:create-verification-skill make a control skill for this CLI repo", "expected": ["create-verification-skill"]}
 {"id": "explicit-verify-maint", "category": "manual-explicit", "prompt": "/desk:maintain-verification-skill audit the verify skill", "expected": ["maintain-verification-skill"]}
 {"id": "explicit-techwrite-01", "category": "manual-explicit", "prompt": "/desk:technical-writing rewrite the install guide", "expected": ["technical-writing"]}
-{"id": "explicit-figure-01", "category": "manual-explicit", "prompt": "/desk:figure-it-out migrate all 40 endpoints to v2 while I step away", "expected": ["figure-it-out"]}
-{"id": "trap-manual-swarm", "category": "manual-trap", "prompt": "Check both config files and tell me if they match.", "expected": ["none"], "forbidden": ["swarm", "arena"]}
 {"id": "trap-manual-kickoff", "category": "manual-trap", "prompt": "Start working on the next item from our backlog.", "expected": ["none"], "forbidden": ["kickoff"]}
 {"id": "trap-manual-refactor", "category": "manual-trap", "prompt": "Clean up this function so it is easier to read.", "expected": ["none"], "forbidden": ["refactor", "code-cleanup"]}
-{"id": "trap-manual-interrogate", "category": "manual-trap", "prompt": "Take a quick look at my uncommitted diff.", "expected": ["none"], "forbidden": ["interrogate", "arena"]}
-{"id": "trap-manual-reflect", "category": "manual-trap", "prompt": "Thanks, that fixed it, let's move on to the next bug.", "expected": ["none"], "forbidden": ["reflect", "recall"]}
+{"id": "trap-manual-interrogate", "category": "manual-trap", "prompt": "Take a quick look at my uncommitted diff.", "expected": ["none"], "forbidden": ["interrogate"]}
 {"id": "trap-manual-techwrite", "category": "manual-trap", "prompt": "Add one bullet to CHANGELOG.md for this bug fix.", "expected": ["none"], "forbidden": ["technical-writing"]}
 {"id": "collision-cleanup-vs-refactor", "category": "collision", "prompt": "/refactor billing-module — pin behavior with tests, reshape hotspots, and add a CI guard.", "expected": ["refactor"], "forbidden": ["code-cleanup"]}
 {"id": "collision-how-vs-why", "category": "collision", "prompt": "/desk:why did we add this fallback timeout in 2025?", "expected": ["why"], "forbidden": ["how"]}

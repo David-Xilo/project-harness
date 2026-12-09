@@ -28,17 +28,17 @@ Skip Phase A only when the work is genuinely greenfield with no surrounding syst
 
 ## Phase B: Sketch
 
-Run the [`desk:arena`](../arena/SKILL.md) skill with the design-sketch task and the Phase A grounding artifacts. It is manual-only, so read `../arena/SKILL.md` and follow it. Pass `references/runner-prompt.md` as each runner's prompt, with the full path to this SKILL.md so the runner can read it.
+Spawn two competing design-sketch runners in one turn, each in its own isolated output location (an isolated git worktree or `.scratch/architect-<slug>/candidate-<n>/`, per [separate-before-serializing-shared-state](../principles/references/separate-before-serializing-shared-state.md)). Pass `references/runner-prompt.md` as each runner's prompt with the Phase A grounding artifacts and the full path to this SKILL.md.
 
 Run one runner on the `strong` model tier at `highest` effort and one on an `independent strong` model tier at `high` effort (see `../rigor/references/harness.md`). The models differ so the candidates don't share blind spots.
 
 Design it twice. Require at least two structurally distinct candidates before synthesis, even when the first looks sufficient. This is the [exhaust-the-design-space](../principles/references/exhaust-the-design-space.md) principle made concrete. Whole-shape alternatives, not point fixes inside one shape.
 
-Screen every candidate against [`references/design-red-flags.md`](references/design-red-flags.md) before synthesis. Assume the next contributor is an agent that sees only the files it opened, copies the nearest example, and takes the shortest path that compiles. Prefer the design where a change that looks right from one file is right for the whole repo.
+After both runners complete, spawn one read-only judge subagent on a model different from the parent's to score each candidate against a 3-6 criterion rubric and recommend a base. Read every candidate end to end yourself and screen each against [`references/design-red-flags.md`](references/design-red-flags.md) before synthesis. Assume the next contributor is an agent that sees only the files it opened, copies the nearest example, and takes the shortest path that compiles. Prefer the design where a change that looks right from one file is right for the whole repo.
 
 Compare viable candidates on interface depth. Prefer the design that hides more complexity behind a smaller, simpler public surface. A rich interface can keep call chains short by concentrating capability instead of scattering it across layers.
 
-Arena returns one synthesized design package. Its synthesis decision fills the rationale's "Synthesis decision" section.
+Pick the cleanest base, graft only the one or two strongest ideas from the losing candidate by hand so one mental model stays intact, and record the synthesis decision in the rationale's "Synthesis decision" section.
 
 ## Phase C: Agree (opt-in)
 
@@ -74,7 +74,7 @@ When you scrap:
 1. Re-run the `desk:how` skill over what's been built.
 2. Redesign as if the new constraints had been day-one assumptions, per redesign-from-first-principles.
 3. Subtract before adding, per the [subtract-before-you-add](../principles/references/subtract-before-you-add.md) principle. The new sketch should be smaller than the old one before it grows.
-4. Return to Phase B and re-run arena.
+4. Return to Phase B and re-run the competing sketches.
 
 ## Outputs
 

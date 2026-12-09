@@ -10,7 +10,7 @@ prompts for the agent, of three kinds, plus the scripts those skills run:
 - **Commands** are prompts run often or every once in a while (`/refactor`,
   `/desk:code-cleanup`, `/desk:blast-radius`).
 - **Learning** skills help the operator study code and ideas (`/desk:how` and its teach
-  mode, `/desk:why`, `/desk:recall`).
+  mode, `/desk:why`).
 
 It is built for the operator's own projects and supports the harnesses they work in,
 Claude Code and Antigravity. It is public and anyone may use it, but nothing is added only
@@ -47,19 +47,15 @@ For any other harness, see [Harnesses](#harnesses).
 |---|---|
 | `/desk:rigor` | Run non-trivial work through a playbook (bug fix, feature, perf, refactoring, and more), verified on the real thing |
 | `/desk:how`, `/desk:why` | Understand code before you change it, and the reasons behind it; ask `/desk:how` to teach you for a plain, layered explanation |
-| `/desk:recall` | Pick up your recent work on a topic from your past chats, or (`/desk:recall this chat`) catch up on what changed here while you were away |
 | `/desk:sharpen` | Restate the goal in your own words and frame the task before you start it |
 | `/desk:principles` | Load the engineering rules before a design choice or before calling work done |
-| `/desk:architect`, `/desk:arena` | Design a change from competing sketches on two models, and pick or merge the best |
-| `/desk:figure-it-out` | Plan an auditable run when no narrower skill fits, such as a large migration you review after stepping away |
-| `/desk:swarm` | Fan out parallel workers for coverage, races or exploration, and get one report back |
+| `/desk:architect` | Design a change from competing sketches on two models, and pick or merge the best |
 | `/desk:blast-radius` | Find what a change could break outside its diff |
 | `/desk:cross-review` | Run a read-only single-pass defect review of a pull request or branch diff against repo rules, callers, and tests |
 | `/desk:address-review` | Run a single-pass author remediation on posted pull-request review findings, verify repo checks, and prepare thread replies |
 | `/desk:interrogate` | Review a diff from subagents on other models |
 | `/desk:code-cleanup` | Run a maintenance pass: comments, dead code, duplication, tests and a verdict on the design |
 | `/desk:show-me-your-work` | Keep a log of each decision and its evidence during a long run, and check it at the end |
-| `/desk:reflect` | Turn what went wrong in a chat into fixes for the project's skills and its `AGENTS.md` or `CLAUDE.md`; `/desk:reflect correct` makes a mistake agents keep repeating impossible (architecture, types, a lint, then a test) |
 | `/desk:create-verification-skill`, `/desk:maintain-verification-skill` | Give the project a skill that drives the real app to verify a change, and keep it true |
 | `/desk:benchmark-checklist` | Vet a performance measurement before you report or act on it |
 | `/desk:typescript-best-practices` | Write TypeScript with types that make bad states impossible |
@@ -132,7 +128,7 @@ maps those roles to each harness in one place.
   a desk or account skill has no link, a link points anywhere else, or a copy falls behind
   its pin; it prints the `ln -s` line to run. What a cloud thread can use:
   - Every desk and account skill works in any thread of a project that includes this
-    repository, manual-only ones such as `/why` or `/swarm` included, because none of
+    repository, manual-only ones such as `/why` or `/interrogate` included, because none of
     them sets `disable-model-invocation`; `validate_repo.py` fails if one does. The
     third-party `grill-me` keeps that key upstream, so a thread refuses it, but asking
     to be grilled loads `grilling`, which does the same work.

@@ -1363,11 +1363,20 @@ class TestEvalHarnessOffline(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
 
     def test_triggers_mock_exact_and_zero_false_autoload(self) -> None:
+        cases = [
+            json.loads(line)
+            for line in (ROOT / "evals/triggers.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        total = len(cases)
+        traps = sum(1 for c in cases if c.get("category") == "manual-trap")
+        self.assertGreater(total, 0)
+        self.assertGreater(traps, 0)
         with tempfile.TemporaryDirectory() as td:
             r = run(["python3", str(ROOT / "evals/run.py"), "triggers", "--harness", "mock", "--out-dir", td])
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("Exact match: 46/46 (100.0%)", r.stdout)
-            self.assertIn("Manual-only false-autoload rate: 0/6 (0.0%)", r.stdout)
+            self.assertIn(f"Exact match: {total}/{total} (100.0%)", r.stdout)
+            self.assertIn(f"Manual-only false-autoload rate: 0/{traps} (0.0%)", r.stdout)
 
     def test_task_oracles_accept_valid_solutions(self) -> None:
         # 1. regression-bug-fix oracle accepts fixed intervals.py + real regression test

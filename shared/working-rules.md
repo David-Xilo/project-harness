@@ -46,6 +46,10 @@ message style.
 - Where a project's rules name task branches, commit only on your own.
 - Push your own work without asking. Never force-push, rewrite published history or delete
   remote branches.
+- Keep `git` and `gh` commands prefix-matchable: invoke the binary directly with literal
+  arguments (no `bash -c`, variable assignments, or chained `cd &&` around network calls),
+  separate local prep from network commands, and run multi-repo `git fetch` or `gh pr list`
+  sweeps concurrently rather than in a serial loop.
 - Carry no `Co-Authored-By:`, `Claude-Session:`, or other attribution trailers in commit
   messages. Leave already-pushed commits alone.
 - Before opening or marking a PR ready: run the project's checks, run `no-comments` when
@@ -119,5 +123,7 @@ run, or scratch.
 
 ## Context
 
-When compacting, keep the list of modified files, the checks run with their results, and
-every boundary the operator stated.
+At a pull request or milestone boundary, or after two context compactions in one session,
+prefer `/handoff` and a fresh session instead of riding repeated compactions. When
+compacting, keep the list of modified files, the checks run with their results, and every
+boundary the operator stated.
