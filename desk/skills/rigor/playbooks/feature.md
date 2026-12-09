@@ -17,8 +17,9 @@ lead.
    scope: the file paths, the named data shape and its structure (`model-the-domain`: a
    state machine over scattered booleans, a table over branching, a typed model over
    repeated shape assumptions), and what success looks like. When the implementation
-   has several valid shapes (error handling, an abstraction layer, the test layout), run
-   it through `desk:arena` instead, so the alternatives surface and a judge guards the pick.
+   has several valid shapes (error handling, an abstraction layer, the test layout), spawn
+   two competing subagents on different models and a read-only judge so the alternatives
+   surface and a judge guards the pick.
    That separation of writer and reviewer is the point, so don't skip it to save lines.
    Comments per the reply rules. Port a shared improvement to every consumer and verify
    each.

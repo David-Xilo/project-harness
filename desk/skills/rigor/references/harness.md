@@ -25,7 +25,7 @@ Your own tool list comes first: a native tool for the job always beats a row her
 | Tier | Capability role | Typical mapping |
 |---|---|---|
 | `strong` | Cross-cutting architecture, hard debugging, synthesis, judgment, prose | The harness's most capable frontier reasoning model |
-| `independent strong` | Second opinion in arena or adversarial review | A strong model from a different model family or generation than the primary `strong` model |
+| `independent strong` | Second opinion in competing design sketches or adversarial review | A strong model from a different model family or generation than the primary `strong` model |
 | `fast` | Exploration, routine coding, verification, parallel source reading | The harness's fast everyday coding model |
 | `cheap` | Wide mechanical slices, log scanning, high-volume triage | The harness's smallest low-latency model |
 
@@ -38,7 +38,7 @@ came from one model.
 | Tier | When to use |
 |---|---|
 | `highest` | Design synthesis, reflection synthesis, contested architecture |
-| `high` | Adversarial review, arena runners, non-trivial implementation |
+| `high` | Adversarial review, competing design runners, non-trivial implementation |
 | `default` | Routine code, exploration, verification |
 | `low` | Mechanical fan-out slices |
 

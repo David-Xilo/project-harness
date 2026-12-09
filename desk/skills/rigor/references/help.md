@@ -34,7 +34,6 @@ gives.
 | Run a read-only single-pass defect review of a PR or branch diff | `/desk:cross-review` |
 | Address posted PR review findings in a clean checkout and verify checks | `/desk:address-review` |
 | Settle types and module shape before code | `/desk:architect` |
-| Get several attempts at one brief, merged into the best | `/desk:arena` |
 | Have two models review a diff and try to break it | `/desk:interrogate` |
 | Apply TypeScript rules to `.ts` work | `/desk:typescript-best-practices` |
 | Strip comments before review | `/desk:no-comments` |
@@ -57,7 +56,6 @@ Close calls:
 
 - `/desk:how` explains what the code does, `/desk:why` the reasons; "teach me" puts `/desk:how`
   in teach mode, which runs one or both and explains plainly.
-- `/desk:arena` gives every worker the same brief and merges the best parts.
 - `/desk:architect` implements right after it settles the design; add "with checkpoint" to
   review the design first.
 - `/desk:interrogate` reviews the diff; `/desk:blast-radius` looks for breakage outside it. Neither

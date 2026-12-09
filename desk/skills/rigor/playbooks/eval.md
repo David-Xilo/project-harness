@@ -3,12 +3,12 @@
 **You own the experiment's design. Plan, blind, run, synthesize.**
 
 When the repository ships an automated eval suite (`evals/run.py`) or your harness ships a
-built-in plugin eval runner, run that first. Otherwise run the blinded arena below.
+built-in plugin eval runner, run that first. Otherwise run the blinded bake-off below.
 
 **Rules for blinding:**
 
 - No `eval`, `test`, `judge`, `experiment`, `rubric`, `score`, `compare`, `benchmark`,
-  `candidate` or `desk:arena` in any folder, file or prompt a candidate sees.
+  `candidate` or `bake-off` in any folder, file or prompt a candidate sees.
 - The candidate's prompt reads like a real request: the goal, not the meta.
 - No cues that ask for the chain. Don't ask candidates which skills, principles or files
   they used; ask for design notes in general, and grade chain-following from the shape of
@@ -28,9 +28,9 @@ built-in plugin eval runner, run that first. Otherwise run the blinded arena bel
    skills a candidate would naturally read.
 3. **Write one real-looking prompt**, what the user would type, with no hint of what
    is measured.
-4. **Spawn N candidates** on different models, as in the `desk:arena` skill's Phase B, each in
-   its own folder, with the same prompt.
-5. **Spawn one blinded judge** on another model, as in `desk:arena`'s Phase C. It sees the
+4. **Spawn N candidates** on different models (one on `strong` at `highest` effort and one
+   on `independent strong` at `high` effort), each in its own folder, with the same prompt.
+5. **Spawn one blinded judge** on another model. It sees the
    outputs by label and the rubric, never a model name.
 6. **Check the chain from the transcripts, not from self-report.** Inspect each subagent's
    session log where your harness stores it (see `../references/harness.md`). See which

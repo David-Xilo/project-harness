@@ -5,10 +5,12 @@ brings.
 
 ## Unreleased (v1.2.0)
 
-`desk` moves to `1.2.0` (21 skills; `tdd` and unused skills retired), skill load modes
+`desk` moves to `1.2.0` (20 skills; `tdd` and unused skills retired), skill load modes
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
+- Removed unused `desk:arena` skill (0 real uses in 90-day review) and inlined its
+  two-runner sketch and judge step directly into `desk:architect`.
 - Removed unused `desk:swarm` skill (0 real uses in 90-day review; superseded by native
   harness fan-out and `/kickoff`).
 - CI drops the macOS job. The operator's machines run Linux, the job never gated a merge,

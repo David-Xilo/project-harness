@@ -50,7 +50,7 @@ For any other harness, see [Harnesses](#harnesses).
 | `/desk:recall` | Pick up your recent work on a topic from your past chats, or (`/desk:recall this chat`) catch up on what changed here while you were away |
 | `/desk:sharpen` | Restate the goal in your own words and frame the task before you start it |
 | `/desk:principles` | Load the engineering rules before a design choice or before calling work done |
-| `/desk:architect`, `/desk:arena` | Design a change from competing sketches on two models, and pick or merge the best |
+| `/desk:architect` | Design a change from competing sketches on two models, and pick or merge the best |
 | `/desk:figure-it-out` | Plan an auditable run when no narrower skill fits, such as a large migration you review after stepping away |
 | `/desk:blast-radius` | Find what a change could break outside its diff |
 | `/desk:cross-review` | Run a read-only single-pass defect review of a pull request or branch diff against repo rules, callers, and tests |

@@ -30,8 +30,7 @@ Each line is a trigger and the skill it calls.
   principle).
 - **Code that crosses a function boundary:** the `desk:architect` skill.
 - **Fan-out:** parallel subagents in isolated worktrees (or the harness's native fan-out
-  tool) for coverage, races and exploration; `desk:arena` for design or code bake-offs
-  with a base and grafts.
+  tool) for coverage, races, and exploration.
 - **A contested design:** `desk:interrogate` before the PR.
 - **Non-trivial multi-step work:** the throughput checkpoint (Feature, step 3).
 - **Any prose, the reply included:** `desk:unslop`. Docs, commit messages and PR bodies:
@@ -73,7 +72,7 @@ principles you read this session.
 
 Spawn subagents with your harness's subagent tool (see `references/harness.md` for mappings
 and single-context fallbacks). A skill that specifies its own model tiers (`how`, `why`,
-`interrogate`, `reflect`, `arena`, `architect`) keeps them. Otherwise:
+`interrogate`, `reflect`, `architect`) keeps them. Otherwise:
 
 - Use the `strong` tier for the hardest changes (cross-cutting design, concurrency, subtle
   algorithms) and for judgment and prose; `fast` for routine code and verification; `cheap`
@@ -85,7 +84,7 @@ and single-context fallbacks). A skill that specifies its own model tiers (`how`
   other; give every writer its own isolated git worktree.
 - **Scale depth to blast radius:** do not impose an arbitrary cap on parallel subagents
   when independent slices benefit from fan-out, but skip unavailable MCP categories
-  silently and do not stack `arena` + `interrogate` + `show-me-your-work` on routine
+  silently and do not stack `interrogate` + `show-me-your-work` on routine
   changes.
 - You own their work: review the diff, check the artifact, and write your own summary.
   A second opinion is the same brief on another model; agreement is a strong signal.
