@@ -5,7 +5,7 @@ brings.
 
 ## Unreleased (v1.2.0)
 
-`desk` moves to `1.2.0` (17 skills; `tdd` and unused skills retired), skill load modes
+`desk` moves to `1.2.0` (19 skills; `tdd` and unused skills retired), skill load modes
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
