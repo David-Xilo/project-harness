@@ -123,5 +123,7 @@ run, or scratch.
 
 ## Context
 
-When compacting, keep the list of modified files, the checks run with their results, and
-every boundary the operator stated.
+At a pull request or milestone boundary, or after two context compactions in one session,
+prefer `/handoff` and a fresh session instead of riding repeated compactions. When
+compacting, keep the list of modified files, the checks run with their results, and every
+boundary the operator stated.

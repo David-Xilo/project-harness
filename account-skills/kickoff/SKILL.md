@@ -195,7 +195,9 @@ After the last start you are the hub; stay in this session. Keep a status table
   remove only worktrees with nothing uncommitted or unpushed (using
   `shared/worktree-clean.sh --apply` where available, only once no streams are active; it
   keeps dirty worktrees and worktrees sitting at the base tip), and say what you kept.
-- After a context compaction, run this skill again; it rebuilds the state from git.
+- After two context compactions in a long-running hub, prefer `/handoff` and a fresh hub
+  session instead of riding repeated compactions; after any compaction or fresh start, run
+  this skill again to rebuild state from git.
 
 ## Hub merge
 
