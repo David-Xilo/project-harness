@@ -10,7 +10,7 @@ prompts for the agent, of three kinds, plus the scripts those skills run:
 - **Commands** are prompts run often or every once in a while (`/refactor`,
   `/desk:code-cleanup`, `/desk:blast-radius`).
 - **Learning** skills help the operator study code and ideas (`/desk:how` and its teach
-  mode, `/desk:why`, `/desk:recall`).
+  mode, `/desk:why`).
 
 It is built for the operator's own projects and supports the harnesses they work in,
 Claude Code and Antigravity. It is public and anyone may use it, but nothing is added only
@@ -47,7 +47,6 @@ For any other harness, see [Harnesses](#harnesses).
 |---|---|
 | `/desk:rigor` | Run non-trivial work through a playbook (bug fix, feature, perf, refactoring, and more), verified on the real thing |
 | `/desk:how`, `/desk:why` | Understand code before you change it, and the reasons behind it; ask `/desk:how` to teach you for a plain, layered explanation |
-| `/desk:recall` | Pick up your recent work on a topic from your past chats, or (`/desk:recall this chat`) catch up on what changed here while you were away |
 | `/desk:sharpen` | Restate the goal in your own words and frame the task before you start it |
 | `/desk:principles` | Load the engineering rules before a design choice or before calling work done |
 | `/desk:architect` | Design a change from competing sketches on two models, and pick or merge the best |

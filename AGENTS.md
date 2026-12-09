@@ -13,7 +13,7 @@ projects.
   - *Commands* are prompts the operator runs often or every once in a while
     (`/refactor`, `desk:code-cleanup`, `desk:blast-radius`).
   - *Learning* skills help the operator study code and ideas (`desk:how` and its teach
-    mode, `desk:why`, `desk:recall`).
+    mode, `desk:why`).
 - **Who it is for.** The operator's own projects. The repository is public and others may
   use it, but nothing is added only for other users.
 - **What stays out.** Anything that runs on its own, keeps state or is deployed (a

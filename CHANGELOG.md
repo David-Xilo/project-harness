@@ -5,10 +5,12 @@ brings.
 
 ## Unreleased (v1.2.0)
 
-`desk` moves to `1.2.0` (19 skills; `tdd` and unused skills retired), skill load modes
+`desk` moves to `1.2.0` (18 skills; `tdd` and unused skills retired), skill load modes
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
+- Removed unused `desk:recall` skill (0 real uses in 90-day review; covered by native
+  session resume, memory, and `/decisions`).
 - Removed unused `desk:figure-it-out` skill (0 real uses in 90-day review; covered by
   `desk:rigor`'s Multi-phase plan playbook paired with `desk:show-me-your-work`).
 - Removed unused `desk:arena` skill (0 real uses in 90-day review) and inlined its

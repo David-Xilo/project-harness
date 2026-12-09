@@ -28,8 +28,6 @@ gives.
 | Know how code works, or where new code should live | `/desk:how` |
 | Know why code is this way, or where a number came from | `/desk:why` |
 | Understand a change or subsystem, explained plainly | `/desk:how` (teach mode) |
-| Catch up on their recent work on a topic | `/desk:recall` |
-| Catch up on this chat since their last message | `/desk:recall this chat` |
 | Know what a small diff could break outside itself | `/desk:blast-radius` |
 | Run a read-only single-pass defect review of a PR or branch diff | `/desk:cross-review` |
 | Address posted PR review findings in a clean checkout and verify checks | `/desk:address-review` |
@@ -59,8 +57,6 @@ Close calls:
   review the design first.
 - `/desk:interrogate` reviews the diff; `/desk:blast-radius` looks for breakage outside it. Neither
   replaces `code-review` before a PR.
-- `/desk:recall` rebuilds context across recent chats; `/desk:recall this chat` covers only this chat.
-  Resuming one chat or branch is the Session pickup playbook.
 
 Phrases inside `/desk:rigor` that pick a playbook: "take over this branch" (Session pickup),
 "pause safely" (Pause safely), "run the eval playbook" (Eval), "turn this into a plan"
