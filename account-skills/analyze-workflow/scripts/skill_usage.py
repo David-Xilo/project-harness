@@ -33,6 +33,7 @@ SKIP_DIRS = {".git", "node_modules", ".scratch", ".operator", ".worktrees", "wor
 # Claude Code's tool names, then the Antigravity ones the cross-review service denies agy.
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit",
                "write_to_file", "replace_file_content", "multi_replace_file_content", "write_file", "edit_file"}
+READ_TOOLS = {"Read", "read_file", "view_file", "read"}
 DELEGATE_TOOLS = {"Agent", "Task", "SendMessage",
                   "invoke_subagent", "define_subagent", "send_message", "browser_subagent", "run_workflow",
                   "swarm", "manage_subagents"}
@@ -192,8 +193,8 @@ def is_claude(rec: dict) -> bool:
     return rec.get("type") in ("user", "assistant", "system") and isinstance(rec.get("message"), (dict, str, type(None)))
 
 
-def claude_events(rec: dict) -> Iterator[tuple[str, str]]:
-    """(kind, name) pairs from one Claude Code record; kind is invoked, read or wrote."""
+def claude_events(rec: dict) -> Iterator[tuple[str, str, str]]:
+    """(kind, name, target) tuples from one Claude Code record; kind is invoked, read or wrote."""
     if rec.get("isMeta") or rec.get("isCompactSummary"):
         return
     message = rec.get("message")
@@ -208,7 +209,7 @@ def claude_events(rec: dict) -> Iterator[tuple[str, str]]:
             if not commands and (m := SLASH_RE.match(text.lstrip())):
                 commands = [m.group(1)]
             for name in commands:
-                yield "invoked", name
+                yield "invoked", name, ""
         elif rec["type"] == "assistant" and block.get("type") == "tool_use":
             tool, args = block.get("name"), block.get("input")
             if not isinstance(args, dict) or tool in DELEGATE_TOOLS:
@@ -216,14 +217,16 @@ def claude_events(rec: dict) -> Iterator[tuple[str, str]]:
             if tool == "Skill":
                 name = args.get("skill") or args.get("command")
                 if isinstance(name, str):
-                    yield "invoked", name
+                    yield "invoked", name, ""
             elif tool in WRITE_TOOLS:
                 target = args.get("file_path") or args.get("notebook_path")
                 for m in SKILL_DIR_RE.finditer(target if isinstance(target, str) else ""):
-                    yield "wrote", m.group(1)
-            else:
-                for m in SKILL_MD_RE.finditer(json.dumps(args)):
-                    yield "read", m.group(1)
+                    yield "wrote", m.group(1), ""
+            elif tool in READ_TOOLS:
+                target = args.get("file_path") or args.get("path")
+                if isinstance(target, str):
+                    for m in SKILL_MD_RE.finditer(target):
+                        yield "read", m.group(1), target
 
 
 def is_user_input(rec: dict) -> bool:
@@ -252,16 +255,17 @@ def tool_calls(obj: object) -> Iterator[tuple[str, dict]]:
     yield name, args if isinstance(args, dict) else {"value": args}
 
 
-def generic_events(rec: dict) -> Iterator[tuple[str, str]]:
+def generic_events(rec: dict) -> Iterator[tuple[str, str, str]]:
     """Schema-tolerant scan for Antigravity steps and other JSONL logs.
 
-    Only tool-call arguments count, never prose or tool output: a write tool's path into a
-    skill folder is authoring, any other tool's mention of a SKILL.md is a read."""
+    Only explicit file-read/write tool arguments count, never prose, shell output, or non-read
+    tools: a write tool's path into a skill folder is authoring, a read tool's path to a
+    SKILL.md is a read."""
     if is_user_input(rec):
         for s in strings(rec):
             m = SLASH_RE.match(s.lstrip())
             if m:
-                yield "invoked", m.group(1)
+                yield "invoked", m.group(1), ""
         return
     for tool, args in tool_calls(rec):
         if tool in DELEGATE_TOOLS:
@@ -270,18 +274,41 @@ def generic_events(rec: dict) -> Iterator[tuple[str, str]]:
             for key, target in args.items():
                 if TARGET_KEY_RE.search(key) and isinstance(target, str):
                     for m in SKILL_DIR_RE.finditer(target):
-                        yield "wrote", m.group(1)
-        else:
-            for s in strings(args):
-                for m in SKILL_MD_RE.finditer(s):
-                    yield "read", m.group(1)
+                        yield "wrote", m.group(1), ""
+        elif tool in READ_TOOLS:
+            for key, target in args.items():
+                if TARGET_KEY_RE.search(key) and isinstance(target, str):
+                    for m in SKILL_MD_RE.finditer(target):
+                        yield "read", m.group(1), target
+
+
+def _in_project_tree(target: str, where: str, project_roots: list[Path]) -> bool:
+    """True when a session inside a --project checkout reads that checkout's own SKILL.md."""
+    if not project_roots or not where:
+        return False
+    norm_target = os.path.normpath(target) if target else ""
+    for root in project_roots:
+        rstr = str(root)
+        where_in_root = (
+            where == rstr
+            or where.startswith(rstr + os.sep)
+            or re.search(rf"(?:^|[\s\"'`(]){re.escape(rstr)}(?:$|[/\s\"'`)])", where) is not None
+        )
+        if not where_in_root:
+            continue
+        if not os.path.isabs(norm_target):
+            return True
+        if norm_target == rstr or norm_target.startswith(rstr + os.sep):
+            return True
+    return False
 
 
 class Scanner:
-    def __init__(self, inventory: Inventory, since: datetime, services: list[str]) -> None:
+    def __init__(self, inventory: Inventory, since: datetime, services: list[str], project_roots: list[Path] | None = None) -> None:
         self.inv = inventory
         self.since = since
         self.services = services
+        self.project_roots = project_roots or []
         self.uuids: set[str] = set()
         self.history: dict[str, History] = {}
 
@@ -293,7 +320,7 @@ class Scanner:
         except OSError:
             return
         recent = mtime >= self.since
-        events: list[tuple[str, str, datetime]] = []
+        events: list[tuple[str, str, str, datetime]] = []
         wrote: set[str] = set()
         first: datetime | None = None
         # The working folder, or for logs without one the opening prompt's text.
@@ -331,20 +358,22 @@ class Scanner:
                             continue
                         self.uuids.add(uid)
                     when = t or mtime
-                    for kind, name in claude_events(rec) if is_claude(rec) else generic_events(rec):
+                    for kind, name, target in claude_events(rec) if is_claude(rec) else generic_events(rec):
                         if kind == "wrote":
                             wrote.add(bare(name))
                         elif when >= self.since:
-                            events.append((kind, bare(name), when))
+                            events.append((kind, bare(name), target, when))
         except OSError:
             return
         first = first or mtime
         if hist.earliest is None or first < hist.earliest:
             hist.earliest = first
         service = bool(where) and any(s in where for s in self.services)
-        for kind, name, when in events:
+        for kind, name, target, when in events:
             skill = self.inv.skills.get(name)
             if skill is None or (kind == "read" and name in wrote):
+                continue
+            if not service and kind == "read" and _in_project_tree(target, where or "", self.project_roots):
                 continue
             if service:
                 skill.service += 1
@@ -402,13 +431,16 @@ def main() -> int:
         inv.add_folder(gemini / sub, "antigravity")
     for extra in args.skills:
         inv.add_folder(Path(extra).expanduser(), f"folder:{extra}")
+    project_roots: list[Path] = []
     for project in args.project:
-        inv.add_project(Path(project).expanduser().resolve())
+        resolved = Path(project).expanduser().resolve()
+        project_roots.append(resolved)
+        inv.add_project(resolved)
     if not inv.skills:
         print("No skills found in the harness skill folders or the named projects.")
         return 1
 
-    scanner = Scanner(inv, since, args.service if args.service is not None else [SERVICE_DEFAULT])
+    scanner = Scanner(inv, since, args.service if args.service is not None else [SERVICE_DEFAULT], project_roots)
     antigravity = [Path(p) for app in ("antigravity", "antigravity-cli")
                    for p in glob.glob(str(gemini / app / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl"))]
     sources = [
@@ -448,10 +480,13 @@ def main() -> int:
         idle = str((now - s.last).days) if s.last else f">{covered}"
         print(f"| {s.shown} | {', '.join(sorted(s.sources))} | {s.invoked} | {s.read} | {s.service} | {last} | {idle} |")
     unused = [s.shown for s in rows if s.last is None]
-    read_only = [s.shown for s in rows if s.last is not None and s.invoked == 0 and s.service == 0]
+    read_only = [s.shown for s in rows if s.read > 0 and s.invoked == 0]
+    service_only = [s.shown for s in rows if s.service > 0 and s.invoked == 0 and s.read == 0]
     print(f"\nUnused in the window: {len(unused)} of {len(rows)}" + (f": {', '.join(unused)}" if unused else ""))
     if read_only:
         print(f"Read but never invoked (check each read was a real use): {', '.join(read_only)}")
+    if service_only:
+        print(f"Service-only (check whether service-driven or unused interactively): {', '.join(service_only)}")
     return 0
 
 
