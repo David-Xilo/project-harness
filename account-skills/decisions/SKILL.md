@@ -31,7 +31,10 @@ module that cannot be read (an empty submodule folder) gets one line.
 ## Collect
 
 1. **Plans and decision logs.** Run `git fetch` first when `git` and network access are
-   available; when a checkout trails its remote, read its plan files from the remote base
+   available; when surveying multiple modules, run `git fetch` and `gh pr list` across
+   repositories concurrently (in parallel tool calls or bounded parallel jobs, never a
+   serial loop) and invoke `git` and `gh` directly with literal paths so prefix allowlists
+   match. When a checkout trails its remote, read its plan files from the remote base
    branch (`git show origin/<branch>:<file>`) and say so. Read the places the project
    names for items waiting on the operator. When two sources disagree (the root plan says
    done, the module still lists it), keep the row and say so in it; never resolve the

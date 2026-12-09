@@ -45,7 +45,10 @@ the state of the work, in the root and in each module repository a candidate liv
 `git worktree list` (flagging already-merged worktrees with leftover untracked files for
 the operator to review rather than removing them automatically), branches ahead of the base branch, and any sessions or subagents
 already running if your harness exposes a session/subagent list (otherwise skip that
-check and say so). A row that already has a PR, a worktree or a running session is in
+check and say so). Run multi-repo `git fetch` and `gh pr list` checks concurrently (in
+parallel tool calls or bounded parallel jobs, never a serial loop across every module),
+and invoke `git` and `gh` directly with literal paths rather than wrapping them in
+`bash -c`, variable assignments, or chained `cd` commands so prefix allowlists match. A row that already has a PR, a worktree or a running session is in
 flight, not a candidate; also read each open PR body's `Locks:` line so no new stream
 writes a path already locked by an open PR. Count open ready PRs waiting on the operator
 (excluding unreviewed ready PRs still queued or running in `watch.py` when the review
