@@ -19,10 +19,11 @@ added as a reusable setup package.
   `shared/hub-merge-gate.sh` adds `hold-merge` rejection, removes the hardcoded 400-line
   default cap (`--max-lines` now defaults to `0`/unlimited with optional per-repo caps),
   adds `--allow-base-drift` (verifying common ancestry and a conflict-free
-  `git merge-tree` against `origin/<base>`), and hardens large-PR checks (paginated live
-  files past the 100-file `gh pr view` cap, `changedFiles` completeness, fork-PR and
-  missing-state rejection, safe integer parsing, `previous_filename` checks, and nested
-  protected paths).
+  `git merge-tree` against `origin/<base>`), and hardens large-PR checks (always fetching
+  paginated REST `pulls/<n>/files` in live mode past the 100-file `gh pr view` cap and to
+  catch renames via `previous_filename`, `changedFiles` completeness, fork-PR and
+  missing-state rejection, safe integer parsing, and expanded protected paths including
+  `.claude-plugin/` and `third-party-skills/sources.tsv`).
 - Removed unused `desk:reflect` skill (0 real uses in 90-day review; covered by
   `/analyze-workflow`, native auto-memory, and `encode-lessons-in-structure`), adapted
   `handoff`, `desk:maintain-verification-skill`, `desk:how`, and `desk:why` into existing

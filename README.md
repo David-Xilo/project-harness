@@ -152,8 +152,9 @@ maps those roles to each harness in one place.
   cleanup script for merged git worktrees (never forces removal of dirty or unmerged
   work); and [shared/hub-merge-gate.sh](shared/hub-merge-gate.sh), a deterministic
   pre-merge gate for autonomous Stage-4 merges that blocks drafts, `hold-merge` PRs,
-  optional diff-size limits, failing or unverified checks, conflicts, and PRs touching
-  protected control or check files.
+  optional diff-size limits, failing or pending checks (the caller, such as `cross-review`
+  Stage 4, verifies that checks actually ran when the rollup is empty), conflicts, and PRs
+  touching protected control or check files.
 - [shared/harness-lint.sh](shared/harness-lint.sh): enforces model- and harness-agnostic
   skills (no vendor model or tool names outside the adapter layer, no `$ARGUMENTS`, valid
   portable frontmatter, and manual-only disclosure in descriptions).

@@ -435,6 +435,10 @@ class TestHubMergeGate(unittest.TestCase):
             ".github/workflows/ci.yml",
             "sub/.github/workflows/ci.yml",
             "sub/.claude/settings.json",
+            ".claude-plugin/marketplace.json",
+            "desk/.claude-plugin/plugin.json",
+            "third-party-skills/sources.tsv",
+            "sub/third-party-skills/sources.tsv",
             "build.rs",
             "lean/lakefile.lean",
             ".gitmodules",
@@ -676,6 +680,9 @@ class TestHubMergeGate(unittest.TestCase):
                 "    print('acme-org/demo')\n"
                 "elif args[:2] == ['api', 'graphql']:\n"
                 "    print('0')\n"
+                "elif args[:2] == ['api', '--paginate'] and '/pulls/111/files' in args[2]:\n"
+                f"    data = json.loads(Path({str(state_file)!r}).read_text())\n"
+                "    print(json.dumps([{'filename': f['path']} for f in data.get('files', [])]))\n"
                 "else:\n"
                 "    sys.exit(1)\n",
                 encoding="utf-8",
@@ -769,6 +776,25 @@ class TestHubMergeGate(unittest.TestCase):
             pages_file.write_text(json.dumps(page1) + "\n" + json.dumps(page2_ok), encoding="utf-8")
             r_ok = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            # Small 1-file PR renaming AGENTS.md -> notes.md caught in live mode even with --skip-git
+            small_pr = self._valid_payload()
+            small_pr["changedFiles"] = 1
+            small_pr["files"] = [{"path": "notes.md"}]
+            pr_file.write_text(json.dumps(small_pr), encoding="utf-8")
+            pages_file.write_text(
+                json.dumps([{"filename": "notes.md", "previous_filename": "AGENTS.md"}]),
+                encoding="utf-8",
+            )
+            r_ren = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_ren.returncode, 1, r_ren.stdout + r_ren.stderr)
+            self.assertIn("touches protected path: AGENTS.md", r_ren.stdout)
+
+            # Failure of REST pulls/<n>/files fetch in live mode fails closed
+            pages_file.unlink()
+            r_err = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_err.returncode, 1, r_err.stdout + r_err.stderr)
+            self.assertIn("could not fetch paginated PR file list", r_err.stdout)
 
     def test_rejects_failing_and_pending_external_checks_in_rollup(self) -> None:
         # Passing external checks (CodeQL + CI + cross-review/threads) PASS

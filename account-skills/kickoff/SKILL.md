@@ -44,8 +44,8 @@ older: a root pins each module to a past commit, and a checkout trails its remot
 
 Then inspect live state in the root and in each module repository a candidate lives in:
 `git status --short`,
-`gh pr list --state open --json number,title,headRefName,isDraft,body,labels`,
-`gh pr list --state merged --base <base> --limit 50 --json number,body,mergedAt`,
+`gh pr list --state open --limit 1000 --json number,title,headRefName,isDraft,body,labels`,
+`gh pr list --state merged --base <base> --limit 1000 --json number,body,mergedAt`,
 `git worktree list` (flagging already-merged worktrees with leftover untracked files for
 the operator to review rather than removing them automatically), branches ahead of the
 base branch, and any sessions or subagents already running if your harness exposes a
@@ -60,9 +60,13 @@ Use that live state to classify every plan row:
 - A row with an open PR, an active worktree, or a running session is in flight, not a
   candidate; read each open PR body's `Locks:` line so no new stream writes a path already
   locked by an open PR.
-- A row still present in the plan whose ID appears on a `Plan-row:` line of a PR already
-  merged into `origin/<base>` is already landed (not a candidate); queue it for the next
-  plan-pruning batch.
+- A row still present in the plan with a stable ID that appears on a `Plan-row:` line of
+  a PR merged into `origin/<base>` **after** the commit that last added that row to the
+  plan file (check `mergedAt` against `git log -n 1 -S "<ID>" --format=%cI
+  origin/<base> -- <plan-path>`) is already landed (not a candidate); queue it for the next
+  plan-pruning batch. Never match positional row names (`<plan> Next 2`) across merged PRs,
+  and never classify a row as landed if it was re-added to the plan after an earlier merge
+  or revert.
 - Report the open-PR count, distinguishing PRs progressing in background `cross-review`
   automation from PRs waiting on the operator (protected paths, `hold-merge`, failure stop
   labels, or opted-out repos). Do not pause starting new streams on open-PR count unless
@@ -100,8 +104,11 @@ by the project's git rule.
 A stream is one unit as the project defines it (a roadmap row, a backlog row, a ready
 item, an experiment), run by one worker, ending in a PR or a recorded result: in a
 worktree on its own branch where the project lands work by PR, in the project's own
-folder and branch where it lands by direct push. A row without an ID is named by its file
-and position (`<plan> Next 2`).
+folder and branch where it lands by direct push. A parallel PR-landing stream using
+`Plan-row:` must have a stable row ID — if a plan row lacks one, assign it a stable ID in
+the Challenge round and commit that plan edit before spawning (never put a shifting
+positional name like `<plan> Next 2` on a `Plan-row:` line; serial direct-push rows may
+still be named by position).
 
 Take a unit only when:
 - Its `Needs` dependencies are merged on `origin/<base>` (never stack branches on
@@ -127,18 +134,20 @@ operator, the git rule, and these lines:
 never main-checkout absolute paths. Iterate with targeted checks or tests while editing,
 and run the full check command (and any shared-lock gate) once before opening or updating
 the PR. Remove any untracked scratch or local test config files you created before
-finishing so the worktree stays clean. Leave the plan file untouched during parallel
-waves so concurrent PRs never conflict on the plan table; instead put `Plan-row: <ID>`
-(or `Plan-row: <plan-file>:<ID>` when the project has multiple plans) on its own line in
-the PR body. Commit (with no `Co-Authored-By:` or session attribution trailers) and push
-your own work without asking; run the project checks and pre-PR review; open the ready PR
-(with `Locks:`, `Plan-row:`, and, where cross-model review is configured,
+finishing so the worktree stays clean. For PR-landing parallel streams, leave the plan
+file untouched so concurrent PRs never conflict on the plan table and put `Plan-row: <ID>`
+(or `Plan-row: <plan-file>:<ID>` when the project has multiple plans, always using a
+stable ID) on its own line in the PR body; for direct-push streams (which run serially),
+delete the finished row from the plan in the finishing commit per the project's rules.
+Commit (with no `Co-Authored-By:` or session attribution trailers) and push your own work
+without asking; run the project checks and pre-PR review; open the ready PR (with
+`Locks:`, `Plan-row:`, and, where cross-model review is configured,
 `Author-model: <family>` on their own lines) or push, as the project's rules say; never
-merge. Once the ready PR is opened, report the PR link — plus any one-off multi-command,
-setup, or `sudo` operator script text (`-sudo.sh` for root commands, `.sh` for user
-commands) and its Done when check instead of writing outside your worktree — and exit so
-background `cross-review` Stages 1–4 handle review, remediation, unblocking, and
-auto-merge."
+merge. Once the ready PR is opened (or the direct-push commit lands), report the PR link
+or commit — plus any one-off multi-command, setup, or `sudo` operator script text
+(`-sudo.sh` for root commands, `.sh` for user commands) and its Done when check instead
+of writing outside your worktree — and exit so background `cross-review` Stages 1–4
+handle review, remediation, unblocking, and auto-merge."
 
 No brief files on disk.
 

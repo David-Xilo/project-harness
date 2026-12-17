@@ -110,6 +110,7 @@ done
 live_unresolved_checked=0
 live_unresolved_count=0
 live_unresolved_error=0
+live_files_fetch_failed=0
 
 query_live_unresolved_threads() {
   local nwo owner name raw
@@ -149,20 +150,22 @@ else
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   fi
-  # gh pr view --json files caps at 100 entries; paginate REST pulls/files when truncated.
-  live_changed_files="$(printf '%s' "$payload" | jq -r 'if (.changedFiles | type) == "number" then (.changedFiles | tostring) else "" end')"
-  live_listed_files="$(printf '%s' "$payload" | jq -r 'if (.files | type) == "array" then (.files | length | tostring) else "0" end')"
-  if [[ "$live_changed_files" =~ ^[0-9]+$ && "$live_listed_files" =~ ^[0-9]+$ ]] && ((10#$live_changed_files > 10#$live_listed_files)); then
-    if [[ -n "$repo_dir" ]]; then
-      live_nwo="$(cd "$repo_dir" && gh repo view --json nameWithOwner --jq '.nameWithOwner')" || live_nwo=""
+  # Always fetch paginated REST pulls/<n>/files in live mode: gh pr view caps at
+  # 100 entries and omits previous_filename on renames. Fail closed on error.
+  live_files_fetch_failed=0
+  if [[ -n "$repo_dir" ]]; then
+    live_nwo="$(cd "$repo_dir" && gh repo view --json nameWithOwner --jq '.nameWithOwner')" || live_nwo=""
+  else
+    live_nwo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner')" || live_nwo=""
+  fi
+  if [[ "$live_nwo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$pr_number" =~ ^[0-9]+$ ]]; then
+    if paged_files="$(gh api --paginate "repos/$live_nwo/pulls/$pr_number/files?per_page=100" | jq -s 'if all(type == "array") then ((add // []) | map(if type == "object" then {path: (.filename // ""), previous_filename} else . end)) else error("expected array pages") end' 2>/dev/null)"; then
+      payload="$(jq -s '.[0] + {files: .[1]}' <(printf '%s' "$payload") <(printf '%s' "$paged_files"))"
     else
-      live_nwo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner')" || live_nwo=""
+      live_files_fetch_failed=1
     fi
-    if [[ "$live_nwo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$pr_number" =~ ^[0-9]+$ ]]; then
-      if paged_files="$(gh api --paginate "repos/$live_nwo/pulls/$pr_number/files?per_page=100" | jq -s 'if all(type == "array") then ((add // []) | map(if type == "object" then {path: (.filename // ""), previous_filename} else . end)) else error("expected array pages") end' 2>/dev/null)"; then
-        payload="$(jq -s '.[0] + {files: .[1]}' <(printf '%s' "$payload") <(printf '%s' "$paged_files"))"
-      fi
-    fi
+  else
+    live_files_fetch_failed=1
   fi
   live_unresolved_checked=1
   if ! live_unresolved_count="$(query_live_unresolved_threads 2>/dev/null)"; then
@@ -183,9 +186,11 @@ is_protected_path() {
     .github | */.github | .github/* | */.github/*) return 0 ;;
     .githooks | */.githooks | .githooks/* | */.githooks/*) return 0 ;;
     .claude | */.claude | .claude/* | */.claude/*) return 0 ;;
+    .claude-plugin | */.claude-plugin | .claude-plugin/* | */.claude-plugin/*) return 0 ;;
     .agents | */.agents | .agents/* | */.agents/*) return 0 ;;
     .gemini | */.gemini | .gemini/* | */.gemini/*) return 0 ;;
     .mcp.json | */.mcp.json | .gitmodules | */.gitmodules) return 0 ;;
+    third-party-skills/sources.tsv | */third-party-skills/sources.tsv) return 0 ;;
     Makefile | */Makefile | makefile | */makefile | GNUmakefile | */GNUmakefile) return 0 ;;
     build.rs | */build.rs | lakefile.* | */lakefile.*) return 0 ;;
     .cargo/config | */.cargo/config | .cargo/config.toml | */.cargo/config.toml) return 0 ;;
@@ -262,6 +267,9 @@ else
   reject "invalid additions/deletions metadata"
 fi
 
+if ((live_files_fetch_failed)); then
+  reject "could not fetch paginated PR file list from GitHub REST API"
+fi
 file_count="$(printf '%s' "$payload" | jq -r 'if (.files | type) == "array" then (.files | length | tostring) else "0" end')"
 bad_file_entries="$(printf '%s' "$payload" | jq -r '
   if (.files | type) != "array" then 0
