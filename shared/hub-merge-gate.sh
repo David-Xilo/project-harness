@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# Deterministic eligibility and safety gate for autonomous Hub merges.
-# Checks PR metadata, unresolved review threads, protected paths, diff size,
-# operator-action markers, and (when --repo-dir is given) git ancestry and clean
-# worktree HEAD before any check script runs or gh pr merge is invoked.
+# Deterministic eligibility and safety gate for autonomous PR merges.
+# Checks PR metadata, unresolved review threads, protected paths, hold-merge,
+# optional diff size limit, operator-action markers, and (when --repo-dir is
+# given) git cleanliness, HEAD match, and ancestry/mergeability before any check
+# script runs or gh pr merge is invoked.
 #
 # Usage:
 #   hub-merge-gate.sh [--pr-json <file>] [--repo-dir <dir>] [--base <branch>]
 #                     [--max-lines <N>] [--allow-path <glob>]... [--deny-path <glob>]...
 #                     [--expected-owner <login>] [--require-cross-review] [--allow-unreviewed]
-#                     [--skip-git] [<pr-number>]
+#                     [--allow-base-drift] [--skip-git] [<pr-number>]
+#
+# --max-lines defaults to 0 (unlimited); pass a positive integer to cap lines.
+# --allow-base-drift lets a clean PR pass when origin/<base> moved ahead after
+# verifying common ancestry and a conflict-free git merge-tree against origin/<base>.
 #
 # Exit 0 on PASS (prints "PASS <headRefOid>"), exit 1 on REJECT (prints reasons),
 # exit 2 on usage or missing tool error.
@@ -16,7 +21,7 @@ set -euo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
 
 usage() {
-  sed -n '2,13s/^# \{0,1\}//p' "$0" >&2
+  sed -n '2,19s/^# \{0,1\}//p' "$0" >&2
   exit 2
 }
 
@@ -25,8 +30,9 @@ command -v jq >/dev/null 2>&1 || { echo "error: jq is required" >&2; exit 2; }
 pr_json=""
 repo_dir=""
 base_branch=""
-max_lines=400
+max_lines=0
 skip_git=0
+allow_base_drift=0
 require_cross_review=0
 allow_unreviewed=0
 expected_owner=""
@@ -52,7 +58,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --max-lines)
-      [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || usage
+      [[ $# -ge 2 && "$2" =~ ^(0|[1-9][0-9]*)$ ]] || usage
       max_lines="$2"
       shift 2
       ;;
@@ -77,6 +83,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-unreviewed)
       allow_unreviewed=1
+      shift
+      ;;
+    --allow-base-drift)
+      allow_base_drift=1
       shift
       ;;
     --skip-git)
@@ -129,14 +139,29 @@ else
   [[ -n "$pr_number" ]] || usage
   command -v gh >/dev/null 2>&1 || { echo "error: gh is required without --pr-json" >&2; exit 2; }
   if [[ -n "$repo_dir" ]]; then
-    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,mergeable,mergeStateStatus,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
+    payload="$(cd "$repo_dir" && gh pr view "$pr_number" --json state,isDraft,isCrossRepository,baseRefName,headRefOid,mergeable,mergeStateStatus,additions,deletions,changedFiles,files,body,labels,reviews,comments,statusCheckRollup)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(cd "$repo_dir" && gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
     fi
   else
-    payload="$(gh pr view "$pr_number" --json state,isDraft,baseRefName,headRefOid,mergeable,mergeStateStatus,additions,deletions,files,body,labels,reviews,comments,statusCheckRollup)"
+    payload="$(gh pr view "$pr_number" --json state,isDraft,isCrossRepository,baseRefName,headRefOid,mergeable,mergeStateStatus,additions,deletions,changedFiles,files,body,labels,reviews,comments,statusCheckRollup)"
     if [[ -z "$base_branch" ]]; then
       base_branch="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')"
+    fi
+  fi
+  # gh pr view --json files caps at 100 entries; paginate REST pulls/files when truncated.
+  live_changed_files="$(printf '%s' "$payload" | jq -r 'if (.changedFiles | type) == "number" then (.changedFiles | tostring) else "" end')"
+  live_listed_files="$(printf '%s' "$payload" | jq -r 'if (.files | type) == "array" then (.files | length | tostring) else "0" end')"
+  if [[ "$live_changed_files" =~ ^[0-9]+$ && "$live_listed_files" =~ ^[0-9]+$ ]] && ((10#$live_changed_files > 10#$live_listed_files)); then
+    if [[ -n "$repo_dir" ]]; then
+      live_nwo="$(cd "$repo_dir" && gh repo view --json nameWithOwner --jq '.nameWithOwner')" || live_nwo=""
+    else
+      live_nwo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner')" || live_nwo=""
+    fi
+    if [[ "$live_nwo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$pr_number" =~ ^[0-9]+$ ]]; then
+      if paged_files="$(gh api --paginate "repos/$live_nwo/pulls/$pr_number/files?per_page=100" | jq -s 'if all(type == "array") then ((add // []) | map(if type == "object" then {path: (.filename // ""), previous_filename} else . end)) else error("expected array pages") end' 2>/dev/null)"; then
+        payload="$(jq -s '.[0] + {files: .[1]}' <(printf '%s' "$payload") <(printf '%s' "$paged_files"))"
+      fi
     fi
   fi
   live_unresolved_checked=1
@@ -146,18 +171,29 @@ else
 fi
 
 # Non-overridable protected paths: a PR that edits rules, CI, build manifests,
-# git hooks, or check scripts must never run unattended checks or auto-merge.
+# build-time code-exec files, git hooks, or check scripts must never run unattended
+# checks or auto-merge.
 is_protected_path() {
   local p="$1"
+  if [[ -z "$p" || "$p" == *$'\n'* || "$p" == *$'\r'* || "$p" =~ [[:cntrl:]] ]]; then
+    return 0
+  fi
   case "$p" in
-    AGENTS.md | */AGENTS.md | CLAUDE.md | */CLAUDE.md) return 0 ;;
-    .github/* | .githooks/* | .claude/* | .agents/*) return 0 ;;
-    Makefile | */Makefile | GNUmakefile | */GNUmakefile) return 0 ;;
+    AGENTS.md | */AGENTS.md | CLAUDE.md | */CLAUDE.md | GEMINI.md | */GEMINI.md) return 0 ;;
+    .github | */.github | .github/* | */.github/*) return 0 ;;
+    .githooks | */.githooks | .githooks/* | */.githooks/*) return 0 ;;
+    .claude | */.claude | .claude/* | */.claude/*) return 0 ;;
+    .agents | */.agents | .agents/* | */.agents/*) return 0 ;;
+    .gemini | */.gemini | .gemini/* | */.gemini/*) return 0 ;;
+    .mcp.json | */.mcp.json | .gitmodules | */.gitmodules) return 0 ;;
+    Makefile | */Makefile | makefile | */makefile | GNUmakefile | */GNUmakefile) return 0 ;;
+    build.rs | */build.rs | lakefile.* | */lakefile.*) return 0 ;;
+    .cargo/config | */.cargo/config | .cargo/config.toml | */.cargo/config.toml) return 0 ;;
     package.json | */package.json | package-lock.json | */package-lock.json) return 0 ;;
     pyproject.toml | */pyproject.toml | Cargo.toml | */Cargo.toml | go.mod | */go.mod) return 0 ;;
     *doc-budget* | *hub-merge-gate* | *harness-lint* | *crossreview*) return 0 ;;
     scripts/check* | */scripts/check* | check.sh | */check.sh) return 0 ;;
-    /* | -* | .. | ../* | */.. | */../*) return 0 ;;
+    /* | -* | . | ./* | */. | */./* | .. | ../* | */.. | */../* | *\\*) return 0 ;;
   esac
   return 1
 }
@@ -178,18 +214,27 @@ matches_any_glob() {
 reasons=()
 reject() { reasons+=("$1"); }
 
-state="$(printf '%s' "$payload" | jq -r '.state // "OPEN"')"
+state="$(printf '%s' "$payload" | jq -r 'if (.state | type) == "string" then (.state | ascii_upcase) else "" end')"
 is_draft="$(printf '%s' "$payload" | jq -r 'if .isDraft == null then "true" else (.isDraft | tostring) end')"
+is_cross_repo="$(printf '%s' "$payload" | jq -r 'if .isCrossRepository == true then "true" else "false" end')"
 pr_base="$(printf '%s' "$payload" | jq -r '.baseRefName // ""')"
 head_oid="$(printf '%s' "$payload" | jq -r '.headRefOid // ""')"
 mergeable="$(printf '%s' "$payload" | jq -r '.mergeable // "" | ascii_upcase')"
 merge_state_status="$(printf '%s' "$payload" | jq -r '.mergeStateStatus // "" | ascii_upcase')"
-additions="$(printf '%s' "$payload" | jq -r '.additions // 0')"
-deletions="$(printf '%s' "$payload" | jq -r '.deletions // 0')"
+additions="$(printf '%s' "$payload" | jq -r 'if has("additions") then (if (.additions | type) == "number" and (.additions >= 0) and ((.additions | tostring) | test("^[0-9]+$")) then (.additions | tostring) else "" end) else "0" end')"
+deletions="$(printf '%s' "$payload" | jq -r 'if has("deletions") then (if (.deletions | type) == "number" and (.deletions >= 0) and ((.deletions | tostring) | test("^[0-9]+$")) then (.deletions | tostring) else "" end) else "0" end')"
+changed_files="$(printf '%s' "$payload" | jq -r '
+  (if has("changedFiles") then .changedFiles elif has("changed_files") then .changed_files else null end) as $cf |
+  if $cf == null then ""
+  elif ($cf | type) == "number" and ($cf >= 0) and (($cf | tostring) | test("^[0-9]+$")) then ($cf | tostring)
+  else "invalid"
+  end
+')"
 body="$(printf '%s' "$payload" | jq -r '.body // ""')"
 
-[[ "$state" == "OPEN" ]] || reject "PR state is $state, not OPEN"
+[[ "$state" == "OPEN" ]] || reject "PR state is '${state:-missing}', not OPEN"
 [[ "$is_draft" == "false" ]] || reject "PR is draft"
+[[ "$is_cross_repo" != "true" ]] || reject "PR is from a fork repository (isCrossRepository=true)"
 [[ "$head_oid" =~ ^[0-9a-f]{40}$ ]] || reject "missing or invalid headRefOid: $head_oid"
 if [[ -n "$base_branch" && "$pr_base" != "$base_branch" ]]; then
   reject "base branch is '$pr_base', expected '$base_branch'"
@@ -202,15 +247,46 @@ elif [[ "$merge_state_status" == "BEHIND" ]]; then
   reject "PR branch is BEHIND base branch and requires update before merge"
 fi
 
-total_lines=$((additions + deletions))
-if ((total_lines > max_lines)); then
-  reject "diff size $total_lines lines (+$additions/-$deletions) exceeds max $max_lines"
+if [[ "$additions" =~ ^[0-9]+$ && "$deletions" =~ ^[0-9]+$ ]]; then
+  if ((${#additions} > 15 || ${#deletions} > 15)); then
+    if ((max_lines > 0)); then
+      reject "diff size (+$additions/-$deletions) exceeds max $max_lines"
+    fi
+  else
+    total_lines=$((10#$additions + 10#$deletions))
+    if ((max_lines > 0 && total_lines > 10#$max_lines)); then
+      reject "diff size $total_lines lines (+$additions/-$deletions) exceeds max $max_lines"
+    fi
+  fi
+else
+  reject "invalid additions/deletions metadata"
 fi
 
-file_count=0
-while IFS= read -r fpath; do
-  [[ -n "$fpath" ]] || continue
-  file_count=$((file_count + 1))
+file_count="$(printf '%s' "$payload" | jq -r 'if (.files | type) == "array" then (.files | length | tostring) else "0" end')"
+bad_file_entries="$(printf '%s' "$payload" | jq -r '
+  if (.files | type) != "array" then 0
+  else
+    [.files[] |
+      if type == "string" then (. == "")
+      elif type == "object" then (
+        ((.path // .filename) | type) != "string" or ((.path // .filename) == "")
+        or (has("previous_filename") and .previous_filename != null and ((.previous_filename | type) != "string" or .previous_filename == ""))
+      )
+      else true
+      end
+    ] | map(select(.)) | length
+  end
+')"
+if [[ "$bad_file_entries" != "0" ]]; then
+  reject "PR contains $bad_file_entries invalid or empty file entry/entries"
+fi
+if [[ "$changed_files" == "invalid" ]]; then
+  reject "invalid changedFiles metadata"
+elif [[ -n "$changed_files" && "$changed_files" != "$file_count" ]]; then
+  reject "PR changed file count ($changed_files) does not match listed files ($file_count)"
+fi
+
+while IFS= read -r -d '' fpath; do
   if is_protected_path "$fpath"; then
     reject "touches protected path: $fpath"
   fi
@@ -220,9 +296,16 @@ while IFS= read -r fpath; do
   if [[ ${#allow_paths[@]} -gt 0 ]] && ! matches_any_glob "$fpath" "${allow_paths[@]}"; then
     reject "outside allowed paths: $fpath"
   fi
-done < <(printf '%s' "$payload" | jq -r '(.files // [])[] | if type == "string" then . else (.path // "") end')
+done < <(printf '%s' "$payload" | jq -j '
+  (.files // [])[] |
+  (if type == "string" then [.]
+   elif type == "object" then [(.path // .filename // empty), (.previous_filename // empty)]
+   else [] end)[] |
+  select(type == "string" and length > 0) |
+  . + "\u0000"
+')
 
-if ((file_count == 0)); then
+if ((10#$file_count == 0)); then
   reject "PR lists zero changed files"
 fi
 
@@ -362,20 +445,29 @@ while IFS= read -r ci_reason; do
   reject "$ci_reason"
 done <<<"$external_ci_failure"
 
-# Reject PRs carrying cross-review-failed, and require completed cross-model review
-# when Author-model: or --require-cross-review applies (unless --allow-unreviewed).
+# Reject PRs carrying hold-merge or failure stop labels, and require completed cross-model
+# review when Author-model: or --require-cross-review applies (unless --allow-unreviewed).
 has_cross_reviewed=0
+has_hold_merge=0
 while IFS= read -r lbl; do
   [[ -n "$lbl" ]] || continue
-  case "$lbl" in
+  lbl_lc="$(printf '%s' "$lbl" | tr '[:upper:]' '[:lower:]')"
+  case "$lbl_lc" in
     cross-reviewed)
       has_cross_reviewed=1
+      ;;
+    hold-merge)
+      has_hold_merge=1
       ;;
     cross-review-failed | cross-remediation-failed | cross-unblock-failed)
       reject "PR carries failure stop label: $lbl"
       ;;
   esac
 done < <(printf '%s' "$payload" | jq -r '(.labels // [])[] | if type == "string" then . else (.name // "") end')
+
+if ((has_hold_merge)); then
+  reject "PR carries hold-merge label"
+fi
 
 body_has_author_model=0
 if printf '%s\n' "$body" | awk '
@@ -446,7 +538,38 @@ if [[ -n "$repo_dir" ]] && ((!skip_git)); then
   fi
   if [[ -n "$base_branch" ]]; then
     if ! git -C "$repo_dir" merge-base --is-ancestor "origin/$base_branch" "$head_oid" 2>/dev/null; then
-      reject "PR head (${head_oid:0:7}) does not contain origin/$base_branch"
+      if ((allow_base_drift)); then
+        if ! git -C "$repo_dir" rev-parse --verify "origin/$base_branch^{commit}" >/dev/null 2>&1; then
+          reject "missing base ref origin/$base_branch"
+        elif ! git -C "$repo_dir" merge-base "origin/$base_branch" "$head_oid" >/dev/null 2>&1; then
+          reject "PR head (${head_oid:0:7}) shares no common ancestor with origin/$base_branch"
+        else
+          mt_rc=0
+          git -C "$repo_dir" merge-tree --write-tree "origin/$base_branch" "$head_oid" >/dev/null 2>&1 || mt_rc=$?
+          if ((mt_rc == 1)); then
+            reject "PR head (${head_oid:0:7}) conflicts with origin/$base_branch"
+          elif ((mt_rc != 0)); then
+            reject "PR head (${head_oid:0:7}) does not contain origin/$base_branch (merge-tree exit $mt_rc)"
+          fi
+        fi
+      else
+        reject "PR head (${head_oid:0:7}) does not contain origin/$base_branch"
+      fi
+    fi
+    # Catch protected-path renames/deletes directly from git diff (--no-renames lists both old and new paths).
+    if git -C "$repo_dir" merge-base "origin/$base_branch" "$head_oid" >/dev/null 2>&1; then
+      while IFS= read -r -d '' gpath; do
+        [[ -n "$gpath" ]] || continue
+        if is_protected_path "$gpath"; then
+          reject "git diff touches protected path: $gpath"
+        fi
+        if [[ ${#deny_paths[@]} -gt 0 ]] && matches_any_glob "$gpath" "${deny_paths[@]}"; then
+          reject "git diff matches denied path rule: $gpath"
+        fi
+        if [[ ${#allow_paths[@]} -gt 0 ]] && ! matches_any_glob "$gpath" "${allow_paths[@]}"; then
+          reject "git diff outside allowed paths: $gpath"
+        fi
+      done < <(git -C "$repo_dir" diff --no-renames --name-only -z "origin/$base_branch...$head_oid" 2>/dev/null)
     fi
   fi
 fi

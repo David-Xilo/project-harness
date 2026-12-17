@@ -49,16 +49,21 @@ module that cannot be read (an empty submodule folder) gets one line.
    script item.
 3. **Open pull requests.** Query open PRs in the root repository and each module
    repository (`gh pr list --state open --json number,title,url,headRefName,baseRefName,isDraft,reviewDecision,labels,statusCheckRollup`
-   and unresolved review thread counts when `gh` is available). Keep PRs waiting on the
-   operator or author: ready PRs to review or merge (`cross-reviewed` with zero unresolved
-   threads), or PRs blocked on `cross-review-failed` or unresolved review threads. When
+   and unresolved review thread counts when `gh` is available). When
    `cross-review-status` (installed by the `David-Xilo/cross-review` service) is available,
-   run it once to read daemon health, active `in_flight` reviews (phase and elapsed time),
+   run it once to read daemon health, active `in_flight` workers (phase and elapsed time),
    and queued, blocked, or ready PRs across watched repositories. On repositories watched
-   by `watch.py`, treat unreviewed ready PRs as in-flight automation (`review pending`,
-   `reviewing (<phase>, <elapsed>)`) rather than due-now operator items unless `watch.py`
-   is stopped or stalled. If `git` or `gh` checks cannot run in the current sandbox, note
-   the skipped live checks in one line at the top of the reply.
+   by `watch.py` where Stage-4 auto-merge is active (the default unless the repo opts out
+   with `auto_merge: false`), treat PRs progressing cleanly through Stages 1–4
+   (`review pending`, `reviewing`, `remediating`, `unblocking`, `auto-merging`) as
+   in-flight automation rather than due-now operator items unless `watch.py` is stopped or
+   stalled. Surface as due-now `pr` items PRs waiting on the operator: PRs touching
+   protected paths, carrying `hold-merge` (including wave-end submodule root PRs), in
+   repos opted out of Stage-4 auto-merge, carrying failure stop labels
+   (`cross-review-failed`, `cross-remediation-failed`, `cross-unblock-failed`), lacking
+   both CI and a trusted `check_command`, or with unresolved review threads on repos
+   without Stage-2 remediation. If `git` or `gh` checks cannot run in the current sandbox,
+   note the skipped live checks in one line at the top of the reply.
 4. **Subagents and sessions.** Check active or recent subagents and parallel sessions in
    this conversation or exposed by your harness, plus `git worktree list` branches that
    match open rows or PR `headRefName` values. When surveying several module repositories
@@ -89,8 +94,9 @@ when no subagent or parallel session is involved anywhere in the report).
   waiting on review or merge), `decision` (a question or gate acceptance), `step` (a
   console, account, file, or playtest action), or `others` (waiting on someone else).
 - `When / State`: due, date, or condition from the source, or for a PR its gate state
-  (`ready`, `threads unresolved`, `checks failing`, `review pending`, `reviewing`,
-  `cross-review-failed`).
+  (`ready`, `hold-merge`, `protected`, `threads unresolved`, `checks failing`,
+  `review pending`, `reviewing`, `remediating`, `unblocking`, `auto-merging`,
+  `cross-review-failed`, `cross-remediation-failed`, `cross-unblock-failed`).
 - `Agent`: clickable link to the subagent or session using your harness's native
   conversation link format, else its session identifier and worktree branch, or `-` for
   rows without one.

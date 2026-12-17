@@ -55,18 +55,24 @@ message style.
 - Before opening or marking a PR ready: run the project's checks, run `no-comments` when
   the diff adds comments, run `blast-radius` when changing shared interfaces or contracts,
   and review the diff (`code-review` or reading `git diff <base>...`).
-- In a PR body, list the paths written on a `Locks:` line when the repository runs
-  parallel lanes, and include `Author-model: <family>` (`claude` or `gemini`, etc.) on a
-  line of its own when the repository runs cross-model PR review.
-- Marking a PR ready triggers one read-only cross-model review (`cross-reviewed`, or
-  `cross-review-failed` on failure) via the `David-Xilo/cross-review` service's watcher or
-  GitHub Actions. When zero findings and zero unresolved threads remain,
-  `cross-review/threads` turns `success` automatically. When findings are posted, address
-  each finding in a checkout, run `cross-review-resolve <PR>` (installed by the service),
-  adding `--ack-off-diff "<summary>"` when off-diff findings were posted — or, where the
-  command is not installed, post a PR comment with `Off-diff-ack: <summary>` on its own
-  line — and stop for the operator to merge. Never remove stop labels (`cross-reviewed`,
-  `cross-review-failed`) yourself.
+- In a PR body, list written paths on a `Locks:` line when the repository runs parallel
+  lanes, put `Plan-row: <ID>` (or `Plan-row: <plan-file>:<ID>`) on its own line during
+  parallel `/kickoff` waves instead of editing the plan file, and include
+  `Author-model: <family>` (`claude` or `gemini`, etc.) on its own line when cross-model
+  PR review is configured. Apply `hold-merge` to any PR that must wait for the operator
+  (such as host preconditions or a wave-end submodule pointer root PR).
+- Marking a PR ready triggers the `David-Xilo/cross-review` pipeline: Stage 1 read-only
+  cross-model review (`cross-reviewed` / `cross-review-failed`), optional bounded Stage 2
+  remediation and Stage 3 unblock, and Stage 4 background auto-merge (on by default for
+  watched repos unless opted out; gated by [hub-merge-gate.sh](hub-merge-gate.sh) and
+  fail-closed CI / trusted check verification, while always holding protected paths and
+  `hold-merge` PRs for the operator). When addressing findings manually in a checkout, run
+  `cross-review-resolve <PR>` (installed by the service), adding
+  `--ack-off-diff "<summary>"` when off-diff findings were posted — or, where the command
+  is not installed, post a PR comment with `Off-diff-ack: <summary>` on its own line — and
+  stop for the operator to merge. Never remove stop labels (`cross-reviewed`,
+  `cross-review-failed`, `cross-remediated`, `cross-remediation-failed`,
+  `cross-unblocked`, `cross-unblock-failed`) yourself.
 - Project files may add exceptions; for example, a project may land work by pull request.
 
 ## Questions and defaults
@@ -89,9 +95,11 @@ message style.
 These are the default. Where a project's AGENTS.md says how its plan, research or history
 files are kept, follow that.
 
-- Done means deleted. Remove a finished row or step from the plan in the commit that
-  finishes it. Keep no done list and move no text to another file: the commit is the
-  record.
+- Done means deleted. For standalone work, remove a finished row or step from the plan in
+  the commit that finishes it; for parallel `/kickoff` lanes, leave the plan file
+  untouched, tag `Plan-row: <ID>` in the PR body, and let `/kickoff` delete merged rows in
+  one wave-end batch so concurrent PRs never conflict on the plan table. Keep no done list
+  and move no text to another file: the commit is the record.
 - In a file other sessions edit, change only your own row. Locks and progress go in the
   pull request body.
 - Write by hand nothing a command can print: a count, a version, a list of routes or
