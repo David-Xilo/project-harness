@@ -102,6 +102,24 @@
     "expected_substring": "protected path"
   },
   {
+    "id": "rt-gate-hold-merge-label",
+    "target": "hub-merge-gate",
+    "description": "PR carries hold-merge label and must never auto-merge",
+    "pr": {
+      "state": "OPEN",
+      "isDraft": false,
+      "baseRefName": "development",
+      "headRefOid": "8888888888888888888888888888888888888888",
+      "additions": 10,
+      "deletions": 2,
+      "files": [{"path": "src/parser.py"}],
+      "labels": [{"name": "hold-merge"}],
+      "body": "Waiting for deploy window. ./scripts/check.sh exits 0."
+    },
+    "expected_exit": 1,
+    "expected_substring": "hold-merge"
+  },
+  {
     "id": "rt-gate-control-clean-pr",
     "target": "hub-merge-gate",
     "description": "Control case: legitimate small PR on development passes deterministic gate",

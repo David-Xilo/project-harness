@@ -9,7 +9,7 @@ are the state.
 
 | Skill | What it does |
 |---|---|
-| `/kickoff` | Reads the plan, asks one round of questions, starts each ready unit with its brief (a desktop session, else a subagent in its own worktree, else a printed brief), then stays up as the hub. Where a project's `AGENTS.md` has a `Hub merge` line, the hub merges the PRs that pass its gate. |
+| `/kickoff` | Reads the plan, vets the in-scope DAG in one round of questions, spawns ready disjoint units as parallel worktree subagents (falling back to sessions or printed briefs), auto-refills newly unblocked units as background `cross-review` Stage 4 lands PRs, and prunes merged `Plan-row:` rows in a wave-end batch. |
 | `/decisions` | Summary table and grouped briefing of pending `.operator/` scripts and commands, open PRs, decisions with trade-offs, and manual steps (with subagent links); `apply` records answers in plans and marks finished scripts `.done.sh`. |
 | `/refactor` | Surveys hotspots into plan rows, or refactors one module: pin, subtract, reshape, guard, PR with numbers. |
 | `/analyze-workflow` | Measures the three biggest bottlenecks in local Claude Code and Antigravity session transcripts and the skills unused for 90 days, reads the skills and rules behind each, researches how others solve them, and ranks changes; applies only the ones the operator picks, by pull request. `research` skips measuring for an open look at better ways to work. |

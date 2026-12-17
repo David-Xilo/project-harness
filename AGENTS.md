@@ -43,10 +43,12 @@ projects.
 
 - **Base branch:** `development`. `main` moves only at tagged releases.
 - **Check command:** `./scripts/check.sh`
-- **Plan:** `plan.md`, open steps only. Delete a step in the commit that finishes it.
-- **Parallelism & queue caps:** No fixed cap on parallel subagent streams with disjoint
-  paths; pause new streams when **3** or more open PRs wait on the operator. List written
-  paths on a `Locks:` line in each PR body.
+- **Plan:** `plan.md`, open steps only. Delete a step in the commit that finishes it for
+  standalone work; parallel `/kickoff` lanes leave `plan.md` untouched, tag
+  `Plan-row: <ID>` in the PR body, and prune merged rows in one wave-end batch.
+- **Parallelism:** No fixed cap on parallel subagent streams with disjoint paths or on
+  open PRs. List written paths on a `Locks:` line (and `Plan-row: <ID>` for parallel plan
+  lanes) in each PR body.
 - **Git & PR rules:** Branch from `development`, open pull requests against `development`,
   and write commit subjects as `<area>: <what changed>` in short plain sentences with no
   `Co-Authored-By:` or session attribution trailers. Never force-push, rewrite published
@@ -69,7 +71,12 @@ projects.
   `cross-unblocked` / `cross-unblock-failed`) on non-protected PRs, while escalating
   executable protected diffs, protected-path findings/conflicts, protected Stage-3 diffs,
   and markerless binary or delete/modify conflicts directly to the operator without invoking
-  an LLM or pushing.
+  an LLM or pushing. Stage 4 background auto-merge (on by default for watched repos unless
+  opted out) drains clean non-protected PRs sequentially per repo through
+  [hub-merge-gate.sh](shared/hub-merge-gate.sh) (unlimited default diff size, optional
+  per-repo `--max-lines`, rejecting `hold-merge` and protected paths) plus fail-closed CI /
+  trusted check verification on the combined base tree, using repeatable zero-LLM clean
+  base updates kept separate from the 1-shot LLM `cross-unblocked` budget.
   Alternatively, a manual checkout fixes/answers each finding, runs
   `cross-review-resolve <PR>` (installed by the service), adding `--ack-off-diff "<summary>"`
   when off-diff findings were posted — or posts a PR comment with `Off-diff-ack: <summary>`

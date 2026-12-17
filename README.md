@@ -99,7 +99,7 @@ maps those roles to each harness in one place.
 
 | Harness | Account and third-party skills | desk skills | How `/kickoff` starts work |
 |---|---|---|---|
-| Claude Code, CLI and desktop app | `./install.sh`, `third-party-skills/sync.sh --install` | the plugin, as above | desktop sessions; in the CLI, subagents in worktrees |
+| Claude Code, CLI and desktop app | `./install.sh`, `third-party-skills/sync.sh --install` | the plugin, as above | subagents in worktrees (desktop sessions on request or fallback) |
 | Antigravity | the same two commands | `./install.sh --to antigravity desk` | subagents in worktrees |
 
 ```sh
@@ -151,15 +151,17 @@ maps those roles to each harness in one place.
   [shared/worktree-clean.sh](shared/worktree-clean.sh), a read-only audit and safe
   cleanup script for merged git worktrees (never forces removal of dirty or unmerged
   work); and [shared/hub-merge-gate.sh](shared/hub-merge-gate.sh), a deterministic
-  pre-merge gate for `/kickoff` that blocks drafts, oversized diffs, missing base
-  ancestry, and PRs touching protected control or check files.
+  pre-merge gate for autonomous Stage-4 merges that blocks drafts, `hold-merge` PRs,
+  optional diff-size limits, failing or pending checks (the caller, such as `cross-review`
+  Stage 4, verifies that checks actually ran when the rollup is empty), conflicts, and PRs
+  touching protected control or check files.
 - [shared/harness-lint.sh](shared/harness-lint.sh): enforces model- and harness-agnostic
   skills (no vendor model or tool names outside the adapter layer, no `$ARGUMENTS`, valid
   portable frontmatter, and manual-only disclosure in descriptions).
-- Cross-model pull request reviews (Claude ↔ Gemini, one round per ready PR) run from the
-  separate `David-Xilo/cross-review` service, which installs `cross-review-resolve` and
-  `cross-review-status`. This repository keeps the `/desk:cross-review` and
-  `/desk:address-review` skills the service runs.
+- Cross-model pull request review, bounded remediation/unblock, and Stage-4 background
+  auto-merge (Claude ↔ Gemini) run from the separate `David-Xilo/cross-review` service,
+  which installs `cross-review-resolve` and `cross-review-status`. This repository keeps
+  the `/desk:cross-review` and `/desk:address-review` skills the service runs.
 - [shared/bootstrap-project.sh](shared/bootstrap-project.sh) and
   [shared/project-bootstrap.example.sh](shared/project-bootstrap.example.sh): general
   per-project installer/checker (`--local-only` installs into gitignored `.harness/` via

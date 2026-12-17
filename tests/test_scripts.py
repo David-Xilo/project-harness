@@ -431,7 +431,17 @@ class TestHubMergeGate(unittest.TestCase):
             "AGENTS.md",
             "sub/AGENTS.md",
             "CLAUDE.md",
+            "GEMINI.md",
             ".github/workflows/ci.yml",
+            "sub/.github/workflows/ci.yml",
+            "sub/.claude/settings.json",
+            ".claude-plugin/marketplace.json",
+            "desk/.claude-plugin/plugin.json",
+            "third-party-skills/sources.tsv",
+            "sub/third-party-skills/sources.tsv",
+            "build.rs",
+            "lean/lakefile.lean",
+            ".gitmodules",
             "Makefile",
             "package.json",
             "shared/doc-budget.sh",
@@ -445,13 +455,56 @@ class TestHubMergeGate(unittest.TestCase):
             self.assertEqual(r.returncode, 1, f"expected reject for {protected}")
             self.assertIn("protected path", r.stdout)
 
+        # Renaming a protected file away (previous_filename) must still reject
+        p_rename = self._valid_payload()
+        p_rename["files"] = [{"path": "docs/renamed.md", "previous_filename": "AGENTS.md"}]
+        r_rename = self._run_gate(p_rename, ["--skip-git"])
+        self.assertEqual(r_rename.returncode, 1)
+        self.assertIn("protected path", r_rename.stdout)
+
+        # Missing state, fork PRs, non-numeric additions, and truncated file lists must reject
+        p_nostate = self._valid_payload()
+        del p_nostate["state"]
+        self.assertEqual(self._run_gate(p_nostate, ["--skip-git"]).returncode, 1)
+
+        p_fork = self._valid_payload()
+        p_fork["isCrossRepository"] = True
+        r_fork = self._run_gate(p_fork, ["--skip-git"])
+        self.assertEqual(r_fork.returncode, 1)
+        self.assertIn("fork repository", r_fork.stdout)
+
+        p_inj = self._valid_payload()
+        p_inj["additions"] = "a[$(touch /tmp/should-not-run)]"
+        r_inj = self._run_gate(p_inj, ["--skip-git"])
+        self.assertEqual(r_inj.returncode, 1)
+        self.assertIn("invalid additions/deletions", r_inj.stdout)
+
+        p_trunc = self._valid_payload()
+        p_trunc["changedFiles"] = 105
+        r_trunc = self._run_gate(p_trunc, ["--skip-git"])
+        self.assertEqual(r_trunc.returncode, 1)
+        self.assertIn("does not match listed files", r_trunc.stdout)
+
         p_draft = self._valid_payload()
         p_draft["isDraft"] = True
         self.assertEqual(self._run_gate(p_draft, ["--skip-git"]).returncode, 1)
 
         p_big = self._valid_payload()
         p_big["additions"] = 500
+        # No default diff-size cap; explicit --max-lines 0 also allows large diffs
+        self.assertEqual(self._run_gate(p_big, ["--skip-git"]).returncode, 0)
+        self.assertEqual(self._run_gate(p_big, ["--skip-git", "--max-lines", "0"]).returncode, 0)
         self.assertEqual(self._run_gate(p_big, ["--skip-git", "--max-lines", "400"]).returncode, 1)
+        self.assertEqual(self._run_gate(p_big, ["--skip-git", "--max-lines", "-1"]).returncode, 2)
+        self.assertEqual(self._run_gate(p_big, ["--skip-git", "--max-lines", "abc"]).returncode, 2)
+
+        # hold-merge blocks autonomous merge regardless of casing or label shape
+        for hold_lbl in ([{"name": "hold-merge"}], ["hold-merge"], [{"name": "Hold-Merge"}]):
+            p_hold = self._valid_payload()
+            p_hold["labels"] = hold_lbl
+            r_hold = self._run_gate(p_hold, ["--skip-git"])
+            self.assertEqual(r_hold.returncode, 1, f"expected reject for {hold_lbl!r}")
+            self.assertIn("PR carries hold-merge label", r_hold.stdout)
 
         p_op = self._valid_payload()
         p_op["body"] = "Tests skipped; check not run locally."
@@ -627,6 +680,9 @@ class TestHubMergeGate(unittest.TestCase):
                 "    print('acme-org/demo')\n"
                 "elif args[:2] == ['api', 'graphql']:\n"
                 "    print('0')\n"
+                "elif args[:2] == ['api', '--paginate'] and '/pulls/111/files' in args[2]:\n"
+                f"    data = json.loads(Path({str(state_file)!r}).read_text())\n"
+                "    print(json.dumps([{'filename': f['path']} for f in data.get('files', [])]))\n"
                 "else:\n"
                 "    sys.exit(1)\n",
                 encoding="utf-8",
@@ -674,6 +730,71 @@ class TestHubMergeGate(unittest.TestCase):
             r_forged = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
             self.assertEqual(r_forged.returncode, 1, r_forged.stdout + r_forged.stderr)
             self.assertIn("no trusted review was posted", r_forged.stdout)
+
+    def test_live_mode_paginates_large_file_lists_and_catches_hidden_protected_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            pr_file = td / "pr.json"
+            pages_file = td / "pages.json"
+            stub = td / "gh"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['pr', 'view']:\n"
+                f"    print(Path({str(pr_file)!r}).read_text())\n"
+                "elif args[:2] == ['repo', 'view']:\n"
+                "    print('acme-org/demo')\n"
+                "elif args[:2] == ['api', 'graphql']:\n"
+                "    print('0')\n"
+                "elif args[:2] == ['api', '--paginate'] and '/pulls/111/files' in args[2]:\n"
+                f"    print(Path({str(pages_file)!r}).read_text())\n"
+                "else:\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ, PATH=f"{td}:{os.environ.get('PATH', '')}")
+
+            first_100 = [{"path": f"src/f{i}.py"} for i in range(100)]
+            pr_payload = self._valid_payload()
+            pr_payload["changedFiles"] = 101
+            pr_payload["files"] = first_100
+            pr_file.write_text(json.dumps(pr_payload), encoding="utf-8")
+
+            # 101st file hidden past gh pr view's 100-file cap is AGENTS.md -> REJECT
+            page1 = [{"filename": f"src/f{i}.py"} for i in range(100)]
+            page2_bad = [{"filename": "AGENTS.md"}]
+            pages_file.write_text(json.dumps(page1) + "\n" + json.dumps(page2_bad), encoding="utf-8")
+            r_hidden = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_hidden.returncode, 1, r_hidden.stdout + r_hidden.stderr)
+            self.assertIn("touches protected path: AGENTS.md", r_hidden.stdout)
+
+            # All 101 files clean -> PASS (no default line cap, pagination succeeds)
+            page2_ok = [{"filename": "src/f100.py"}]
+            pages_file.write_text(json.dumps(page1) + "\n" + json.dumps(page2_ok), encoding="utf-8")
+            r_ok = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            # Small 1-file PR renaming AGENTS.md -> notes.md caught in live mode even with --skip-git
+            small_pr = self._valid_payload()
+            small_pr["changedFiles"] = 1
+            small_pr["files"] = [{"path": "notes.md"}]
+            pr_file.write_text(json.dumps(small_pr), encoding="utf-8")
+            pages_file.write_text(
+                json.dumps([{"filename": "notes.md", "previous_filename": "AGENTS.md"}]),
+                encoding="utf-8",
+            )
+            r_ren = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_ren.returncode, 1, r_ren.stdout + r_ren.stderr)
+            self.assertIn("touches protected path: AGENTS.md", r_ren.stdout)
+
+            # Failure of REST pulls/<n>/files fetch in live mode fails closed
+            pages_file.unlink()
+            r_err = run(["bash", self.script, "--base", "development", "--skip-git", "111"], env=env)
+            self.assertEqual(r_err.returncode, 1, r_err.stdout + r_err.stderr)
+            self.assertIn("could not fetch paginated PR file list", r_err.stdout)
 
     def test_rejects_failing_and_pending_external_checks_in_rollup(self) -> None:
         # Passing external checks (CodeQL + CI + cross-review/threads) PASS
@@ -808,7 +929,7 @@ class TestHubMergeGate(unittest.TestCase):
             self.assertIn("worktree is dirty", r_dirty.stdout)
             (repo / "dirty.txt").unlink()
 
-            # Advance origin/development without updating feat -> REJECT ancestry
+            # Advance origin/development on a disjoint file without updating feat
             other = td / "other"
             git(td, "clone", "-b", "development", str(bare), str(other))
             (other / "other.py").write_text("base2\n", encoding="utf-8")
@@ -816,9 +937,49 @@ class TestHubMergeGate(unittest.TestCase):
             git(other, "commit", "-m", "base2")
             git(other, "push", "origin", "development")
             git(repo, "fetch", "origin")
+            # Default strict ancestry still rejects
             r_behind = self._run_gate(payload, ["--repo-dir", str(repo)])
             self.assertEqual(r_behind.returncode, 1)
             self.assertIn("does not contain origin/development", r_behind.stdout)
+
+            # --allow-base-drift passes when clean on GitHub and merge-tree is conflict-free
+            clean_payload = dict(payload, mergeable="MERGEABLE", mergeStateStatus="CLEAN")
+            r_drift_ok = self._run_gate(clean_payload, ["--repo-dir", str(repo), "--allow-base-drift"])
+            self.assertEqual(r_drift_ok.returncode, 0, r_drift_ok.stdout + r_drift_ok.stderr)
+
+            # --allow-base-drift still rejects GitHub mergeStateStatus=BEHIND
+            behind_payload = dict(payload, mergeable="MERGEABLE", mergeStateStatus="BEHIND")
+            r_drift_behind = self._run_gate(behind_payload, ["--repo-dir", str(repo), "--allow-base-drift"])
+            self.assertEqual(r_drift_behind.returncode, 1)
+            self.assertIn("BEHIND", r_drift_behind.stdout)
+
+            # Advance origin/development on a conflicting line of app.py -> --allow-base-drift rejects
+            (other / "app.py").write_text("v_conflict\n", encoding="utf-8")
+            git(other, "add", ".")
+            git(other, "commit", "-m", "conflict")
+            git(other, "push", "origin", "development")
+            git(repo, "fetch", "origin")
+            r_drift_conflict = self._run_gate(clean_payload, ["--repo-dir", str(repo), "--allow-base-drift"])
+            self.assertEqual(r_drift_conflict.returncode, 1, r_drift_conflict.stdout + r_drift_conflict.stderr)
+            self.assertIn("conflicts with origin/development", r_drift_conflict.stdout)
+
+            # Renaming AGENTS.md -> notes.md in git is caught even if PR JSON only lists notes.md
+            git(other, "checkout", "development")
+            (other / "AGENTS.md").write_text("# rules\n", encoding="utf-8")
+            git(other, "add", "AGENTS.md")
+            git(other, "commit", "-m", "add agents")
+            git(other, "push", "origin", "development")
+            git(repo, "fetch", "origin")
+            git(repo, "checkout", "-b", "rename-agents", "origin/development")
+            git(repo, "mv", "AGENTS.md", "notes.md")
+            git(repo, "commit", "-m", "rename agents")
+            ren_sha = git(repo, "rev-parse", "HEAD")
+            ren_payload = self._valid_payload()
+            ren_payload["headRefOid"] = ren_sha
+            ren_payload["files"] = [{"path": "notes.md"}]
+            r_ren = self._run_gate(ren_payload, ["--repo-dir", str(repo)])
+            self.assertEqual(r_ren.returncode, 1, r_ren.stdout + r_ren.stderr)
+            self.assertIn("git diff touches protected path: AGENTS.md", r_ren.stdout)
 
 
 class TestHarnessLintMutations(unittest.TestCase):
@@ -1024,6 +1185,9 @@ class TestBootstrapProject(unittest.TestCase):
             self.assertIn(".operator/YYYY-MM-DD-<slug>.sh", agents_txt)
             self.assertIn("-sudo.sh", agents_txt)
             self.assertIn("make test", agents_txt)
+            self.assertIn("no default cap on parallel streams or open PRs", agents_txt)
+            self.assertIn("Plan-row:", agents_txt)
+            self.assertNotIn("3 or more open PRs", agents_txt)
             self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8").strip(), "@AGENTS.md")
 
             # Symlink target refused

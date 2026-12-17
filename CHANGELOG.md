@@ -9,6 +9,21 @@ brings.
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
+- Removed the default 3-open-PR cap and retired `/kickoff`'s in-session `Hub merge` in
+  favor of background `cross-review` Stage-4 auto-merge: `/kickoff` now prefers parallel
+  worktree subagents launched in one turn, vets the in-scope DAG once and auto-refills
+  newly unblocked disjoint units as PRs land, switches workers to fire-and-forget on ready
+  PR open with `Plan-row: <ID>` so concurrent PRs avoid `plan.md` merge conflicts (pruned
+  in one wave-end batch, with `hold-merge` on submodule root PRs), and aligns
+  `/decisions`, `shared/working-rules.md`, `AGENTS.md`, and `shared/bootstrap-project.sh`.
+  `shared/hub-merge-gate.sh` adds `hold-merge` rejection, removes the hardcoded 400-line
+  default cap (`--max-lines` now defaults to `0`/unlimited with optional per-repo caps),
+  adds `--allow-base-drift` (verifying common ancestry and a conflict-free
+  `git merge-tree` against `origin/<base>`), and hardens large-PR checks (always fetching
+  paginated REST `pulls/<n>/files` in live mode past the 100-file `gh pr view` cap and to
+  catch renames via `previous_filename`, `changedFiles` completeness, fork-PR and
+  missing-state rejection, safe integer parsing, and expanded protected paths including
+  `.claude-plugin/` and `third-party-skills/sources.tsv`).
 - Removed unused `desk:reflect` skill (0 real uses in 90-day review; covered by
   `/analyze-workflow`, native auto-memory, and `encode-lessons-in-structure`), adapted
   `handoff`, `desk:maintain-verification-skill`, `desk:how`, and `desk:why` into existing

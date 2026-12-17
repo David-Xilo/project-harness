@@ -326,9 +326,9 @@ Shared working rules: \`$working_rules_path\`.
 - **Base branch:** \`$base\`.
 - **Plan:** \`$plan_path\`.
 - **Check:** \`$check_line\`.
-- **Parallelism & queue caps:** Keep written paths disjoint across parallel streams and list written paths on a \`Locks:\` line in each PR body; pause new waves when 3 or more open PRs wait on the operator.
+- **Parallelism:** Keep written paths disjoint across parallel streams and list written paths on a \`Locks:\` line (and \`Plan-row: <ID>\` for parallel plan lanes) in each PR body; no default cap on parallel streams or open PRs.
 - **Git & PR rules:** Branch from \`$base\`, open pull requests against \`$base\`, write plain commit subjects with no \`Co-Authored-By:\` or session attribution trailers, and never force-push or rewrite published history.
-- **Cross-model PR review:** Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in every PR body. Wait for \`cross-reviewed\`; when review threads are opened, answer each finding once, resolve addressed threads with \`cross-review-resolve <PR>\` (installed by the cross-review service), adding \`--ack-off-diff "<summary>"\` for off-diff findings or, where the command is missing, commenting \`Off-diff-ack: <summary>\` on its own line, and stop for the operator to merge.
+- **Cross-model PR review:** Include \`Author-model: claude\` or \`Author-model: gemini\` on its own line in every PR body. Background \`cross-review\` handles review, bounded remediation/unblock, and Stage-4 auto-merge (blocking protected paths and \`hold-merge\` PRs); when handling findings manually, resolve addressed threads with \`cross-review-resolve <PR>\` (adding \`--ack-off-diff "<summary>"\` or commenting \`Off-diff-ack: <summary>\` for off-diff findings) and stop for the operator to merge.
 - **Operator scripts:** Put multi-command, setup, or \`sudo\` steps for the operator in gitignored \`.operator/YYYY-MM-DD-<slug>.sh\` at the main checkout root (or the superproject's main checkout for a submodule, splitting root commands into \`-sudo.sh\`); commit reusable project tools in \`$sdir/\`.
 - **Scratch files:** Put throwaway scripts, logs, and fixtures in \`.scratch/<task>/\` at the repository root and delete them once work is pushed.
 EOF
