@@ -14,7 +14,8 @@ covers the whole plan.
 
 This skill is harness- and model-agnostic. Use whichever native tools your harness
 provides for listing sessions, launching parallel workers, selecting models, and
-scheduling check-in timers, and take the stated fallback when a capability is absent.
+scheduling, listing, and cancelling check-in timers, and take the stated fallback when a
+capability is absent.
 
 ## Where you are
 
@@ -213,66 +214,82 @@ itself.
   auto-merge wait set when pending hub work waits on it (queued downstream units in the
   approved DAG, wave-end plan pruning, or a wave-end submodule root PR); relay the link
   with a one-line action immediately when the repo has no `cross-review` or opts out of
-  auto-merge. If a repo runs Stage 1 review without Stage-2 auto-remediation and review
-  findings arrive, spawn one fresh fix subagent in a clean checkout to answer every
+  auto-merge (adding it to the relayed watch list rather than the wait set if pending hub
+  work waits on it). If a repo runs Stage 1 review without Stage-2 auto-remediation and
+  review findings arrive, spawn one fresh fix subagent in a clean checkout to answer every
   finding, run `cross-review-resolve <PR>` (or comment `Off-diff-ack: <summary>`), and
   exit.
 - **Auto-refill approved DAG & check-in timer:** Keep workers fire-and-forget on PR open;
   the hub tracks background merges and refills downstream units without asking again.
   Seed the auto-merge wait set with any in-flight open PRs from `Ground` progressing in
   background `cross-review` Stages 1–4 that block approved DAG rows or wave-end cleanup,
-  plus every ready PR reported by a stream when pending hub work waits on it.
-  - *Arming:* Whenever the auto-merge wait set is non-empty, arm **one** harness-native
-    check-in timer every 2–3 minutes — prefer a one-shot timer that cancels early on any
-    incoming worker reply, or keep a single recurring session timer and cancel it once
-    nothing waits. Never stack multiple timers, and never spin in a shell `sleep` loop.
-    When the harness exposes no native timer tool, print the status table with the PRs in
-    background Stages 1–4 and tell the operator to re-run `/kickoff` once those PRs land.
+  plus every ready PR reported by a stream when pending hub work waits on it. Keep a
+  separate passive **relayed watch list** for open PRs that were relayed to the operator
+  (escalated, held, stalled, or non-auto-merging) while still blocking pending hub work;
+  the watch list never keeps a timer armed on its own, but is re-checked whenever the hub
+  runs a `gh` sweep so a later merge still triggers auto-refill.
+  - *Arming:* Whenever the auto-merge wait set is non-empty, first list active session
+    timers and reuse an existing check-in timer (or cancel stale duplicates) so at most
+    **one** harness-native check-in timer runs every 2–3 minutes — prefer a one-shot timer
+    that cancels early on any incoming worker reply, or keep a single recurring session
+    timer and cancel it once nothing waits. Never stack multiple timers, and never spin in
+    a shell `sleep` loop. When the harness exposes no native timer tool, print the status
+    table with the PRs in background Stages 1–4 and tell the operator to re-run `/kickoff`
+    once those PRs land.
   - *Each check-in (and when a worker reports in):* When `cross-review-status` is
     installed, run `cross-review-status --json` first (local `state.db`, zero GitHub API
     calls). If `daemon.running` and `daemon.auto_merge_enabled` are true,
-    `last_status_at` is within 5 minutes, and every PR in the wait set is in `in_flight`,
+    `last_status_at` is within 5 minutes, every PR in the wait set is in `in_flight`,
     `queued`, `queued_remediation`, or `queued_merge` (with none past the 30-minute stall
-    cap), keep waiting (re-arming a one-shot timer if used) with no `git fetch` or `gh`
-    calls. Otherwise — when `cross-review-status` is absent, the daemon is stopped or
-    stale (>5 minutes), or any waited PR is outside `in_flight`/`queued*` — run concurrent
-    `gh pr view` / `gh pr list` checks (and `git fetch` on repos with merges) to classify
-    each waited PR:
-    - **Merged onto `origin/<base>`:** mark it merged, drop its `Locks:`, and spawn every
-      newly unblocked disjoint unit from the Challenge-round approved DAG without asking
-      again (stop auto-refill only when a unit hits a gate, hard line, ambiguity, or
-      escalation).
-    - **Still progressing:** freshly opened PR not yet swept by the daemon (wait past the
-      first 2–3 minute check-in before treating it as unwatched), or open with
-      pending/in-progress checks in `statusCheckRollup` and no stop label or escalation —
-      keep it in the wait set.
+    cap), and no PR in the relayed watch list changed state in `cross-review-status`, keep
+    waiting (re-arming a one-shot timer if used) with no `git fetch` or `gh` calls.
+    Otherwise — when `cross-review-status` is absent, the daemon is stopped or stale
+    (>5 minutes), any waited PR is outside `in_flight`/`queued*`, or a watched PR's status
+    changed — run concurrent `gh pr view` / `gh pr list` checks across both the wait set
+    and any open PRs in the relayed watch list (plus `git fetch` on repos with merges) to
+    classify each PR:
+    - **Merged onto `origin/<base>`:** remove it from the wait set or relayed watch list,
+      mark it merged, drop its `Locks:`, and spawn every newly unblocked disjoint unit
+      from the Challenge-round approved DAG without asking again (stop auto-refill only
+      when a unit hits a gate, hard line, ambiguity, or escalation).
+    - **Still progressing (wait set):** in `cross-review-status`'s `in_flight` or
+      `queued*` bucket (within the 30-minute stall cap), freshly opened and not yet swept
+      by the daemon (wait past the first 2–3 minute check-in before treating it as
+      unwatched), or open with no stop label, hold, escalation, protected path, or
+      non-auto-merging repo status while checks are pending/in-progress or while awaiting
+      background review or sequential Stage-4 merge within the 30-minute stall cap
+      (including when `cross-review-status` is absent) — keep it in the wait set. Leave
+      still-open PRs already on the relayed watch list there without re-relaying them
+      (drop them if closed unmerged, relaying the closure once).
     - **Closed, escalated, held, stalled, or non-auto-merging:** closed unmerged, carries
       `hold-merge` or a failure stop label (`cross-review-failed`,
       `cross-remediation-failed`, `cross-unblock-failed`), appears in
       `cross-review-status`'s `escalated` bucket (or has a `recent_results` entry with
       `status` starting `escalated` after its latest push), touches a protected path,
       lives in a stopped-daemon / `auto_merge: false` / unwatched repo (verified after a
-      post-creation sweep), stays open with all checks complete and no daemon activity
-      across two consecutive check-ins, or makes no stage or check progress for 30 minutes
-      — remove that PR from the wait set, keep its downstream dependents blocked, and
-      relay it to the operator while unrelated in-flight PRs keep progressing.
-  - *Stopping:* Cancel any active timer and stop waiting as soon as (a) the approved DAG
-    drains and any wave-end plan-pruning PR or `hold-merge` submodule root PR is opened,
-    (b) the wait set becomes empty (every remaining PR is escalated, held, closed,
-    stalled, or non-auto-merging), (c) the hub reaches its 2-compaction `/handoff`
+      post-creation sweep) or a repo lacking both CI and a trusted `check_command`, or
+      makes no stage, label, review, or check progress for 30 minutes (including an open
+      PR with all checks complete and no daemon activity) — remove that PR from the wait
+      set, keep its downstream dependents blocked, move it to the relayed watch list if
+      still open (drop it if closed unmerged), and relay it once to the operator while
+      unrelated in-flight PRs keep progressing.
+  - *Stopping:* List and cancel any active check-in timer and stop waiting as soon as (a)
+    the approved DAG drains and any wave-end plan-pruning PR or `hold-merge` submodule
+    root PR is opened, (b) the auto-merge wait set becomes empty (every remaining PR is
+    closed or on the relayed watch list), (c) the hub reaches its 2-compaction `/handoff`
     boundary (cancel before handing off), or (d) the operator asks to pause or stop.
-- **Escalations and questions:** Relay to the operator only PRs that `cross-review`
-  escalates or holds (protected paths, `hold-merge`, failure stop labels, opted-out repos,
-  or repos lacking both CI and a trusted `check_command`). When a stream asks something,
-  forward it with your recommended pick and the one-word reply, then relay the answer back
-  to that subagent or session (or start a fresh one in the same worktree with the brief,
-  question, and answer if it already ended).
+- **Escalations and questions:** Relay to the operator only PRs that fall into the
+  check-in classification's **Closed, escalated, held, stalled, or non-auto-merging**
+  bucket (relaying each once, never routine PRs progressing cleanly in background Stages
+  1–4). When a stream asks something, forward it with your recommended pick and the
+  one-word reply, then relay the answer back to that subagent or session (or start a fresh
+  one in the same worktree with the brief, question, and answer if it already ended).
 - **Wave-end plan pruning (plain repo):** Once the approved wave or DAG drains (or before
   `/handoff`), prune every merged `Plan-row:` row from the plan file in one clean batch
   from a fresh worktree on `origin/<base>`: open one ready PR (`Locks: <plan-path>`,
-  `Author-model: <family>`) so Stage 4 auto-merges it cleanly, cancel any active check-in
-  timer, and hand back (or commit and push directly where the repository lands work by
-  direct push).
+  `Author-model: <family>`) so Stage 4 auto-merges it cleanly, list and cancel any active
+  check-in timer, and hand back (or commit and push directly where the repository lands
+  work by direct push).
 - **Wave-end root PR (repo with submodules):** Move a superproject root once per wave,
   unless its git rule names another time. When the wave's module PRs have landed or
   escalated, open one root PR: each landed module's pointer set to its base-branch tip
@@ -280,7 +297,7 @@ itself.
   with no checkout), the root plan's merged rows pruned, a body listing per module the PRs
   it brings in, and the `hold-merge` label so the operator keeps one wave-level read
   before moving superproject pointers (unless `AGENTS.md` explicitly allows auto-merging
-  root pointer PRs), then cancel any active check-in timer and hand back.
+  root pointer PRs), then list and cancel any active check-in timer and hand back.
 - **"conflicts":** Rebase or merge that branch onto `origin/<base>`, run the check, push.
 - **"archive" or "clean":** Archive finished sessions where the harness keeps them — if
   the session-archive tool is rejected once as unavailable or blocked by a classifier,
@@ -288,19 +305,22 @@ itself.
   worktrees with nothing uncommitted or unpushed (`shared/worktree-clean.sh --apply` where
   available, once no streams are active; it keeps dirty worktrees and worktrees sitting at
   the base tip), and say what you kept.
-- **Context hygiene:** After two context compactions in a long-running hub, cancel any
-  active check-in timer and prefer `/handoff` and a fresh hub session instead of riding
-  repeated compactions; after any compaction or fresh start, run this skill again to
-  rebuild state from git.
+- **Context hygiene:** After two context compactions in a long-running hub, list and
+  cancel any active check-in timer and prefer `/handoff` and a fresh hub session instead
+  of riding repeated compactions; after any compaction or fresh start, run this skill again
+  to rebuild state from git and inspect existing session timers (reusing one check-in
+  timer if PRs still wait, or cancelling stale check-in timers if nothing waits or before
+  arming a new one).
 
 ## Hand back
 
 Reply with: one line (streams started, auto-refilled or queued, merged in background, and
 the first thing the operator can do that unblocks the most); the stream table; links to
-any escalated or held PRs (including the `hold-merge` submodule root PR when opened); and
-the operator's steps, each numbered, with a block starting with `cd` that inspects and
-runs its `.operator/` (or `scripts/`) script for multi-command or `sudo` work, or runs a
-single trivial command inline, and a Done when check.
+any relayed PRs (closed, escalated, held, stalled, or non-auto-merging, including the
+`hold-merge` submodule root PR when opened); and the operator's steps, each numbered, with
+a block starting with `cd` that inspects and runs its `.operator/` (or `scripts/`) script
+for multi-command or `sudo` work, or runs a single trivial command inline, and a Done when
+check.
 
 ## Rules
 
