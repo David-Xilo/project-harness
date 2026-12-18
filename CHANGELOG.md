@@ -15,10 +15,12 @@ added as a reusable setup package.
   `CronList` + `CronDelete`), and taught `/kickoff` to arm and deduplicate one 2–3 minute
   check-in timer whenever queued DAG refill or wave-end cleanup waits on PRs in background
   `cross-review` Stages 1–4 — checking local `cross-review-status --json` before calling
-  GitHub, refilling newly unblocked units on merge, moving escalated/held/stalled/non-auto-merging
-  PRs to a passive watch list re-checked on later sweeps so late merges still auto-refill,
-  and listing and cancelling active timers cleanly when the DAG drains, stalls, compacts,
-  or hands off.
+  GitHub, measuring stalls by repo-queue/daemon inactivity rather than per-PR `queued*`
+  wait time, refilling newly unblocked units on merge, seeding and periodically `gh`-sweeping
+  a passive watch list of escalated/held/stalled/non-auto-merging blockers while the hub
+  stays active, classifying every session PR before hand-back, and listing and cancelling
+  active timers cleanly when the DAG drains, hands back (with an explicit re-run `/kickoff`
+  step when relayed blockers remain), compacts, or stops.
 - Removed the default 3-open-PR cap and retired `/kickoff`'s in-session `Hub merge` in
   favor of background `cross-review` Stage-4 auto-merge: `/kickoff` now prefers parallel
   worktree subagents launched in one turn, vets the in-scope DAG once and auto-refills
