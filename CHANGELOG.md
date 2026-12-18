@@ -9,6 +9,18 @@ brings.
 and parallelism caps are tuned from 90-day session telemetry, and cross-model PR review is
 added as a reusable setup package.
 
+- Closed the `/kickoff` hub wake-up gap across waves: kept workers fire-and-forget on PR
+  open, added harness-native check-in timer mapping to
+  `desk/skills/rigor/references/harness.md` (`schedule` + `manage_task` / `CronCreate` +
+  `CronList` + `CronDelete`), and taught `/kickoff` to arm and deduplicate one 2–3 minute
+  check-in timer whenever queued DAG refill or wave-end cleanup waits on PRs in background
+  `cross-review` Stages 1–4 — checking local `cross-review-status --json` before calling
+  GitHub, measuring stalls by repo-queue/daemon inactivity rather than per-PR `queued*`
+  wait time, refilling newly unblocked units on merge, seeding and periodically `gh`-sweeping
+  a passive watch list of escalated/held/stalled/non-auto-merging blockers while the hub
+  stays active, classifying every session PR before hand-back, and listing and cancelling
+  active timers cleanly when the DAG drains, hands back (with an explicit re-run `/kickoff`
+  step when relayed blockers remain), compacts, or stops.
 - Removed the default 3-open-PR cap and retired `/kickoff`'s in-session `Hub merge` in
   favor of background `cross-review` Stage-4 auto-merge: `/kickoff` now prefers parallel
   worktree subagents launched in one turn, vets the in-scope DAG once and auto-refills
