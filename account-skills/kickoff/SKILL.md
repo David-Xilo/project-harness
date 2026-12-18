@@ -45,7 +45,7 @@ older: a root pins each module to a past commit, and a checkout trails its remot
 
 Then inspect live state in the root and in each module repository a candidate lives in:
 `git status --short`,
-`gh pr list --state open --limit 1000 --json number,title,headRefName,isDraft,body,labels`,
+`gh pr list --state open --limit 1000 --json number,title,headRefName,isDraft,body,labels,url`,
 `gh pr list --state merged --base <base> --limit 1000 --json number,body,mergedAt`,
 `git worktree list` (flagging already-merged worktrees with leftover untracked files for
 the operator to review rather than removing them automatically), branches ahead of the
@@ -70,9 +70,11 @@ Use that live state to classify every plan row:
   or revert.
 - Report the open-PR count, distinguishing PRs progressing in background `cross-review`
   automation from PRs waiting on the operator (protected paths, `hold-merge`, escalated or
-  failure stop labels, or opted-out/unwatched repos). Do not pause starting new streams on
-  open-PR count unless the project's `AGENTS.md` explicitly declares an open-PR limit and
-  the waiting-on-operator count meets or exceeds it.
+  failure stop labels, or opted-out/unwatched repos), and list each waiting-on-operator PR
+  that blocks in-scope work or wave-end cleanup with its link and a one-line action. Do
+  not pause starting new streams on open-PR count unless the project's `AGENTS.md`
+  explicitly declares an open-PR limit and the waiting-on-operator count meets or exceeds
+  it.
 
 Commit uncommitted plan edits left by an earlier run first by the git rule. There is no
 kickoff file: a re-run continues from this state, so the next wave starts from what the
@@ -91,14 +93,17 @@ dependencies contradict, a unit too big for one PR, a gate or hard line a candid
 cross, a step only the operator can do standing in front of one, or an explicit project
 cap in `AGENTS.md`. End the message with two short lists if the operator takes every
 recommendation — the initial ready streams starting now and the downstream approved units
-queued to auto-refill as upstream PRs merge — one line each, and end your turn.
+queued to auto-refill as upstream PRs merge — one line each, list and cancel any active
+check-in timer so it cannot fire during the wait, and end your turn.
 
-"go", "all recommended" or an unanswered number takes the recommendation. Free text is
-added scope: fold it into the stream it fits, or make it a new stream, and say which.
-Never ask a second round; when an answer opens a new question, pick the recommendation
-and say so in the brief. Record each answer that changes the plan where the project
-keeps decisions, with the highest ID in its series plus one, and commit that file alone
-by the project's git rule.
+"go", "all recommended" or an unanswered number in the operator's reply takes the
+recommendation. A check-in timer notification never counts as an operator reply — if one
+fires while waiting for the round, cancel it and keep waiting without starting streams or
+auto-refilling. Free text is added scope: fold it into the stream it fits, or make it a
+new stream, and say which. Never ask a second round; when an answer opens a new question,
+pick the recommendation and say so in the brief. Record each answer that changes the plan
+where the project keeps decisions, with the highest ID in its series plus one, and commit
+that file alone by the project's git rule.
 
 ## Cut streams
 
@@ -228,13 +233,15 @@ itself.
   plus every ready auto-merging PR reported by a stream when pending hub work waits on it.
   Seed a separate passive **relayed watch list** from `Ground`'s waiting-on-operator open
   PRs (protected paths, `hold-merge`, escalated, failure-labelled, or non-auto-merging)
-  that block approved DAG rows or wave-end cleanup — treating them as already surfaced by
-  `Ground` so check-ins do not re-relay them — and add any open blocking PR relayed later
-  during the run. The watch list never keeps a timer armed on its own: while the hub stays
-  active on the wait set or running streams, watch-list PRs are re-checked on `gh` sweeps
-  so late merges still trigger auto-refill; once no active streams or wait-set PRs remain,
-  the hub cancels the timer and hands back with an explicit step to re-run `/kickoff`
-  after those relayed PRs land.
+  that block approved DAG rows or wave-end cleanup — listing each seeded watch-list PR
+  with its link and a one-line action in `Ground` (or in the first hub reply if not yet
+  listed) and suppressing re-relaying only on later check-ins in the same session — and
+  add any open blocking PR relayed later during the run. The watch list never keeps a
+  timer armed on its own: while the hub stays active on the wait set or running streams,
+  watch-list PRs are re-checked on `gh` sweeps so late merges still trigger auto-refill;
+  once no active streams or wait-set PRs remain, the hub cancels the timer and hands back
+  with links to those relayed PRs and an explicit step to re-run `/kickoff` after they
+  land.
   - *Arming:* Whenever the auto-merge wait set is non-empty, first list active session
     timers and reuse an existing check-in timer (or cancel stale duplicates) so at most
     **one** harness-native check-in timer runs every 2–3 minutes — prefer a one-shot timer
@@ -260,8 +267,8 @@ itself.
     list on a periodic watch-list-only sweep when daemon and wait set are healthy, or
     across the wait set, any open PRs in the relayed watch list, and any other open
     session PRs whenever `cross-review-status` is absent, the daemon is stopped or stale
-    >5 minutes, any waited PR is outside `in_flight`/`queued*`, a waited repo's queue has
-    had no progress for 30 minutes, or a tracked PR changed state in
+    more than 5 minutes, any waited PR is outside `in_flight`/`queued*`, a waited repo's
+    queue has had no progress for 30 minutes, or a tracked PR changed state in
     `cross-review-status`) plus `git fetch` on repos with merges, and classify each PR:
     - **Merged onto `origin/<base>`:** remove it from the wait set or relayed watch list
       (if present), mark it merged, drop its `Locks:`, and spawn every newly unblocked
@@ -273,16 +280,19 @@ itself.
       that repo is `in_flight`, has CI checks actively `in_progress`, merged, or changed
       stage within the last 30 minutes — exempting `queued_merge` / `queued*` PRs from a
       per-PR timeout while the queue moves); freshly opened and not yet swept by the
-      daemon (wait past the first 2–3 minute check-in before treating it as unwatched); or
-      open with no stop label, hold, escalation, protected path, or non-auto-merging repo
-      status while CI checks are actively running (`in_progress` / queued — never marking
-      a long active CI run stalled) or while awaiting background review or sequential
-      Stage-4 merge in a repo whose queue is still moving (including when
-      `cross-review-status` is absent) — keep wait-set PRs in the wait set. Leave
-      still-open PRs already on the relayed watch list there without re-relaying them
-      (promote a blocking PR back to the wait set if its hold or blocker cleared and it
-      resumed Stages 1–4 auto-merge; drop it if closed unmerged, relaying the closure
-      once).
+      daemon (wait past the first 2–3 minute check-in before treating it as unwatched);
+      experiencing a single transient stale-daemon check-in (first check-in where
+      `last_status_at` is stale more than 5 minutes with no other blocker — still run the
+      `gh` sweep, keep wait-set PRs in the wait set, and wait one more timer check-in
+      before treating daemon staleness as a stall); or open with no stop label, hold,
+      escalation, protected path, or non-auto-merging repo status while CI checks are
+      actively running (`in_progress` / queued — never marking a long active CI run
+      stalled) or while awaiting background review or sequential Stage-4 merge in a repo
+      whose queue is still moving (including when `cross-review-status` is absent) — keep
+      wait-set PRs in the wait set. Leave still-open PRs already on the relayed watch list
+      there without re-relaying them (promote a blocking PR back to the wait set if its
+      hold or blocker cleared and it resumed Stages 1–4 auto-merge; drop it if closed
+      unmerged, relaying the closure once).
     - **Closed, escalated, held, stalled, or non-auto-merging:** closed unmerged, carries
       `hold-merge` or a failure stop label (`cross-review-failed`,
       `cross-remediation-failed`, `cross-unblock-failed`), appears in
@@ -290,16 +300,17 @@ itself.
       `status` starting `escalated` after its latest push), touches a protected path,
       lives in a stopped-daemon / `auto_merge: false` / unwatched repo (verified after a
       post-creation sweep) or a repo lacking both CI and a trusted `check_command`, or is
-      stalled by daemon inactivity (`last_status_at` stale >5 minutes with no GitHub
-      progress) or 30 minutes of repo-queue inactivity (no `in_flight` work, no merge, no
-      stage/review/label update, and no CI check actively `in_progress` on the PR or
-      head-of-queue PR — such as an open PR with all checks complete and no daemon
-      activity; never flag a PR stalled solely for waiting >30 minutes in `queued_merge` /
-      `queued*` while the queue ahead of it moves or while an active CI run is still
-      `in_progress`) — remove that PR from the wait set (if present), keep its downstream
-      dependents blocked, move it to the relayed watch list if still open and blocking
-      pending hub work (drop it if closed unmerged), and relay it once to the operator
-      while unrelated in-flight PRs keep progressing.
+      stalled by daemon inactivity (`last_status_at` stale more than 5 minutes across two
+      consecutive timer check-ins with no GitHub progress) or 30 minutes of repo-queue
+      inactivity (no `in_flight` work, no merge, no stage/review/label update, and no CI
+      check actively `in_progress` on the PR or head-of-queue PR — such as an open PR with
+      all checks complete and no daemon activity; never flag a PR stalled solely for
+      waiting more than 30 minutes in `queued_merge` / `queued*` while the queue ahead of
+      it moves or while an active CI run is still `in_progress`) — remove that PR from the
+      wait set (if present), keep its downstream dependents blocked, move it to the
+      relayed watch list if still open and blocking pending hub work (drop it if closed
+      unmerged), and relay it once to the operator while unrelated in-flight PRs keep
+      progressing.
   - *Stopping:* Before handing back under (a) or (b), classify every open PR the hub
     opened or received from a stream (whether or not pending hub work waits on it —
     including free-text added-scope PRs and any newly opened wave-end plan-pruning or
@@ -349,21 +360,26 @@ itself.
   of riding repeated compactions; after any compaction or fresh start, run this skill again
   to rebuild state from git and GitHub (`Ground` re-seeds both the auto-merge wait set
   from Stages 1–4 PRs and the relayed watch list from waiting-on-operator open PRs
-  blocking pending hub work without re-relaying them) and inspect existing session timers
-  (reusing one check-in timer if the wait set is non-empty, or cancelling stale check-in
-  timers if nothing waits or before arming a new one).
+  blocking pending hub work, listing each seeded blocker with its link and a one-line
+  action once so later check-ins in the session do not re-relay it) and inspect existing
+  session timers: cancel any active check-in timer before presenting a `Challenge round`
+  (re-arming only after the operator replies and the wait set is non-empty), or when
+  resuming directly in the hub without a round, reuse one check-in timer if the wait set
+  is non-empty and cancel stale timers if nothing waits or before arming a new one.
 
 ## Hand back
 
 Reply with: one line (streams started, auto-refilled or queued, merged in background, and
-the first thing the operator can do that unblocks the most); the stream table; links to
-any relayed PRs from the session (closed, escalated, held, stalled, or non-auto-merging,
-including any held or non-auto-merging added-scope or wave-end PRs); and the operator's
-steps, each numbered, with a block starting with `cd` that inspects and runs its
-`.operator/` (or `scripts/`) script for multi-command or `sudo` work, or runs a single
-trivial command inline, and a Done when check — including an explicit step to re-run
-`/kickoff` once relayed blocking PRs merge (or after restarting a stopped daemon and
-letting them land) whenever approved DAG rows or wave-end cleanup still wait on them.
+the first thing the operator can do that unblocks the most); the stream table; links with
+a one-line action to every relayed PR (both PRs surfaced during the session — closed,
+escalated, held, stalled, or non-auto-merging, including any held or non-auto-merging
+added-scope or wave-end PRs — and any still-open blocking PRs on the relayed watch list
+seeded from `Ground`); and the operator's steps, each numbered, with a block starting with
+`cd` that inspects and runs its `.operator/` (or `scripts/`) script for multi-command or
+`sudo` work, or runs a single trivial command inline, and a Done when check — including an
+explicit step to re-run `/kickoff` once those relayed blocking PRs merge (or after
+restarting a stopped daemon and letting them land) whenever approved DAG rows or wave-end
+cleanup still wait on them.
 
 ## Rules
 
