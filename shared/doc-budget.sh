@@ -44,9 +44,44 @@ for arg in "$@"; do
     echo "ok       $file is $size KB, budget $budget KB"
   fi
   [[ -n "$done_row" ]] || continue
-  # Strip fenced code blocks (preserving line numbers), then match with grep -E
-  # rather than awk -v (gawk rewrites backslashes passed via -v).
-  stripped="$(awk '/^[[:space:]]*(```|~~~)/ { f = !f; print ""; next } f { print ""; next } { print }' "$file")"
+  # Strip only properly matched CommonMark fenced code blocks (preserving line numbers).
+  # An unclosed fence falls back to checking its lines so a stray fence line cannot hide done rows.
+  stripped="$(awk '
+    BEGIN { fc = ""; fl = 0; nbuf = 0 }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (fc != "") {
+        s = line
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+        if (length(s) >= fl && s ~ ("^" fc "+$")) {
+          for (i = 1; i <= nbuf; i++) print ""
+          print ""
+          fc = ""; fl = 0; nbuf = 0
+        } else {
+          buf[++nbuf] = line
+        }
+        next
+      }
+      if (match(line, /^[[:space:]]*(```+|~~~+)/)) {
+        m = substr(line, RSTART, RLENGTH)
+        sub(/^[[:space:]]+/, "", m)
+        ch = substr(m, 1, 1)
+        info = substr(line, RSTART + RLENGTH)
+        if (ch == "`" && index(info, "`") > 0) {
+          print line
+          next
+        }
+        fc = ch; fl = length(m)
+        nbuf = 1; buf[1] = line
+        next
+      }
+      print line
+    }
+    END {
+      for (i = 1; i <= nbuf; i++) print buf[i]
+    }
+  ' "$file")"
   rc=0
   matches="$(printf '%s\n' "$stripped" | grep -nE -- "$done_row")" || rc=$?
   if ((rc == 2)); then

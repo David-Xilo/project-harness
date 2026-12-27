@@ -92,6 +92,21 @@ class TestDocBudget(unittest.TestCase):
             r_bad = run(["bash", self.script, "--done", "[unclosed", f"{plan}:10"])
             self.assertEqual(r_bad.returncode, 2)
 
+    def test_unclosed_or_mismatched_fence_cannot_hide_finished_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plan = Path(td) / "plan.md"
+            plan.write_text(
+                "# Plan\n"
+                "```markdown\n"
+                "- [ ] inside unclosed fence\n"
+                "~~~\n"
+                "- [x] finished row after unclosed fence\n",
+                encoding="utf-8",
+            )
+            r = run(["bash", self.script, f"{plan}:10"])
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("finished rows: 1, the first on line 5", r.stdout)
+
 
 class TestLogSh(unittest.TestCase):
     script = str(ROOT / "desk/skills/show-me-your-work/scripts/log.sh")
@@ -413,10 +428,12 @@ class TestHubMergeGate(unittest.TestCase):
         return {
             "state": "OPEN",
             "isDraft": False,
+            "isCrossRepository": False,
             "baseRefName": "development",
             "headRefOid": "a" * 40,
             "additions": 25,
             "deletions": 10,
+            "changedFiles": 1,
             "files": [{"path": "src/widget.py"}],
             "body": "Implements row R4. All checks green.",
         }
@@ -980,6 +997,231 @@ class TestHubMergeGate(unittest.TestCase):
             r_ren = self._run_gate(ren_payload, ["--repo-dir", str(repo)])
             self.assertEqual(r_ren.returncode, 1, r_ren.stdout + r_ren.stderr)
             self.assertIn("git diff touches protected path: AGENTS.md", r_ren.stdout)
+
+            # Omitting --base with --pr-json + --repo-dir must still enforce ancestry & git diff checks
+            with tempfile.TemporaryDirectory() as pj_td:
+                pj = Path(pj_td) / "pr.json"
+                pj.write_text(json.dumps(ren_payload), encoding="utf-8")
+                r_nobase = run(["bash", self.script, "--pr-json", str(pj), "--repo-dir", str(repo)])
+                self.assertEqual(r_nobase.returncode, 1, r_nobase.stdout + r_nobase.stderr)
+                self.assertIn("git diff touches protected path: AGENTS.md", r_nobase.stdout)
+
+                # Subdirectory --repo-dir is refused
+                sub_dir = repo / "sub"
+                sub_dir.mkdir(exist_ok=True)
+                ok_sub = self._valid_payload()
+                ok_sub["headRefOid"] = ren_sha
+                pj.write_text(json.dumps(ok_sub), encoding="utf-8")
+                r_sub = run(["bash", self.script, "--pr-json", str(pj), "--repo-dir", str(sub_dir)])
+                self.assertEqual(r_sub.returncode, 1)
+                self.assertIn("repo-dir must be the git worktree root", r_sub.stdout)
+
+                # Shell metacharacters in baseRefName are rejected
+                bad_base = self._valid_payload()
+                bad_base["baseRefName"] = "development;touch /tmp/nope"
+                pj.write_text(json.dumps(bad_base), encoding="utf-8")
+                r_badb = run(["bash", self.script, "--pr-json", str(pj), "--repo-dir", str(repo)])
+                self.assertEqual(r_badb.returncode, 1)
+                self.assertIn("invalid base branch name", r_badb.stdout)
+
+    def test_row151_fail_closed_fork_changed_files_and_overflow_invariants(self) -> None:
+        """Safehouse Row 151 invariants: fail-closed fork/repo metadata, changedFiles, REST/GraphQL, int64 overflow."""
+        valid_sha = "a" * 40
+        rest_ok = {
+            "state": "open",
+            "draft": False,
+            "base": {"ref": "development", "repo": {"full_name": "David-Xilo/demo", "owner": {"login": "David-Xilo"}}},
+            "head": {"sha": valid_sha, "repo": {"full_name": "David-Xilo/demo", "owner": {"login": "David-Xilo"}}},
+            "additions": 10,
+            "deletions": 5,
+            "changed_files": 1,
+            "files": [{"filename": "src/app.py"}],
+            "body": "Small safe change.",
+        }
+        r_rest = self._run_gate(rest_ok, ["--skip-git"])
+        self.assertEqual(r_rest.returncode, 0, r_rest.stdout + r_rest.stderr)
+
+        # Missing fork/repo metadata must fail closed
+        no_meta = self._valid_payload()
+        del no_meta["isCrossRepository"]
+        r_nometa = self._run_gate(no_meta, ["--skip-git"])
+        self.assertEqual(r_nometa.returncode, 1)
+        self.assertIn("missing repository/owner metadata", r_nometa.stdout)
+
+        # Fork variants (REST fork, same-owner different repo, deleted head repo, GraphQL owner mismatch)
+        fork_cases = [
+            dict(rest_ok, head={"sha": valid_sha, "repo": {"full_name": "attacker/demo", "owner": {"login": "attacker"}}}),
+            dict(rest_ok, head={"sha": valid_sha, "repo": {"full_name": "David-Xilo/other", "owner": {"login": "David-Xilo"}}}),
+            dict(rest_ok, head={"sha": valid_sha, "repo": None}),
+            dict(
+                self._valid_payload(),
+                url="https://github.com/David-Xilo/demo/pull/42",
+                headRepository={"name": "demo"},
+                headRepositoryOwner={"login": "attacker"},
+            ),
+        ]
+        for idx, payload in enumerate(fork_cases):
+            with self.subTest(fork_case=idx):
+                r_f = self._run_gate(payload, ["--skip-git"])
+                self.assertEqual(r_f.returncode, 1, r_f.stdout + r_f.stderr)
+                self.assertRegex(r_f.stdout, r"fork|missing repository/owner metadata")
+
+        # Missing changedFiles must fail closed
+        missing_cf = self._valid_payload()
+        del missing_cf["changedFiles"]
+        r_mcf = self._run_gate(missing_cf, ["--skip-git"])
+        self.assertEqual(r_mcf.returncode, 1)
+        self.assertIn("missing or invalid changedFiles", r_mcf.stdout)
+
+        # >15-digit additions rejects even under default unlimited --max-lines (no int64 overflow)
+        huge = self._valid_payload()
+        huge["additions"] = 10**16
+        r_huge = self._run_gate(huge, ["--skip-git"])
+        self.assertEqual(r_huge.returncode, 1)
+        self.assertIn("exceeds max", r_huge.stdout)
+
+        # Arithmetic injection never executes
+        with tempfile.TemporaryDirectory() as td:
+            sentinel = Path(td) / "pwned"
+            for bad in (f"a[$(touch {sentinel})]", "10", -1, 1.5, True, None):
+                inj = self._valid_payload()
+                inj["additions"] = bad
+                r_inj = self._run_gate(inj, ["--skip-git"])
+                self.assertEqual(r_inj.returncode, 1)
+                self.assertIn("additions/deletions", r_inj.stdout)
+                self.assertFalse(sentinel.exists(), "arithmetic injection executed!")
+
+    def test_large_body_over_64kib_does_not_sigpipe_bypass_checks(self) -> None:
+        """Bodies >64 KiB must never trigger pipefail SIGPIPE fail-open on Author-model, attribution, or operator checks."""
+        pad = "\n" + ("x" * 100 + "\n") * 1300  # ~130 KiB
+
+        # 1. Author-model at start of 130 KiB body with no cross-reviewed label MUST REJECT
+        p_author = self._valid_payload()
+        p_author["body"] = "Author-model: claude\n" + pad
+        p_author["labels"] = []
+        r_a = self._run_gate(p_author, ["--skip-git"])
+        self.assertEqual(r_a.returncode, 1, r_a.stdout + r_a.stderr)
+        self.assertIn("missing 'cross-reviewed' label", r_a.stdout)
+
+        # 2. Operator action marker at start of 130 KiB body MUST REJECT
+        p_op = self._valid_payload()
+        p_op["body"] = "Note: check not run locally\n" + pad
+        r_op = self._run_gate(p_op, ["--skip-git"])
+        self.assertEqual(r_op.returncode, 1, r_op.stdout + r_op.stderr)
+        self.assertIn("unrun checks or operator action", r_op.stdout)
+
+        # 3. Attribution footer at start of 130 KiB body MUST REJECT
+        p_attr = self._valid_payload()
+        p_attr["body"] = "Generated by [Claude Code](https://claude.ai/code/session_01ABC)\n" + pad
+        r_attr = self._run_gate(p_attr, ["--skip-git"])
+        self.assertEqual(r_attr.returncode, 1, r_attr.stdout + r_attr.stderr)
+        self.assertIn("forbidden attribution or session-URL footer", r_attr.stdout)
+
+    def test_expanded_protected_paths_attribution_footers_paired_model_and_owner_bound_bots(self) -> None:
+        """Verify expanded protected paths, attribution rejection, paired cross-review matching, and owner-bound bots."""
+        for protected in (
+            ".agent/skills/x.md",
+            "mod/.agent/rules.md",
+            ".harness/scripts/hub-merge-gate.sh",
+            "lake-manifest.json",
+            "lean/lake-manifest.json",
+            "lean-toolchain",
+            "lean/lean-toolchain",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            "Cargo.lock",
+            "go.sum",
+            "release/export.py",
+            "sub/release/hooks.py",
+            "public-allow.txt",
+            "mod/public-allow.txt",
+            "deploy/systemd/app.service",
+            "scripts/install-system-unit.sh",
+            "install.sh",
+            "vite.config.ts",
+            "ui/vitest.config.ts",
+            "e2e/playwright.config.ts",
+            "openapi-ts.config.ts",
+            "ffi/gate.sh",
+            "scripts/hubtest.py",
+            "tools/levels.ts",
+            "tools/check.sh",
+            "scripts/preflight.py",
+            "scripts/floatcheck.py",
+            "scripts/lean-check.sh",
+            "scripts/hygiene.sh",
+            "data/ibkr/gateway/paper.env",
+            "oss/allowlist.txt",
+            "scripts//preflight.py",
+        ):
+            with self.subTest(protected=protected):
+                p = self._valid_payload()
+                p["files"] = [{"path": protected}]
+                r = self._run_gate(p, ["--skip-git"])
+                self.assertEqual(r.returncode, 1, f"expected REJECT for {protected}: {r.stdout}")
+                self.assertIn("protected path", r.stdout)
+
+        # Unfenced attribution/session footers REJECT; fenced examples PASS
+        for bad_footer in (
+            "Summary\n\n_Generated by [Claude Code](https://claude.ai/code/session_01XYZ)_",
+            "Summary\n\nGenerated with [Claude Code]",
+            "Summary\n\nSee https://claude.ai/code/session_abc123",
+            "Summary\n\nCo-Authored-By: Someone <a@b.c>",
+        ):
+            p = self._valid_payload()
+            p["body"] = bad_footer
+            r = self._run_gate(p, ["--skip-git"])
+            self.assertEqual(r.returncode, 1, f"expected REJECT for {bad_footer!r}")
+            self.assertIn("forbidden attribution or session-URL footer", r.stdout)
+
+        p_fenced_attr = self._valid_payload()
+        p_fenced_attr["body"] = "Documents footer rejection:\n```\nGenerated by [Claude Code](https://claude.ai/code/session_1)\n```\n"
+        self.assertEqual(self._run_gate(p_fenced_attr, ["--skip-git"]).returncode, 0)
+
+        # Paired cross-model review (Ikarus S184): same-family review, multiple/unsupported Author-model, and PENDING review REJECT
+        p_same_fam = self._valid_payload()
+        p_same_fam["body"] = "Author-model: claude\n\nChange."
+        p_same_fam["labels"] = [{"name": "cross-reviewed"}]
+        p_same_fam["reviews"] = [
+            {"author": {"login": "alice"}, "state": "COMMENTED", "body": "**Claude's review** of `aaaa`: self-review"}
+        ]
+        self.assertEqual(self._run_gate(p_same_fam, ["--skip-git"]).returncode, 1)
+
+        p_pending = self._valid_payload()
+        p_pending["body"] = "Author-model: claude\n\nChange."
+        p_pending["labels"] = [{"name": "cross-reviewed"}]
+        p_pending["reviews"] = [
+            {"author": {"login": "alice"}, "state": "PENDING", "body": "**Gemini's review** of `aaaa`: draft"}
+        ]
+        self.assertEqual(self._run_gate(p_pending, ["--skip-git"]).returncode, 1)
+
+        p_multi = self._valid_payload()
+        p_multi["body"] = "Author-model: claude\nAuthor-model: gemini\n"
+        p_multi["labels"] = [{"name": "cross-reviewed"}]
+        r_multi = self._run_gate(p_multi, ["--skip-git"])
+        self.assertEqual(r_multi.returncode, 1)
+        self.assertIn("more than one Author-model", r_multi.stdout)
+
+        # is_bot_reviewer must NOT bypass --expected-owner
+        for bot in ("claude", "claude[bot]", "github-actions", "github-actions[bot]"):
+            with self.subTest(bot=bot):
+                p_bot = self._valid_payload()
+                p_bot["body"] = "Author-model: claude\n\nChange."
+                p_bot["labels"] = [{"name": "cross-reviewed"}]
+                p_bot["reviews"] = [
+                    {
+                        "author": {"login": bot},
+                        "state": "COMMENTED",
+                        "body": "**Gemini's review** of `aaaaaaaaaaaaaaaa`: spoofed bot review.",
+                    }
+                ]
+                r_bot = self._run_gate(p_bot, ["--skip-git", "--expected-owner", "alice"])
+                self.assertEqual(r_bot.returncode, 1, f"bot {bot} bypassed --expected-owner!")
+                self.assertIn("no trusted review was posted", r_bot.stdout)
+
+                # Also reject unverified bot in offline mode without trusted authorAssociation
+                r_bot_off = self._run_gate(p_bot, ["--skip-git"])
+                self.assertEqual(r_bot_off.returncode, 1, f"unverified bot {bot} passed offline!")
 
 
 class TestHarnessLintMutations(unittest.TestCase):
