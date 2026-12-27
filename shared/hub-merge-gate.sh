@@ -203,10 +203,10 @@ is_protected_path() {
     .mcp.json | */.mcp.json | .gitmodules | */.gitmodules) return 0 ;;
     third-party-skills/sources.tsv | */third-party-skills/sources.tsv) return 0 ;;
     Makefile | */Makefile | makefile | */makefile | GNUmakefile | */GNUmakefile | *.mk) return 0 ;;
-    build.rs | */build.rs | lakefile.* | */lakefile.* | lake-manifest.json | */lake-manifest.json | lean-toolchain | */lean-toolchain) return 0 ;;
+    build.rs | */build.rs | lakefile.* | */lakefile.* | lake-manifest.json | */lake-manifest.json | lean-toolchain | */lean-toolchain | rust-toolchain | */rust-toolchain | rust-toolchain.toml | */rust-toolchain.toml) return 0 ;;
     .cargo/config | */.cargo/config | .cargo/config.toml | */.cargo/config.toml) return 0 ;;
-    package.json | */package.json | package-lock.json | */package-lock.json) return 0 ;;
-    pyproject.toml | */pyproject.toml | Cargo.toml | */Cargo.toml | go.mod | */go.mod) return 0 ;;
+    package.json | */package.json | package-lock.json | */package-lock.json | pnpm-lock.yaml | */pnpm-lock.yaml | yarn.lock | */yarn.lock) return 0 ;;
+    pyproject.toml | */pyproject.toml | uv.lock | */uv.lock | poetry.lock | */poetry.lock | Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock | go.mod | */go.mod | go.sum | */go.sum) return 0 ;;
     vite.config.* | */vite.config.* | vitest.config.* | */vitest.config.* | playwright.config.* | */playwright.config.* | openapi-ts.config.* | */openapi-ts.config.* | *openapi-ts*) return 0 ;;
     release | */release | release/* | */release/*) return 0 ;;
     deploy | */deploy | deploy/* | */deploy/*) return 0 ;;

@@ -92,6 +92,21 @@ class TestDocBudget(unittest.TestCase):
             r_bad = run(["bash", self.script, "--done", "[unclosed", f"{plan}:10"])
             self.assertEqual(r_bad.returncode, 2)
 
+    def test_unclosed_or_mismatched_fence_cannot_hide_finished_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plan = Path(td) / "plan.md"
+            plan.write_text(
+                "# Plan\n"
+                "```markdown\n"
+                "- [ ] inside unclosed fence\n"
+                "~~~\n"
+                "- [x] finished row after unclosed fence\n",
+                encoding="utf-8",
+            )
+            r = run(["bash", self.script, f"{plan}:10"])
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("finished rows: 1, the first on line 5", r.stdout)
+
 
 class TestLogSh(unittest.TestCase):
     script = str(ROOT / "desk/skills/show-me-your-work/scripts/log.sh")
@@ -1112,6 +1127,10 @@ class TestHubMergeGate(unittest.TestCase):
             "lean/lake-manifest.json",
             "lean-toolchain",
             "lean/lean-toolchain",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            "Cargo.lock",
+            "go.sum",
             "release/export.py",
             "sub/release/hooks.py",
             "public-allow.txt",
